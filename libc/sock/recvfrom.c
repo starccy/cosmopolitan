@@ -61,6 +61,8 @@ ssize_t recvfrom(int fd, void *buf, size_t size, int flags,
   struct sockaddr_storage addr;
   uint32_t addrsize = sizeof(addr);
   memset(&addr, 0, sizeof(addr));
+  if (!IsLinux())
+    flags &= __MSG_NAMED;
   BEGIN_CANCELATION_POINT;
 
   if ((size && kisdangerous(buf)) ||
