@@ -97,6 +97,12 @@ static errno_t pthread_getname_impl(struct PosixThread *pt, char *name,
       return ERANGE;
     return 0;
 
+  } else if (IsXnu()) {
+    size_t len = strlen(pt->pt_name);
+    memcpy(name, pt->pt_name, MIN(len, size - 1));
+    if (len > size - 1)
+      return ERANGE;
+    return 0;
   } else if (IsNetbsd() || IsOpenbsd()) {
     int ax;
     char cf;

@@ -60,13 +60,26 @@ static errno_t pthread_setname_impl(struct PosixThread *pt, const char *name) {
 
   if (IsWindows()) {
     return pthread_setname_nt(pt, name);
-  } else if (IsXnuSilicon()) {
-    if (pt == _pthread_self()) {
-      __syslib->__pthread_setname_np(name);
-      return 0;
-    } else {
+  } else if (IsXnu()) {
+    // xnu only names the calling thread, which is all Apple's own
+    // pthread_setname_np() offers too. the kernel keeps 63 bytes and
+    // has no way to read a name back, so a copy stays here for
+    // pthread_getname_np()
+    if (pt != _pthread_self())
       return EPERM;
+    if (IsXnuSilicon()) {
+      __syslib->__pthread_setname_np(name);
+    } else {
+      // PROC_INFO_CALL_SETCONTROL, PROC_SELFSET_THREADNAME
+      e = errno;
+      if (sys_proc_info(5, getpid(), 2, 0, (void *)name, len) == -1) {
+        rc = errno;
+        errno = e;
+        return rc;
+      }
     }
+    strlcpy(pt->pt_name, name, sizeof(pt->pt_name));
+    return 0;
   } else if (IsLinux()) {
     e = errno;
     if (tid == gettid()) {
