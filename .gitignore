@@ -18,3 +18,4 @@ __pycache__
 /perf.data.old
 /qemu*core
 /blink.log
+package.log

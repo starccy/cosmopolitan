@@ -50,11 +50,9 @@
  * @fileoverview GCC Codegen Fixer-Upper.
  */
 
-#define COSMO_TLS_REG 28
 #define MRS_TPIDR_EL0 0xd53bd040u
 #define IFUNC_SECTION ".init.202.ifunc"
 
-#define MOV_REG(DST, SRC) (0xaa0003e0u | (SRC) << 16 | (DST))
 
 static int mode;
 static int fildes;
@@ -254,29 +252,36 @@ static void CheckPrivilegedCrossReferences(void) {
   }
 }
 
-// Modify ARM64 code to use x28 for TLS rather than tpidr_el0.
-static void RewriteTlsCodeArm64(void) {
-  int i;
+// Complains about ARM64 code that reads tpidr_el0 directly. Compiler
+// output goes through tool/build/tlscc.c, which turns those reads into
+// calls to the getters in libc/sysv/tlsasm.S, since the host owns that
+// register; a leftover read gets the host's value instead of ours.
+static void CheckTlsCodeArm64(void) {
+  int i, n = 0;
   Elf64_Shdr *shdr;
   uint32_t *p, *pe;
+  if (elf->e_type != ET_REL)
+    return;  // sections are merged by now, so can't tell what's allowed
   for (i = 0; i < elf->e_shnum; ++i) {
     if (!(shdr = GetElfSectionHeaderAddress(elf, esize, i)))
       Die("elf header overflow #1");
     if (shdr->sh_type == SHT_PROGBITS &&  //
         (shdr->sh_flags & SHF_ALLOC) &&   //
         (shdr->sh_flags & SHF_EXECINSTR)) {
-      // libc/sysv/tlsasm.S puts code here that really wants tpidr_el0
       const char *name = GetElfSectionName(elf, esize, shdr);
-      if (name && (!strcmp(name, ".tpidr") ||  // linked
-                   !strcmp(name, ".privileged.tpidr")))  // object
-        continue;
+      if (name && (!strcmp(name, ".privileged") ||
+                   strstr(name, "tpidr_raw")))
+        continue;  // the getters and the code that switches threads
       if (!(p = GetElfSectionAddress(elf, esize, shdr)))
         Die("elf header overflow #2");
-      for (pe = p + shdr->sh_size / 4; p <= pe; ++p)
+      for (pe = p + shdr->sh_size / 4; p < pe; ++p)
         if ((*p & -32) == MRS_TPIDR_EL0)
-          *p = MOV_REG(*p & 31, COSMO_TLS_REG);
+          ++n;
     }
   }
+  if (n)
+    tinyprint(2, epath, ": warning: reads tpidr_el0 directly, which cosmo "
+                        "code has to do through tlscc\n", NULL);
 }
 
 static void UseFreebsdOsAbi(void) {
@@ -469,41 +474,23 @@ static void GenerateIfuncInit(void) {
     // important that this happen, because the linker by default makes
     // self-referencing PLT functions whose execution falls through oh
     // no. we need to repeat this process for any aliases this defines
-    //
-    // if the program also takes the address of the function, e.g. by
-    // putting it in a table like python's math module does, then the
-    // linker gives it a canonical PLT entry, and our GOTPCREL will get
-    // a separate GOT slot that holds the address of that PLT entry. in
-    // that case we also need to fill the slot that the PLT entry jumps
-    // through, or else direct calls fall through to the next ifunc. we
-    // can tell the two apart since an unfilled PLT slot points 6 bytes
-    // past its jmp, at a nop, whereas the address of a PLT entry will
-    // point at the `jmp *disp32(%rip)` instruction itself.
     static const char chunk2[] = {
-        0x48, 0x8b, 0x0d, 0x00, 0x00, 0x00, 0x00,  // mov f@gotpcrel(%rip),%rcx
         0x48, 0x89, 0x05, 0x00, 0x00, 0x00, 0x00,  // mov %rax,f@gotpcrel(%rip)
-        0x66, 0x81, 0x39, 0xff, 0x25,              // cmpw $0x25ff,(%rcx)
-        0x75, 0x09,                                // jne 1f
-        0x48, 0x63, 0x51, 0x02,                    // movslq 2(%rcx),%rdx
-        0x48, 0x89, 0x44, 0x11, 0x06,              // mov %rax,6(%rcx,%rdx)
-    };                                             // 1:
+    };
     for (Elf64_Xword i = 0; i < symcount; ++i) {
       if (i == function_sym_index ||
           (ELF64_ST_TYPE(syms[i].st_info) == STT_GNU_IFUNC &&
            syms[i].st_shndx == syms[function_sym_index].st_shndx &&
            syms[i].st_value == syms[function_sym_index].st_value)) {
         if (code_i + sizeof(chunk2) > sizeof(code) ||
-            relas_i + 2 > ARRAYLEN(relas))
+            relas_i + 1 > ARRAYLEN(relas))
           Die("too many ifuncs");
         memcpy(code + code_i, chunk2, sizeof(chunk2));
         relas[relas_i].r_info = ELF64_R_INFO(i, R_X86_64_GOTPCREL);
         relas[relas_i].r_offset = code_i + 3;
         relas[relas_i].r_addend = -4;
-        relas[relas_i + 1].r_info = ELF64_R_INFO(i, R_X86_64_GOTPCREL);
-        relas[relas_i + 1].r_offset = code_i + 7 + 3;
-        relas[relas_i + 1].r_addend = -4;
         code_i += sizeof(chunk2);
-        relas_i += 2;
+        relas_i += 1;
       }
     }
 
@@ -629,8 +616,16 @@ static void FixupObject(void) {
       SysExit("pread");
     if (!IsElf64Binary(elf, esize))
       Die("not an elf64 binary");
-    if (!(syms = GetElfSymbols(elf, esize, SHT_SYMTAB, &symcount)))
+    if (!(syms = GetElfSymbols(elf, esize, SHT_SYMTAB, &symcount))) {
+      // an object with nothing in it, like an assembly file whose whole
+      // body sits behind an #if that came out false, has nothing to fix
+      if (elf->e_type == ET_REL) {
+        if (close(fildes))
+          SysExit("close");
+        return;
+      }
       Die("missing elf symbol table");
+    }
     if (!(secstrs = GetElfSectionNameStringTable(elf, esize)))
       Die("missing elf section string table");
     if (!(symstrs = GetElfStringTable(elf, esize, ".strtab")))
@@ -641,7 +636,7 @@ static void FixupObject(void) {
         OptimizePatchableFunctionEntries();
         GenerateIfuncInit();
       } else if (elf->e_machine == EM_AARCH64) {
-        RewriteTlsCodeArm64();
+        CheckTlsCodeArm64();
         if (elf->e_type != ET_REL)
           UseFreebsdOsAbi();
       }

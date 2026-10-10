@@ -273,6 +273,7 @@ include libc/dlopen/BUILD.mk			# │
 include third_party/zlib/BUILD.mk		# │
 include third_party/haclstar/BUILD.mk		# │
 include libc/stdio/BUILD.mk			# │
+include libc/dlopen/BUILD.mk			# │
 include tool/hello/BUILD.mk			# │
 include third_party/tz/BUILD.mk			# │
 include net/BUILD.mk				# │
@@ -282,6 +283,7 @@ include third_party/getopt/BUILD.mk		# │
 include third_party/bzip2/BUILD.mk		# │
 include dsp/core/BUILD.mk			# │
 include third_party/zlib/gz/BUILD.mk		# │
+include third_party/libffi/BUILD.mk		# │
 include third_party/intel/BUILD.mk		# │
 include third_party/aarch64/BUILD.mk		# │
 include libc/BUILD.mk				#─┘
@@ -498,6 +500,7 @@ COSMOPOLITAN =				\
 	THIRD_PARTY_GDTOA		\
 	THIRD_PARTY_GETOPT		\
 	THIRD_PARTY_LIBCXXABI		\
+	THIRD_PARTY_LIBFFI		\
 	THIRD_PARTY_LIBUNWIND		\
 	THIRD_PARTY_MUSL		\
 	THIRD_PARTY_NSYNC		\
@@ -541,6 +544,7 @@ COSMOPOLITAN_H_PKGS =			\
 	THIRD_PARTY_DLMALLOC		\
 	THIRD_PARTY_GDTOA		\
 	THIRD_PARTY_GETOPT		\
+	THIRD_PARTY_LIBFFI		\
 	THIRD_PARTY_MUSL		\
 	THIRD_PARTY_ZLIB		\
 	THIRD_PARTY_ZLIB_GZ		\

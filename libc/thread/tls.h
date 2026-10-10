@@ -6,7 +6,7 @@
 
 #define TIB_FLAG_VFORKED 1
 #define TIB_FLAG_SPAWNED 2
-#define TIB_FLAG_FOREIGN 4 /* tib was lazily made for foreign thread */
+#define TIB_FLAG_NORSEQ  4
 
 #ifdef MODE_DBG
 #define PTHREAD_KEYS_FAST 0
@@ -34,9 +34,9 @@ struct CosmoTib {
   void *(*tib_malloc)(void);      /* 0x18 */
   _Atomic(int32_t) tib_ptid;      /* 0x20 transitions 0 → tid */
   intptr_t tib_pthread;           /* 0x28 */
-  struct CosmoTib *tib_self2;     /* 0x30 */
-  _Atomic(int32_t) tib_ctid;      /* 0x38 transitions -1 → tid → 0 */
-  int32_t tib_errno;              /* 0x3c */
+  _Atomic(int32_t) tib_ctid;      /* 0x30 transitions -1 → tid → 0 */
+  int32_t tib_errno;              /* 0x34 */
+  struct CosmoTib *tib_self2;     /* 0x38 host libc's unused tcb slot */
   uint64_t tib_flags;             /* 0x40 */
   void *tib_garbages;             /* 0x48 */
   int tib_ftrace;                 /* inherited */
@@ -54,26 +54,23 @@ struct CosmoTib {
   void *tib_vfork;
   void *tib_keys_static[37];
   void **tib_keys_dynamic;
-  void *tib_locks[64];
+  void *tib_locks[61];
+  uintptr_t tib_ntstack[3]; /* win32 teb's own stack, see __set_stack_win32 */
   char tib_rseq[32];
 } __attribute__((__aligned__(64)));
 
 extern unsigned __tls_index;
-extern char __tls_foreign;
-
-/* values of __tls_foreign on aarch64 (see libc/sysv/tlsasm.S) */
-#define TLS_FOREIGN_NONE    0 /* x28 is the tls register */
-#define TLS_FOREIGN_SLOT    1 /* [tpidr_el0+__tls_index] if not x28 */
-#define TLS_FOREIGN_TSD     2 /* [tpidrro_el0+__tls_index] apple tsd */
-#define TLS_FOREIGN_TSDCALL 3 /* __syslib->__pthread_getspecific() */
-
-extern unsigned long __tls_xnu_key; /* pthread key plus one, or zero */
-char *__tls_foreign_slow(void) libcesque;
-void __tls_foreign_publish(void *) libcesque;
+extern unsigned long __tls_slot_offset;
 
 char *_mktls(struct CosmoTib **) libcesque;
-struct CosmoTib *_mktls_foreign(struct CosmoTib *) libcesque;
-void _freetls_foreign(struct CosmoTib *) libcesque;
+char *_mktls_at(char *, struct CosmoTib **) libcesque;
+size_t _mktls_size(size_t *) libcesque;
+struct CosmoTib *__tls_adopt(void) libcesque;
+void __tls_adopt_exit(void *) libcesque wontreturn;
+void __tls_adopt_onfork_prepare(void) libcesque;
+void __tls_adopt_onfork_parent(void) libcesque;
+void __tls_adopt_onfork_child(void) libcesque;
+int __tls_adopt_init(void) libcesque;
 void __bootstrap_tls(struct CosmoTib *, char *) libcesque;
 
 #ifdef __x86_64__
@@ -87,6 +84,9 @@ extern char __tls_enabled;
 #endif
 
 void __set_tls(struct CosmoTib *) libcesque;
+void __tls_set_xnu(struct CosmoTib *) libcesque;
+void *__get_tls_raw(void) libcesque;
+void __tls_adopt_xnu_exit(void *) libcesque;
 struct CosmoTib *__get_tls_rax(void) dontthrow pureconst;
 
 #if defined(__x86_64__) && (SupportsWindows() || SupportsXnu())
@@ -101,18 +101,15 @@ struct CosmoTib *__get_tls_rax(void) dontthrow pureconst;
  * This can't be used in privileged functions.
  */
 forceinline pureconst struct CosmoTib *__get_tls(void) {
-#if __x86_64__
+#ifdef __chibicc__
   return __get_tls_rax();
+#elif __x86_64__
+  struct CosmoTib *__tib;
+  __asm__("movq\t%%fs:0, %0" : "=r"(__tib));
+  return __tib;
 #elif defined(__aarch64__)
-  // calls __get_tls_xN where xN is whatever register gcc picks. the
-  // getter only clobbers xN (see libc/sysv/tlsasm.S) so we can avoid
-  // trusting x28, which is garbage when foreign code calls into us. a
-  // linker veneer may clobber x16 and x17 if the getter is far away
   struct CosmoTib *__tls;
-  __asm__("bl\t__get_tls_%0"
-          : "=r"(__tls)
-          : /* no inputs */
-          : "x16", "x17", "x30");
+  __asm__("mrs\t%0, tpidr_el0" : "=r"(__tls));
   return __tls - 1;
 #endif
 }
@@ -120,9 +117,6 @@ forceinline pureconst struct CosmoTib *__get_tls(void) {
 forceinline pureconst struct CosmoTib *__get_tls_win32(void) {
 #ifdef __x86_64__
   struct CosmoTib *tib;
-  // bare metal shares windows signal code but keeps its tib in %fs
-  if (IsMetal())
-    return __get_tls();
   __asm__("mov\t%%gs:0x1480(,%1,8),%0"
           : "=r"(tib)
           : "r"((long)__tls_index)
@@ -138,6 +132,32 @@ forceinline void __set_tls_win32(void *tls) {
   __asm__ volatile("mov\t%1,%%gs:0x1480(,%0,8)"
                    : /* no outputs */
                    : "r"((long)__tls_index), "r"(tls)
+                   : "memory");
+#endif
+}
+
+// the stack the teb has on record for the calling thread: StackLimit,
+// StackBase and DeallocationStack. exception dispatch ignores frames
+// outside the first two, and a guard page hit between the third and
+// StackBase is taken as the stack growing
+forceinline void __get_stack_win32(uintptr_t s[3]) {
+#ifdef __x86_64__
+  __asm__ volatile("mov\t%%gs:0x10,%0\n\t"
+                   "mov\t%%gs:0x08,%1\n\t"
+                   "mov\t%%gs:0x1478,%2"
+                   : "=r"(s[0]), "=r"(s[1]), "=r"(s[2])
+                   : /* no inputs */
+                   : "memory");
+#endif
+}
+
+forceinline void __set_stack_win32(const uintptr_t s[3]) {
+#ifdef __x86_64__
+  __asm__ volatile("mov\t%0,%%gs:0x10\n\t"
+                   "mov\t%1,%%gs:0x08\n\t"
+                   "mov\t%2,%%gs:0x1478"
+                   : /* no outputs */
+                   : "r"(s[0]), "r"(s[1]), "r"(s[2])
                    : "memory");
 #endif
 }
