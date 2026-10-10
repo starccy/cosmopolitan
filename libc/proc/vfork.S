@@ -74,8 +74,8 @@ vfork:
 #endif
 	pop	%rbp
 #endif
-	call	__get_tls_r9		// CosmoTib::tib_self
-	mov	0x3c(%r9),%r8d		// avoid question of @vforksafe errno
+	call	__get_tls_r9		// get thread information block
+	mov	0x34(%r9),%r8d		// avoid question of @vforksafe errno
 	pop	%rsi			// saves return address in a register
 	mov	__NR_vfork(%rip),%eax
 #if SupportsBsd()
@@ -90,7 +90,7 @@ vfork:
 	push	%rsi			// note it happens twice in same page
 	cmp	$-4095,%eax
 	jae	systemfive_errno
-	mov	%r8d,0x3c(%r9)		// restore errno
+	mov	%r8d,0x34(%r9)		// restore errno
 1:	test	%eax,%eax
 	jnz	.Lpar
 .Lchi:	orb	$TIB_FLAG_VFORKED,0x40(%r9)
@@ -116,15 +116,6 @@ vfork:
 	ldp	x29,x30,[sp],16
 #endif
 
-//	the child shares our memory, including our tib, so save errno
-//	since the child might change it, e.g. before exec'ing a program
-//	x9 and x10 are preserved by the system call
-	mov	x3,x30			// can't use stack in child
-	bl	__get_tls_x9
-	mov	x30,x3
-	sub	x9,x9,#1024		// sizeof(CosmoTib)
-	ldr	w10,[x9,0x3c]		// avoid question of @vforksafe errno
-
 	adrp	x8,__hostos
 	ldr	w8,[x8,#:lo12:__hostos]
 	tbnz	w8,5,1f			// bit 5 is freebsd
@@ -144,16 +135,18 @@ vfork:
 //	if (!rc) {
 //	  __get_tls()->tib_flags |= TIB_FLAG_VFORKED;
 //	} else {
-//	  errno = saved_errno;
 //	  __get_tls()->tib_flags &= ~TIB_FLAG_VFORKED;
 //	}
-	ldr	x2,[x9,64]
+	str	x30,[sp,#-16]!
+	bl	__get_tls_x1		// see libc/sysv/tlsasm.S
+	ldr	x30,[sp],#16
+	sub	x1,x1,#1024		// sizeof(CosmoTib)
+	ldr	x2,[x1,64]
 	cbnz	x0,2f
 	orr	x2,x2,#TIB_FLAG_VFORKED
-1:	str	x2,[x9,64]
+1:	str	x2,[x1,64]
 	b	3f
-2:	str	w10,[x9,0x3c]		// restore errno
-	and	x2,x2,#~TIB_FLAG_VFORKED
+2:	and	x2,x2,#~TIB_FLAG_VFORKED
 	b	1b
 
 //	if (rc < 0) errno = -rc, rc = -1;
