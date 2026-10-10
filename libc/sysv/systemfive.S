@@ -107,7 +107,11 @@ systemfive_cp:
 systemfive_cancellable:			// our pthread_cancel() miracle code
 	cmpb	$0,__tls_enabled(%rip)	// inspired by the musl libc design!
 	je	1f			// we handle linux and bsd together!
+#if SupportsXnu() || SupportsWindows()
 	call	__get_tls_r10		// CosmoTib::tib_self
+#else
+	mov	%fs:0x38,%r10		// CosmoTib::tib_self2
+#endif
 	mov	0x28(%r10),%r10		// CosmoTib::tib_pthread
 	test	%r10,%r10		// is it a posix thread?
 	jz	1f			// it's spawn() probably
@@ -133,7 +137,11 @@ systemfive_cancellable_end:		// i/o calls park here for long time
 	jne	systemfive_errno	// werent interrupted by OnSigCancel
 	cmpb	$0,__tls_enabled(%rip)	// make sure it's safe to grab %fs:0
 	je	systemfive_errno	// tls is disabled we can't continue
+#if SupportsXnu() || SupportsWindows()
 	call	__get_tls_rcx		// CosmoTib::tib_self
+#else
+	mov	%fs:0x38,%rcx		// CosmoTib::tib_self2
+#endif
 	mov	0x28(%rcx),%rcx		// CosmoTib::tib_pthread
 	test	%rcx,%rcx		// is it a posix thread?
 	jz	systemfive_errno	// it's spawn() probably

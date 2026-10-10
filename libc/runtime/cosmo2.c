@@ -18,7 +18,6 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/calls.h"
 #include "libc/calls/struct/rlimit.h"
-#include "libc/calls/struct/timespec.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/calls/syscall_support-sysv.internal.h"
 #include "libc/dce.h"
@@ -87,17 +86,28 @@ static const char *DecodeMagnum(const char *p, long *r) {
 wontreturn textstartup void cosmo(long *sp, struct Syslib *m1, char *exename,
                                   int os, long *is_freebsd) {
 
-  // enable enough tls to survive until it can be allocated properly
-  struct CosmoTib tib = {
-      .tib_self = &tib,
-      .tib_self2 = &tib,
-      .tib_sigmask = -1,
-      .tib_sigstack_size = 57344,
-      .tib_sigstack_addr = (char *)__builtin_frame_address(0) - 57344,
-      .tib_ptid = 1,
-      .tib_ctid = 1,
+  // get startup timestamp as early as possible
+  // its used by --strace and also kprintf() %T
+  kStartTsc = rdtsc();
+
+  // enough tls to survive until it can be allocated properly. the two
+  // words after the tib are what the thread register points at
+  struct {
+    struct CosmoTib tib;
+    uintptr_t tp[2];
+  } boot = {
+      .tib =
+          {
+              .tib_self = &boot.tib,
+              .tib_self2 = &boot.tib,
+              .tib_sigmask = -1,
+              .tib_sigstack_size = 57344,
+              .tib_sigstack_addr =
+                  (char *)__builtin_frame_address(0) - 57344,
+              .tib_ptid = 1,
+              .tib_ctid = 1,
+          },
   };
-  __set_tls(&tib);
 
   // check for freebsd
   if (is_freebsd) {
@@ -147,16 +157,6 @@ wontreturn textstartup void cosmo(long *sp, struct Syslib *m1, char *exename,
     notpossible;
   }
 
-  // get startup timestamp as early as possible
-  // its used by --strace and also kprintf() %T
-  if (IsXnuSilicon()) {
-    struct timespec ts;
-    __syslib->__clock_gettime(0, &ts);
-    kStartTsc = ts.tv_sec * 1000000000ull + ts.tv_nsec;
-  } else {
-    kStartTsc = rdtsc();
-  }
-
   // setup system magic numbers
   for (long *mp = syscon_start; mp < syscon_end; ++mp) {
     magnums = DecodeMagnum(magnums, mp);
@@ -167,6 +167,9 @@ wontreturn textstartup void cosmo(long *sp, struct Syslib *m1, char *exename,
     sys_write(2, "need newer ape loader\n", 22);
     _Exit(127);
   }
+
+  // enable tls, which on xnu needs the host's pthread keys
+  __set_tls(&boot.tib);
 
   // disable enosys trapping
   if (IsBsd()) {
