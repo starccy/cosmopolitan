@@ -53,8 +53,3 @@ textwindows int sys_getppid_nt(void) {
 textwindows int sys_getppid_nt_win32(void) {
   return __get_pib()->ppid_win32;
 }
-
-textwindows void sys_getppid_nt_wipe(int win32, int cosmo) {
-  __get_pib()->ppid_win32 = win32;
-  __get_pib()->ppid_cosmo = cosmo;
-}
