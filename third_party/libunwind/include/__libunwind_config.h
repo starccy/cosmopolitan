@@ -11,6 +11,11 @@
 
 #define _LIBUNWIND_VERSION 15000
 
+// one architecture per build, so the register tables are that size
+#if defined(__COSMOPOLITAN__) && !defined(_LIBUNWIND_IS_NATIVE_ONLY)
+#define _LIBUNWIND_IS_NATIVE_ONLY
+#endif
+
 #if defined(__arm__) && !defined(__USING_SJLJ_EXCEPTIONS__) && \
     !defined(__ARM_DWARF_EH__) && !defined(__SEH__)
 #define _LIBUNWIND_ARM_EHABI

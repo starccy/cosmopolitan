@@ -143,6 +143,9 @@ struct Syslib {
 #define AT_PHNUM                    5
 #define AT_PAGESZ                   6
 #define AT_BASE                     7
+#define AT_PLATFORM                 15
+#define AT_CLKTCK                   17
+#define AT_SYSINFO_EHDR             33
 #define AT_FLAGS                    8
 #define AT_FLAGS_PRESERVE_ARGV0_BIT 0
 #define AT_FLAGS_PRESERVE_ARGV0     (1 << AT_FLAGS_PRESERVE_ARGV0_BIT)
@@ -232,7 +235,7 @@ struct Syslib {
 #define EF_APE_MODERN      0x101ca75
 #define EF_APE_MODERN_MASK 0x1ffffff
 
-#define AUXV_WORDS 31
+#define AUXV_WORDS 39
 
 /* from the xnu codebase */
 #define _COMM_PAGE_START_ADDRESS      0x0000000FFFFFC000ul
@@ -1119,7 +1122,17 @@ static const char *TryElf(struct ApeLoader *M, union ElfEhdrBuf *ebuf,
   auxv[27] = (long)M->rando;
   auxv[28] = AT_EXECFN;
   auxv[29] = (long)execfn;
-  auxv[30] = 0;
+  /* what linux always has: no interpreter, the platform, the clock
+     tick, and no vdso */
+  auxv[30] = AT_BASE;
+  auxv[31] = 0;
+  auxv[32] = AT_PLATFORM;
+  auxv[33] = (long)"aarch64";
+  auxv[34] = AT_CLKTCK;
+  auxv[35] = 100;
+  auxv[36] = AT_SYSINFO_EHDR;
+  auxv[37] = 0;
+  auxv[38] = 0;
 
   /* we're now ready to load */
   Spawn(exe, fd, sp, e, p, &M->lib, M->ps.path);

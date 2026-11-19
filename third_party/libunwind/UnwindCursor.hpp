@@ -99,6 +99,9 @@ public:
   static pint_t findFDE(pint_t mh, pint_t pc);
   static void add(pint_t mh, pint_t ip_start, pint_t ip_end, pint_t fde);
   static void removeAllIn(pint_t mh);
+#if defined(__COSMOPOLITAN__)
+  static void removeLastIn(pint_t mh);
+#endif
   static void iterateCacheEntries(void (*func)(unw_word_t ip_start,
                                                unw_word_t ip_end,
                                                unw_word_t fde, unw_word_t mh));
@@ -210,6 +213,22 @@ void DwarfFDECache<A>::removeAllIn(pint_t mh) {
   _bufferUsed = d;
   _LIBUNWIND_LOG_IF_FALSE(_lock.unlock());
 }
+
+#if defined(__COSMOPOLITAN__)
+// removes the newest entry of `mh`, searching from the end
+template <typename A>
+void DwarfFDECache<A>::removeLastIn(pint_t mh) {
+  _LIBUNWIND_LOG_IF_FALSE(_lock.lock());
+  for (entry *p = _bufferUsed; p-- > _buffer;) {
+    if (p->mh == mh) {
+      memmove(p, p + 1, (size_t)(_bufferUsed - (p + 1)) * sizeof(entry));
+      --_bufferUsed;
+      break;
+    }
+  }
+  _LIBUNWIND_LOG_IF_FALSE(_lock.unlock());
+}
+#endif
 
 #ifdef __APPLE__
 template <typename A>
@@ -1672,6 +1691,18 @@ bool UnwindCursor<A, R>::getInfoFromDwarfSection(pint_t pc,
     foundFDE = EHHeaderParser<A>::findFDE(
         _addressSpace, pc, sects.dwarf_index_section,
         (uint32_t)sects.dwarf_index_section_length, &fdeInfo, &cieInfo);
+#if defined(__COSMOPOLITAN__)
+    // ld lists every fde of .eh_frame in the table, or writes none, so
+    // a miss in a table means the pc has no fde there
+    typename EHHeaderParser<A>::EHHeaderInfo hdrInfo;
+    if (!foundFDE && fdeSectionOffsetHint == 0 &&
+        EHHeaderParser<A>::decodeEHHdr(
+            _addressSpace, sects.dwarf_index_section,
+            sects.dwarf_index_section + sects.dwarf_index_section_length,
+            hdrInfo) &&
+        hdrInfo.fde_count)
+      return false;
+#endif
   }
 #endif
   if (!foundFDE) {
