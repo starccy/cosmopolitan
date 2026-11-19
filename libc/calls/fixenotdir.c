@@ -19,6 +19,11 @@
 #include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/ctype.h"
 #include "libc/errno.h"
+#include "libc/nt/createfile.h"
+#include "libc/nt/enum/accessmask.h"
+#include "libc/nt/enum/creationdisposition.h"
+#include "libc/nt/enum/filesharemode.h"
+#include "libc/nt/struct/byhandlefileinformation.h"
 #include "libc/nt/enum/fileflagandattributes.h"
 #include "libc/nt/errors.h"
 #include "libc/nt/files.h"
@@ -76,6 +81,26 @@ textwindows static void __addhint(const char16_t *p, size_t len) {
                      key, __ATOMIC_RELAXED);
 }
 
+// whether a name with these attributes is a file and not a directory;
+// a link counts as what it points at, and one to nothing as nothing
+textwindows static bool __isfileattr(const char16_t *p, uint32_t attrs) {
+  if (attrs & kNtFileAttributeDirectory)
+    return false;
+  if (!(attrs & kNtFileAttributeReparsePoint))
+    return true;
+  int64_t h = CreateFile(
+      p, kNtFileReadAttributes,
+      kNtFileShareRead | kNtFileShareWrite | kNtFileShareDelete, 0,
+      kNtOpenExisting, kNtFileFlagBackupSemantics, 0);
+  if (h == -1)
+    return false;
+  struct NtByHandleFileInformation wst;
+  bool file = GetFileInformationByHandle(h, &wst) &&
+              !(wst.dwFileAttributes & kNtFileAttributeDirectory);
+  CloseHandle(h);
+  return file;
+}
+
 textwindows bool __hasregularparent(char16_t *p) {
   size_t n = strlen16(p);
   size_t h;
@@ -84,7 +109,7 @@ textwindows bool __hasregularparent(char16_t *p) {
     p[h] = 0;
     uint32_t dwFileAttrs = GetFileAttributes(p);
     uint32_t dwErrorCode = dwFileAttrs == -1u ? GetLastError() : 0;
-    if (dwFileAttrs != -1u && !(dwFileAttrs & kNtFileAttributeDirectory))
+    if (dwFileAttrs != -1u && __isfileattr(p, dwFileAttrs))
       return true;
     if (dwErrorCode == kNtErrorFileNotFound)
       return false;
@@ -110,7 +135,7 @@ textwindows bool __hasregularparent(char16_t *p) {
     } else {
       uint32_t dwFileAttrs;
       if ((dwFileAttrs = GetFileAttributes(p)) != -1u)
-        return !(dwFileAttrs & kNtFileAttributeDirectory);
+        return __isfileattr(p, dwFileAttrs);
       if (GetLastError() == kNtErrorFileNotFound) {
         __addhint(p, e - p);
         return false;  // missing, in a directory that's there
@@ -139,6 +164,11 @@ textwindows int64_t __fix_enotdir(int64_t rc, char16_t *path) {
       case ENOTDIR:
         if (!__hasregularparent(path))
           errno = ENOENT;
+        break;
+      case EINVAL:
+        // what nt says of a name under a regular file, for some calls
+        if (__hasregularparent(path))
+          errno = ENOTDIR;
         break;
       case ENOENT:
         // nt reports a regular file in the middle of the path as

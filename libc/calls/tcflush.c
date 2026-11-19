@@ -36,7 +36,6 @@
 #include "libc/sysv/consts/termios.h"
 #include "libc/sysv/errfuns.h"
 
-#define TCFLSH    0x0000540b
 #define TIOCFLUSH 0x80047410
 
 #define kNtPurgeTxclear 4

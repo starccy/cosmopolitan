@@ -22,6 +22,10 @@
 #include "libc/dce.h"
 #include "libc/intrin/strace.h"
 #include "libc/sysv/consts/at.h"
+#include "libc/calls/internal.h"
+#include "libc/sysv/errfuns.h"
+#include "libc/intrin/weaken.h"
+#include "libc/sysv/consts/in.h"
 
 /**
  * Changes owner and/or group of file, via open()'d descriptor.
@@ -34,10 +38,16 @@
  */
 int fchown(int fd, uint32_t uid, uint32_t gid) {
   int rc;
-  if (!IsWindows()) {
+  if (IsXnu() && (__opath_xnu(fd) & 1)) {
+    rc = ebadf();
+  } else if (!IsWindows()) {
     rc = sys_fchown(fd, uid, gid);
+    if (!rc && __inotify_watching && _weaken(__ino_fd))
+      _weaken(__ino_fd)(fd, IN_ATTRIB | __INO_INODE_LEVEL);
   } else {
     rc = sys_fchown_nt(fd, uid, gid);
+    if (!rc && __inotify_watching && _weaken(__ino_fd))
+      _weaken(__ino_fd)(fd, IN_ATTRIB | __INO_INODE_LEVEL);
   }
   STRACE("fchown(%d, %d, %d) → %d% m", fd, uid, gid, rc);
   return rc;

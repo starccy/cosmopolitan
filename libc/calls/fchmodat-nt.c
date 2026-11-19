@@ -23,6 +23,7 @@
 #include "libc/nt/enum/creationdisposition.h"
 #include "libc/nt/enum/fileflagandattributes.h"
 #include "libc/nt/enum/filesharemode.h"
+#include "libc/nt/errors.h"
 #include "libc/nt/files.h"
 #include "libc/nt/runtime.h"
 #include "libc/str/str.h"
@@ -42,16 +43,18 @@ textwindows int sys_fchmodat_nt(int dirfd, const char *path, uint32_t mode,
 
   // open file
   intptr_t hFile;
-  if ((hFile = CreateFile(
-           path16,
-           kNtFileReadAttributes | kNtFileWriteAttributes | kNtReadControl |
-               kNtWriteDac,
-           kNtFileShareRead | kNtFileShareWrite | kNtFileShareDelete, 0,
-           kNtOpenExisting,
-           kNtFileAttributeNormal | kNtFileFlagBackupSemantics |
-               ((flags & AT_SYMLINK_NOFOLLOW) ? kNtFileFlagOpenReparsePoint
-                                              : 0),
-           0)) == -1)
+  uint32_t access = kNtFileReadAttributes | kNtFileWriteAttributes |
+                    kNtFileWriteEa | kNtReadControl | kNtWriteDac;
+  uint32_t share = kNtFileShareRead | kNtFileShareWrite | kNtFileShareDelete;
+  uint32_t attr = kNtFileAttributeNormal | kNtFileFlagBackupSemantics |
+                  ((flags & AT_SYMLINK_NOFOLLOW) ? kNtFileFlagOpenReparsePoint
+                                                 : 0);
+  hFile = CreateFile(path16, access, share, 0, kNtOpenExisting, attr, 0);
+  // a unix socket's file opens only as the reparse point it is
+  if (hFile == -1 && GetLastError() == kNtErrorCantAccessFile)
+    hFile = CreateFile(path16, access, share, 0, kNtOpenExisting,
+                       attr | kNtFileFlagOpenReparsePoint, 0);
+  if (hFile == -1)
     return __winerr();
 
   if (!sys_fchmod_nt_handle(hFile, mode)) {

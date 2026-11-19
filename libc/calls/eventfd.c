@@ -64,6 +64,9 @@ bool __eventfd_add(struct Fd *f, uint64_t v, bool *was_zero) {
   }
 }
 
+ssize_t sys_sendto(int, const void *, size_t, int, const void *, uint32_t);
+int sys_getsockopt(int, int, int, void *, uint32_t *);
+
 // AF_UNIX and SOCK_STREAM are 1 on every host, so the raw call will do
 static int sys_eventfd_pipe(unsigned initval, int flags) {
   int p[2];
@@ -117,6 +120,8 @@ static void eventfd_kick(int fd, struct Fd *f) {
   }
 }
 
+static void eventfd_room(int, struct Fd *);
+
 // a byte is in flight while the counter is nonzero, so reading one is
 // the wait, and the kernel honors O_NONBLOCK and signals on it
 static ssize_t eventfd_read_pipe(int fd, struct Fd *f, void *buf) {
@@ -130,6 +135,8 @@ static ssize_t eventfd_read_pipe(int fd, struct Fd *f, void *buf) {
     uint64_t v = __eventfd_take(f);
     if (!v)
       continue;
+    if (__atomic_load_n(&f->evcount, __ATOMIC_RELAXED) < EFD_MAX)
+      eventfd_room(fd, f);
     if (__atomic_load_n(&f->evcount, __ATOMIC_RELAXED)) {
       // semaphore mode with count left: keep a byte on the wire
       sys_write(f->evpeer, &c, 1);
@@ -144,6 +151,52 @@ static ssize_t eventfd_read_pipe(int fd, struct Fd *f, void *buf) {
   }
 }
 
+// linux reports an eventfd writable while its counter is below the
+// maximum. the caller's end is writable as long as the hidden end has
+// room, so a counter at the maximum fills that room with bytes nobody
+// reads, and a read that brings the counter down empties it again
+#define MSG_DONTWAIT_BSD 0x80
+
+// xnu blocks a MSG_DONTWAIT send on a unix stream that doesn't fit
+// whole, so only what the hidden end has room for is sent each time
+#define SO_RCVBUF_BSD 0x1002
+#define SO_NREAD_BSD  0x1020
+
+static void eventfd_fill(int fd, struct Fd *f) {
+  static const char junk[1024];
+  if (f->evflags & __EFD_FULL)
+    return;
+  f->evflags |= __EFD_FULL;
+  int e = errno;
+  for (;;) {
+    int rcvbuf = 0, nread = 0;
+    uint32_t len = sizeof(rcvbuf);
+    if (sys_getsockopt(f->evpeer, 0xffff, SO_RCVBUF_BSD, &rcvbuf, &len) == -1)
+      break;
+    len = sizeof(nread);
+    if (sys_getsockopt(f->evpeer, 0xffff, SO_NREAD_BSD, &nread, &len) == -1)
+      break;
+    int space = rcvbuf - nread;
+    if (space <= 0)
+      break;
+    size_t n = space < (int)sizeof(junk) ? space : sizeof(junk);
+    if (sys_sendto(fd, junk, n, MSG_DONTWAIT_BSD, 0, 0) <= 0)
+      break;
+  }
+  errno = e;
+}
+
+static void eventfd_room(int fd, struct Fd *f) {
+  char buf[1024];
+  if (!(f->evflags & __EFD_FULL))
+    return;
+  f->evflags &= ~__EFD_FULL;
+  int e = errno;
+  while (sys_read(f->evpeer, buf, sizeof(buf)) > 0) {
+  }
+  errno = e;
+}
+
 static ssize_t eventfd_write_pipe(int fd, struct Fd *f, uint64_t v) {
   bool was_zero;
   while (!__eventfd_add(f, v, &was_zero)) {
@@ -153,6 +206,8 @@ static ssize_t eventfd_write_pipe(int fd, struct Fd *f, uint64_t v) {
     usleep(1000);
   }
   eventfd_kick(fd, f);
+  if (__atomic_load_n(&f->evcount, __ATOMIC_RELAXED) == EFD_MAX)
+    eventfd_fill(fd, f);
   return sizeof(v);
 }
 
@@ -160,6 +215,12 @@ ssize_t __eventfd_read(int fd, void *buf, size_t size) {
   struct Fd *f = __get_pib()->fds.p + fd;
   if ((f->evflags & __EFD_INOTIFY) && _weaken(__inotify_read))
     return _weaken(__inotify_read)(fd, f, buf, size);
+  if ((f->evflags & __EFD_SIGNALFD) && _weaken(__signalfd_read))
+    return _weaken(__signalfd_read)(fd, f, buf, size);
+  if ((f->evflags & __EFD_MQUEUE) && _weaken(__mq_read_xnu))
+    return _weaken(__mq_read_xnu)(fd, f, buf, size);
+  if (f->evflags & __EFD_PIDFD)
+    return einval();
   if (size < 8)
     return einval();
   if (IsWindows())
@@ -202,7 +263,9 @@ ssize_t __eventfd_write(int fd, const void *buf, size_t size) {
   struct Fd *f = __get_pib()->fds.p + fd;
   if (f->evflags & __EFD_INOTIFY)
     return ebadf();
-  if (size < 8)
+  if (f->evflags & (__EFD_SIGNALFD | __EFD_MQUEUE | __EFD_PIDFD))
+    return einval();
+  if (size != 8)
     return einval();
   memcpy(&v, buf, sizeof(v));
   if (v == 0xffffffffffffffffull)
@@ -212,6 +275,50 @@ ssize_t __eventfd_write(int fd, const void *buf, size_t size) {
   if (IsWindows())
     return sys_write_eventfd_nt(f, v);
   return eventfd_write_pipe(fd, f, v);
+}
+
+// called by dup() and friends off windows, where the table only mirrors
+// the kernel: an eventfd's entry has to follow the new number, with a
+// peer of its own so closing one copy leaves the other's wakeup alone.
+// the counter is copied, not shared, and a timer stays with the entry
+// it was made for. an eventfd that dup2() landed on is let go of first
+int __eventfd_postdup(int oldfd, int newfd) {
+  if (IsWindows() || __vforked || newfd < 0 || oldfd == newfd)
+    return newfd;
+  bool over = __isfdkind(newfd, kFdEvent);
+  bool from = __isfdkind(oldfd, kFdEvent);
+  if (!over && !from)
+    return newfd;
+  if (over) {
+    struct Fd *g = __get_pib()->fds.p + newfd;
+    if ((g->evflags & __EFD_TIMERFD) && _weaken(__timerfd_close))
+      _weaken(__timerfd_close)(g);
+    if ((g->evflags & __EFD_INOTIFY) && _weaken(__inotify_close))
+      _weaken(__inotify_close)(g);
+    if ((g->evflags & __EFD_MQUEUE) && _weaken(__mq_close_xnu))
+      _weaken(__mq_close_xnu)(g);
+    if (g->evpeer >= 0)
+      sys_close(g->evpeer);
+    __releasefd(newfd);
+  }
+  if (from) {
+    __fds_lock();
+    if (__ensurefds_unlocked(newfd) != -1) {
+      struct Fd *f = __get_pib()->fds.p + oldfd;
+      struct Fd *g = __get_pib()->fds.p + newfd;
+      *g = *f;
+      g->tftimer = 0;
+      g->evpeer = -1;
+      if (f->evpeer >= 0 && (g->evpeer = sys_dup(f->evpeer)) != -1)
+        __sys_fcntl(g->evpeer, F_SETFD, FD_CLOEXEC);
+      if ((g->evflags & __EFD_INOTIFY) && _weaken(__inotify_ref))
+        _weaken(__inotify_ref)(g);
+      if ((g->evflags & __EFD_MQUEUE) && _weaken(__mq_ref_xnu))
+        _weaken(__mq_ref_xnu)(g);
+    }
+    __fds_unlock();
+  }
+  return newfd;
 }
 
 // the counter in the fd table on every host, for what rides on it

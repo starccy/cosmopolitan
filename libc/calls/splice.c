@@ -18,6 +18,8 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/calls.h"
 #include "libc/calls/internal.h"
+#include "libc/calls/pipesz.internal.h"
+#include "libc/intrin/weaken.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/cosmo.h"
 #include "libc/dce.h"
@@ -28,7 +30,11 @@
 #include "libc/mem/alloca.h"
 #include "libc/str/str.h"
 #include "libc/calls/struct/stat.h"
+#include "libc/calls/struct/rlimit.h"
 #include "libc/macros.h"
+#include "libc/sysv/consts/f.h"
+#include "libc/sysv/consts/o.h"
+#include "libc/sysv/consts/sig.h"
 #include "libc/runtime/stack.h"
 #include "libc/sock/struct/pollfd.h"
 #include "libc/sysv/consts/poll.h"
@@ -68,15 +74,18 @@ static void splice_init(void) {
 // side takes no offset
 static ssize_t splice_copy(int infd, int64_t *inoff, int outfd,
                            int64_t *outoff, size_t n, uint32_t flags) {
-  struct stat st;
+  struct stat st, ist;
   bool inpipe, outpipe;
-  if (fstat(infd, &st) == -1)
+  if (fstat(infd, &ist) == -1)
     return -1;
-  inpipe = S_ISFIFO(st.st_mode);
+  inpipe = S_ISFIFO(ist.st_mode);
   if (fstat(outfd, &st) == -1)
     return -1;
   outpipe = S_ISFIFO(st.st_mode);
   if (!inpipe && !outpipe)
+    return einval();
+  // both ends of one pipe
+  if (inpipe && outpipe && ist.st_dev == st.st_dev && ist.st_ino == st.st_ino)
     return einval();
   if ((inpipe && inoff) || (outpipe && outoff))
     return espipe();
@@ -84,6 +93,33 @@ static ssize_t splice_copy(int infd, int64_t *inoff, int outfd,
     return einval();
   if (!n)
     return 0;
+  // what's read from a pipe can't be put back, so the file side is
+  // checked first: it has to be writable, and under the size limit
+  if (inpipe && !outpipe) {
+    int fl = fcntl(outfd, F_GETFL);
+    if (fl == -1)
+      return -1;
+    if ((fl & O_ACCMODE) == O_RDONLY)
+      return ebadf();
+    if (S_ISREG(st.st_mode)) {
+      int64_t pos;
+      if (outoff)
+        pos = *outoff;
+      else if (fl & O_APPEND)
+        pos = st.st_size;
+      else if ((pos = lseek(outfd, 0, SEEK_CUR)) == -1)
+        return -1;
+      struct rlimit rl;
+      if (!getrlimit(RLIMIT_FSIZE, &rl) && rl.rlim_cur != RLIM_INFINITY) {
+        if ((uint64_t)pos >= rl.rlim_cur) {
+          raise(SIGXFSZ);
+          return efbig();
+        }
+        if (n > rl.rlim_cur - pos)
+          n = rl.rlim_cur - pos;
+      }
+    }
+  }
   if (flags & SPLICE_F_NONBLOCK) {
     int k = 0;
     struct pollfd p[2];
@@ -103,6 +139,29 @@ static ssize_t splice_copy(int infd, int64_t *inoff, int outfd,
 #pragma GCC pop_options
   CheckLargeStackAllocation(buf, SPLICE_BUF);
   size_t want = MIN(n, SPLICE_BUF);
+  // a pipe on windows takes more than its capacity, so what linux would
+  // do at once is worked out here: what fits, or a wait for a page of
+  // room, with nothing read until it's known to go somewhere
+  if (outpipe && IsWindows() && _weaken(__pipe_room_nt)) {
+    struct Fd *of = __get_pib()->fds.p + outfd;
+    for (;;) {
+      size_t fit = _weaken(__pipe_fit_nt)(
+          want, _weaken(__pipe_room_nt)(of, _weaken(__pipe_write_handle_nt)(of)));
+      if (fit) {
+        want = fit;
+        break;
+      }
+      if (flags & SPLICE_F_NONBLOCK)
+        return eagain();
+      struct pollfd p = {outfd, POLLOUT};
+      if (poll(&p, 1, -1) == -1)
+        return -1;
+      if (p.revents & (POLLERR | POLLHUP)) {
+        raise(SIGPIPE);
+        return epipe();
+      }
+    }
+  }
   ssize_t got = inoff ? pread(infd, buf, want, *inoff) : read(infd, buf, want);
   if (got <= 0)
     return got;

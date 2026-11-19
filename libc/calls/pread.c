@@ -21,18 +21,22 @@
 #include "libc/calls/cp.internal.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/struct/iovec.h"
+#include "libc/calls/struct/stat.h"
 #include "libc/calls/struct/iovec.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/dce.h"
+#include "libc/errno.h"
 #include "libc/intrin/strace.h"
 #include "libc/intrin/weaken.h"
 #include "libc/macros.h"
 #include "libc/runtime/runtime.h"
 #include "libc/runtime/zipos.internal.h"
 #include "libc/stdio/sysparam.h"
+#include "libc/sysv/consts/s.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
 #include "libc/procfs/procfs.internal.h"
+#include "libc/sysv/consts/in.h"
 
 /**
  * Reads from file at offset.
@@ -56,15 +60,25 @@
  * @asyncsignalsafe
  * @vforksafe
  */
+// linux says a pipe or socket can't seek before it looks at the mode
+// the fd was opened with, xnu looks at the mode first
+void __espipe_xnu(int fd) {
+  struct stat st;
+  int e = errno;
+  if (!fstat(fd, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)))
+    e = ESPIPE;
+  errno = e;
+}
+
 ssize_t pread(int fd, void *buf, size_t size, int64_t offset) {
   ssize_t rc;
   BEGIN_CANCELATION_POINT;
 
   // XNU and BSDs will EINVAL if requested bytes exceeds INT_MAX
   // this is inconsistent with Linux which ignores huge requests
-  size = MIN(size, 0x7ffff000);
+  size = MIN(size, 0x7fffffff & -(size_t)__pagesize);
 
-  if (offset < 0) {
+  if (offset < 0 || (int64_t)((uint64_t)offset + size) < 0) {
     rc = einval();
   } else if (fd < 0) {
     rc = ebadf();
@@ -74,19 +88,37 @@ ssize_t pread(int fd, void *buf, size_t size, int64_t offset) {
     rc = _weaken(__zipos_read)(
         (struct ZiposHandle *)(intptr_t)__get_pib()->fds.p[fd].handle,
         (struct iovec[]){{buf, size}}, 1, offset);
+  } else if (IsXnu() && __opath_xnu(fd)) {
+    rc = ebadf();
   } else if (!IsWindows()) {
     rc = sys_pread(fd, buf, size, offset, offset);
-  } else if (__isfdkind(fd, kFdSocket)) {
+    if (rc == -1 && errno == EFAULT && IsXnu())
+      rc = __xnu_read_prefix(fd, &(struct iovec){buf, size}, 1, offset);
+    // a terminal isn't seekable, which xnu reports as ENXIO
+    if (rc == -1 && errno == ENXIO && IsXnu() && isatty(fd))
+      errno = ESPIPE;
+    if (rc == -1 && errno == EBADF && IsXnu())
+      __espipe_xnu(fd);
+  } else if (__isfdkind(fd, kFdSocket) ||
+             (__isfdkind(fd, kFdFile) &&
+              ((__get_pib()->fds.p[fd].mode & 0170000) == 0010000 ||
+               __get_pib()->fds.p[fd].type == kFifoMark))) {
     rc = espipe();
   } else if (__isfdkind(fd, kFdFile) || __isfdkind(fd, kFdDevNull) ||
              __isfdkind(fd, kFdDevRandom)) {
     rc = sys_read_nt(fd, (struct iovec[]){{buf, size}}, 1, offset);
+  } else if (__isfdopen(fd)) {
+    rc = espipe();
   } else {
     rc = ebadf();
   }
   npassert(rc == -1 || (size_t)rc <= size);
 
   END_CANCELATION_POINT;
+  if (!IsLinux() && _weaken(__ioacct))
+    _weaken(__ioacct)(false, rc);
+  if (rc > 0 && __inotify_watching && _weaken(__ino_fd))
+    _weaken(__ino_fd)(fd, IN_ACCESS);
   DATATRACE("pread(%d, [%#.*hhs%s], %'zu, %'zd) → %'zd% m", fd,
             MAX(0, MIN(40, rc)), buf, rc > 40 ? "..." : "", size, offset, rc);
   return rc;

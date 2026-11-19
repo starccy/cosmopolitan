@@ -20,6 +20,10 @@
 #include "libc/calls/syscall-nt.internal.h"
 #include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/calls/internal.h"
+#include "libc/macros.h"
+#include "libc/sysv/consts/at.h"
+#include "libc/intrin/weaken.h"
+#include "libc/calls/pty.internal.h"
 #include "libc/sysv/pib.h"
 #include "libc/intrin/kprintf.h"
 #include "libc/nt/createfile.h"
@@ -33,6 +37,35 @@
 #include "libc/stdio/sysparam.h"
 #include "libc/str/str.h"
 #include "libc/sysv/errfuns.h"
+
+// the descriptor /proc/self/fd/N, /proc/<our pid>/fd/N or /dev/fd/N
+// names, or -1
+textwindows static int sys_readlinkat_nt_fd(const char *path) {
+  const char *p = 0;
+  if (startswith(path, "/proc/self/fd/")) {
+    p = path + 14;
+  } else if (startswith(path, "/dev/fd/")) {
+    p = path + 8;
+  } else if (startswith(path, "/proc/")) {
+    const char *q = path + 6;
+    int pid = 0;
+    if (*q < '0' || *q > '9')
+      return -1;
+    while (*q >= '0' && *q <= '9')
+      pid = pid * 10 + (*q++ - '0');
+    if (pid != __get_pib()->pid || !startswith(q, "/fd/"))
+      return -1;
+    p = q + 4;
+  } else {
+    return -1;
+  }
+  if (*p < '0' || *p > '9')
+    return -1;
+  int fd = 0;
+  while (*p >= '0' && *p <= '9')
+    fd = fd * 10 + (*p++ - '0');
+  return *p ? -1 : fd;
+}
 
 textwindows static ssize_t sys_readlinkat_nt_impl(int dirfd, const char *path,
                                                   char *buf, size_t bufsiz,
@@ -51,6 +84,25 @@ textwindows static ssize_t sys_readlinkat_nt_impl(int dirfd, const char *path,
       memcpy(buf, path8, copied);
     return copied;
   }
+  // a pty descriptor's link names the device, which has no path here
+  int ptyfd;
+  if (dirfd == AT_FDCWD && (ptyfd = sys_readlinkat_nt_fd(path)) >= 0 &&
+      __isfdopen(ptyfd) && __get_pib()->fds.p[ptyfd].pty &&
+      _weaken(__pty_name_nt)) {
+    char name[32];
+    if (__get_pib()->fds.p[ptyfd].ptymaster) {
+      strcpy(name, "/dev/ptmx");
+    } else if (_weaken(__pty_name_nt)(__get_pib()->fds.p + ptyfd, name,
+                                      sizeof(name)) == -1) {
+      return -1;
+    }
+    size_t len = strlen(name);
+    int copied = MIN(len, bufsiz);
+    if (copied)
+      memcpy(buf, name, copied);
+    return copied;
+  }
+
   // convert link path to win32 style
   if (__mkntpathat(dirfd, path, path16) == -1)
     return -1;

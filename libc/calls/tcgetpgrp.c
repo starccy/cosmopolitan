@@ -22,6 +22,7 @@
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/calls/termios.h"
 #include "libc/dce.h"
+#include "libc/calls/pty.internal.h"
 #include "libc/intrin/pgrp.h"
 #include "libc/intrin/strace.h"
 #include "libc/intrin/weaken.h"
@@ -52,10 +53,11 @@ int tcgetpgrp(int fd) {
   } else if (IsBsd()) {
     rc = sys_ioctl(fd, TIOCGPGRP_bsd, &pgrp);
   } else if (sys_isatty(fd)) {
-    // a pty master has no foreground group, which linux reports as 0
-    if (IsWindows() && __get_pib()->fds.p[fd].ptymaster) {
-      STRACE("tcgetpgrp(%d) → 0", fd);
-      return 0;
+    if (IsWindows() && __get_pib()->fds.p[fd].pty &&
+        _weaken(__pty_tcgetpgrp_nt)) {
+      rc = _weaken(__pty_tcgetpgrp_nt)(__get_pib()->fds.p + fd);
+      STRACE("tcgetpgrp(%d) → %d% m", fd, rc);
+      return rc;
     }
     if (!__isfdkind(fd, kFdConsole) || !_weaken(__pgrp_foreground) ||
         !(pgrp = _weaken(__pgrp_foreground)()))

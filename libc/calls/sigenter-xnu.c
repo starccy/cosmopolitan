@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "ape/sections.internal.h"
+#include "libc/atomic.h"
 #include "libc/calls/calls.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/state.internal.h"
@@ -29,16 +30,22 @@
 #include "libc/calls/struct/sigset.internal.h"
 #include "libc/calls/syscall_support-sysv.internal.h"
 #include "libc/calls/ucontext.h"
+#include "libc/intrin/atomic.h"
 #include "libc/intrin/repstosb.h"
 #include "libc/log/libfatal.internal.h"
 #include "libc/runtime/runtime.h"
 #include "libc/runtime/stack.h"
 #include "libc/runtime/syslib.internal.h"
+#include "libc/intrin/maps.h"
+#include "libc/sysv/consts/prot.h"
+#include "libc/sysv/consts/map.h"
+#include "libc/calls/syscall-sysv.internal.h"
 #include "libc/str/str.h"
 #include "libc/sysv/consts/sa.h"
 #include "libc/sysv/consts/sig.h"
 #include "libc/sysv/pib.h"
 #include "libc/thread/tls.h"
+#include "libc/thread/posixthread.internal.h"
 
 /**
  * @fileoverview XNU kernel callback normalization.
@@ -502,6 +509,44 @@ forceinline void CopyDubble(uint32_t *p, uintptr_t d) {
   p[1] = u.i[1];
 }
 
+// whether xnu's SIGBUS at addr is linux's SIGSEGV. xnu says BUS_ADRALN
+// for a protection fault on arm64 as well, so the mapping decides: an
+// access the mapping's protection doesn't allow (a write to a read
+// only mapping, a read of one with no access, a fetch from one that
+// isn't executable) is a protection fault; otherwise a fault in a file
+// mapping (past the end of the file) is linux's SIGBUS too, and so is
+// a data access in anonymous memory, which can only be alignment. a maps lock held by this
+// very thread (the fault was in mmap's own code) reads as yes. the
+// maps lock is ordinary code, which privileged code reaches through a
+// pointer
+// handlers without SA_RESTART this thread has run, which a wait of
+// ours checks to start over the way the kernel would
+_Thread_local unsigned __sig_norestart_xnu;
+
+static bool sigbus_is_segv_impl(const void *addr, bool fetch, bool write) {
+  if (!__maps_lock_unless_mine())
+    return true;
+  struct Map *map = __maps_floor(addr);
+  bool in = map && (const char *)addr >= map->addr &&
+            (const char *)addr < map->addr + map->size;
+  bool allowed = in && (fetch   ? !!(map->prot & PROT_EXEC)
+                        : write ? !!(map->prot & PROT_WRITE)
+                                : !!(map->prot & PROT_READ));
+  bool bus = allowed && (!(map->flags & MAP_ANONYMOUS) || !fetch);
+  __maps_unlock();
+  return !bus;
+}
+
+static bool (*volatile sigbus_is_segv)(const void *, bool,
+                                       bool) = sigbus_is_segv_impl;
+static int (*volatile sigbus_kill)(int, int, int) = sys_kill;
+
+// the dispatcher of the realtime signals xnu's SIGIO carries, set by
+// rtsig-xnu.c when it's linked; ordinary code, reached through this
+void (*volatile __rtsig_carrier_xnu)(ucontext_t *);
+
+#define RT 0xffffffff00000000ull
+
 #ifdef __x86_64__
 __privileged void __sigenter_xnu(void *fn, int infostyle, int sig,
                                  struct siginfo_xnu *xnuinfo,
@@ -523,12 +568,79 @@ __privileged void __sigenter_xnu(int sig, struct siginfo_xnu *xnuinfo,
 
   // handle signal
   int rva, flags;
+  bool carrier = sig == 23 && __rtsig_carrier_xnu;
   sig = __sig2linux(sig);
   struct CosmoPib *pib = __get_pib();
-  rva = pib->sighandrvas[sig - 1];
+  // xnu's SIGBUS for a protection fault is linux's SIGSEGV; a fault in
+  // a file mapping of ours, past the end of the file, is a SIGBUS on
+  // linux as well. see __sigbus_catch_xnu()
+  bool bus2segv = false;
+#ifdef __aarch64__
+  bool fetch = xnuinfo && xnuctx && xnuctx->uc_mcontext &&
+               xnuctx->uc_mcontext->__ss.__pc == (uintptr_t)xnuinfo->si_addr;
+  // a data abort's syndrome says whether the access was a write
+  uint32_t esr = xnuctx && xnuctx->uc_mcontext ? xnuctx->uc_mcontext->__es.esr : 0;
+  bool write = ((esr >> 26) == 0x24 || (esr >> 26) == 0x25) && (esr & 64);
+#else
+  bool fetch = false, write = false;
+#endif
+  if (sig == SIGBUS && xnuinfo &&
+      sigbus_is_segv(xnuinfo->si_addr, fetch, write)) {
+    sig = SIGSEGV;
+    bus2segv = true;
+  }
+  rva = carrier ? kSigactionMinRva : pib->sighandrvas[sig - 1];
   struct CosmoTib *tib = __get_tls_privileged();
+  if (tib->tib_pthread && sig > 0 && sig < 64)
+    ((struct PosixThread *)tib->tib_pthread)->pt_selfpnd &=
+        ~(1ull << (sig - 1));
+  // linux: a handler delivered onto the altstack it's already on whose
+  // frame falls off the bottom of it is a forced SIGSEGV instead. xnu
+  // goes on below. uc_stack isn't the altstack there, the tib has it
+  if (IsXnuSilicon() && xnuctx && !carrier &&
+      (xnuctx->uc_stack.ss_flags & 1 /* xnu SS_ONSTACK */) &&
+      rva >= kSigactionMinRva && (pib->sighandflags[sig - 1] & SA_ONSTACK) &&
+      tib->tib_sigstack_size && (char *)&g < tib->tib_sigstack_addr) {
+    uint64_t dfl[4] = {0};
+    uint32_t segv = 1u << (11 - 1);
+    __syslib->__sigaction(11 /* xnu SIGSEGV */, dfl, 0);
+    __syslib->__pthread_sigmask(2 /* xnu SIG_UNBLOCK */, &segv, 0);
+    sigbus_kill(pib->pid, 11, 1);
+    return;
+  }
+  if (rva < kSigactionMinRva && xnuinfo && (sig == SIGBUS || bus2segv)) {
+    // the catcher, with nothing of the program's to call: a protection
+    // fault dies as SIGSEGV, as linux has it (SIG_IGN included: the
+    // kernel forces a fault signal through); a true SIGBUS goes back to
+    // the kernel's default, by returning to the faulting instruction
+    // with the catcher gone
+    uint64_t dfl[4] = {0};  // a zeroed native sigaction: SIG_DFL
+    if (bus2segv) {
+      __syslib->__sigaction(11 /* xnu SIGSEGV */, dfl, 0);
+      sigbus_kill(pib->pid, 11, 1);
+    } else {
+      __syslib->__sigaction(10 /* xnu SIGBUS */, dfl, 0);
+    }
+    return;
+  }
   if (rva >= kSigactionMinRva) {
-    flags = pib->sighandflags[sig - 1];
+    flags = carrier ? SA_SIGINFO : pib->sighandflags[sig - 1];
+    if (!(flags & SA_RESTART))
+      ++__sig_norestart_xnu;
+    // the realtime half of the mask is ours: the handler's sa_mask
+    // adds to it while it runs
+    sigset_t rt0 =
+        atomic_load_explicit(&tib->tib_sigmask, memory_order_relaxed) & RT;
+    if (!carrier) {
+      atomic_store_explicit(&tib->tib_sigmask,
+                            rt0 | (pib->sighandmask[sig - 1] & RT),
+                            memory_order_relaxed);
+      // handlers run, which rtsig-xnu.c's waits look at
+      atomic_store_explicit(
+          &tib->tib_sigpending,
+          atomic_load_explicit(&tib->tib_sigpending, memory_order_relaxed) + 1,
+          memory_order_relaxed);
+    }
 
 #ifdef __aarch64__
 
@@ -561,12 +673,16 @@ __privileged void __sigenter_xnu(int sig, struct siginfo_xnu *xnuinfo,
       // call the signal handler. we avoid the costly cpu state
       // transaction when a simple signal handlers is installed
       if (~flags & SA_SIGINFO) {
+        // the queued value of a sigqueue() or a timer goes with the
+        // delivery, whether or not the handler looks at it
+        __sig_take_value(sig, &g.si);
         ((sigaction_f)(__executable_start + rva))(sig, 0, 0);
+        atomic_store_explicit(&tib->tib_sigmask, rt0, memory_order_relaxed);
       } else {
         __repstosb(&g, 0, sizeof(g));
 
         if (xnuctx) {
-          g.uc.uc_sigmask = __mask2linux(xnuctx->uc_sigmask);
+          g.uc.uc_sigmask = __mask2linux(xnuctx->uc_sigmask) | rt0;
           g.uc.uc_stack.ss_sp = xnuctx->uc_stack.ss_sp;
           g.uc.uc_stack.ss_flags = xnuctx->uc_stack.ss_flags;
           g.uc.uc_stack.ss_size = xnuctx->uc_stack.ss_size;
@@ -600,8 +716,19 @@ __privileged void __sigenter_xnu(int sig, struct siginfo_xnu *xnuinfo,
         if (xnuinfo) {
           __siginfo2cosmo(&g.si, (void *)xnuinfo);
         }
-        __sig_take_value(sig, &g.si);
-        ((sigaction_f)(__executable_start + rva))(sig, &g.si, &g.uc);
+        if (bus2segv) {
+          g.si.si_signo = SIGSEGV;
+          g.si.si_code = 2;  // SEGV_ACCERR
+        }
+        if (carrier) {
+          __rtsig_carrier_xnu(&g.uc);
+        } else {
+          __sig_take_value(sig, &g.si);
+          ((sigaction_f)(__executable_start + rva))(sig, &g.si, &g.uc);
+        }
+        atomic_store_explicit(&tib->tib_sigmask,
+                              xnuctx ? g.uc.uc_sigmask & RT : rt0,
+                              memory_order_relaxed);
 
         if (xnuctx) {
           xnuctx->uc_stack.ss_sp = g.uc.uc_stack.ss_sp;

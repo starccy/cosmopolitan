@@ -25,6 +25,7 @@
 #include "libc/intrin/weaken.h"
 #include "libc/log/log.h"
 #include "libc/runtime/runtime.h"
+#include "libc/procfs/procfs.internal.h"
 #include "libc/runtime/zipos.internal.h"
 #include "libc/sysv/errfuns.h"
 
@@ -65,6 +66,9 @@ int chdir(const char *path) {
   } else if (_weaken(__zipos_chdir) &&
              (zr = _weaken(__zipos_chdir)(&path, zbuf, sizeof(zbuf)))) {
     rc = zr == 1 ? 0 : -1;
+  } else if (_weaken(__procfs_chdir) &&
+             (rc = _weaken(__procfs_chdir)(path)) != -2) {
+    // the /proc emulation answered
   } else {
     if (!IsWindows()) {
       rc = sys_chdir(path);

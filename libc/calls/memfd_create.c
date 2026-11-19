@@ -1,4 +1,5 @@
 #include "libc/calls/calls.h"
+#include "libc/calls/internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/dce.h"
 #include "libc/errno.h"
@@ -17,10 +18,13 @@
  * Creates an anonymous file that lives in memory.
  *
  * Linux has this as a system call. Elsewhere it's a file in the temp
- * directory that is unlinked as soon as it's open, which keeps every
- * property a memfd user relies on (read, write, ftruncate, mmap, pass
- * it to a child) apart from sealing: `MFD_ALLOW_SEALING` is accepted
- * and F_ADD_SEALS fails with EINVAL.
+ * directory that goes away when the last descriptor closes, which keeps
+ * every property a memfd user relies on (read, write, ftruncate, mmap,
+ * pass it to a child) apart from sealing: `MFD_ALLOW_SEALING` is
+ * accepted and F_ADD_SEALS fails with EINVAL. Unix unlinks it at once,
+ * so it has no name; windows keeps the name until then, because a file
+ * whose deletion is pending there can't be opened again, not even to be
+ * executed, and `/proc/self/fd` has to name something that works.
  *
  * @param name shows up in /proc/self/fd on Linux and in the temp file's
  *     name elsewhere
@@ -53,11 +57,11 @@ int memfd_create(const char *name, unsigned flags) {
       *p++ = '-';
       p = FormatUint64(p, _rand64());
       *p = 0;
-      fd = open(path, O_RDWR | O_CREAT | O_EXCL |
+      fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_UNLINK |
                           ((flags & MFD_CLOEXEC) ? O_CLOEXEC : 0),
                 0600);
-      if (fd != -1)
-        unlink(path);
+      if (fd != -1 && (IsXnu() || IsWindows()))
+        __memfd_created(fd, flags);
     }
   }
   STRACE("memfd_create(%#s, %#x) → %d% m", name, flags, fd);

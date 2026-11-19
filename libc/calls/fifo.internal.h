@@ -13,6 +13,7 @@ void __fifo_dup_nt(struct Fd *);
 void __fifo_fork_child_nt(void);
 ssize_t __fifo_read_nt(int, void *, size_t, sigset_t);
 int64_t __fifo_write_handle_nt(struct Fd *);
+int64_t __fifo_reader_nt(struct Fd *, int64_t);
 bool __fifo_write_swap_nt(struct Fd *);
 void __fifo_stat_nt(struct Fd *, struct stat *);
 

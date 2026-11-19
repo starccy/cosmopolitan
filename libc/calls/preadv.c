@@ -16,6 +16,7 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include "libc/calls/calls.h"
 #include "libc/calls/cp.internal.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/struct/iovec.h"
@@ -36,6 +37,8 @@
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
 #include "libc/procfs/procfs.internal.h"
+#include "libc/sysv/consts/in.h"
+#include "libc/runtime/runtime.h"
 
 static size_t SumIovecBytes(const struct iovec *iov, int iovlen) {
   size_t count = 0;
@@ -58,14 +61,15 @@ static ssize_t Preadv(int fd, struct iovec *iov, int iovlen, int64_t off) {
     if (kisdangerous(iov))
       return efault();
     for (int i = 0; i < iovlen; ++i)
-      if (iov[i].iov_len && kisdangerous(iov[i].iov_base))
+      if (iov[i].iov_len ? kisdangerous(iov[i].iov_base)
+                         : !IsLinux() && (uintptr_t)iov[i].iov_base >> 47)
         return efault();
   }
 
   // XNU and BSDs will EINVAL if requested bytes exceeds INT_MAX
   // this is inconsistent with Linux which ignores huge requests
   if (!IsLinux()) {
-    size_t sum, remain = 0x7ffff000;
+    size_t sum, remain = 0x7fffffff & -(size_t)__pagesize;
     if ((sum = SumIovecBytes(iov, iovlen)) > remain) {
       struct iovec *iov2;
 #pragma GCC push_options
@@ -99,9 +103,15 @@ static ssize_t Preadv(int fd, struct iovec *iov, int iovlen, int64_t off) {
     return espipe();  // must be serial or console if not zipos
   }
 
+  if (IsXnu() && __opath_xnu(fd))
+    return ebadf();
+
   if (IsWindows()) {
     if (fd < __get_pib()->fds.n) {
-      if (__get_pib()->fds.p[fd].kind == kFdSocket) {
+      if (__get_pib()->fds.p[fd].kind == kFdSocket ||
+          __get_pib()->fds.p[fd].kind == kFdEvent ||
+          ((__get_pib()->fds.p[fd].mode & 0170000) == 0010000 ||
+           __get_pib()->fds.p[fd].type == kFifoMark)) {
         return espipe();
       } else {
         return sys_read_nt(fd, iov, iovlen, off);
@@ -121,11 +131,16 @@ static ssize_t Preadv(int fd, struct iovec *iov, int iovlen, int64_t off) {
   }
 
   if (iovlen == 1) {
-    return sys_pread(fd, iov->iov_base, iov->iov_len, off, off);
+    rc = sys_pread(fd, iov->iov_base, iov->iov_len, off, off);
+    if (rc == -1 && errno == EFAULT && IsXnu())
+      rc = __xnu_read_prefix(fd, iov, 1, off);
+    return rc;
   }
 
   e = errno;
   rc = sys_preadv(fd, iov, iovlen, off, off);
+  if (rc == -1 && errno == EFAULT && IsXnu())
+    rc = __xnu_read_prefix(fd, iov, iovlen, off);
   if (rc != -1 || errno != ENOSYS)
     return rc;
   errno = e;
@@ -168,7 +183,16 @@ ssize_t preadv(int fd, struct iovec *iov, int iovlen, int64_t off) {
   ssize_t rc;
   BEGIN_CANCELATION_POINT;
   rc = Preadv(fd, iov, iovlen, off);
+  if (rc == -1 && errno == EBADF && IsXnu())
+    __espipe_xnu(fd);
+  // a terminal isn't seekable, which xnu reports as ENXIO
+  if (rc == -1 && errno == ENXIO && IsXnu() && isatty(fd))
+    errno = ESPIPE;
   END_CANCELATION_POINT;
+  if (!IsLinux() && _weaken(__ioacct))
+    _weaken(__ioacct)(false, rc);
+  if (rc > 0 && __inotify_watching && _weaken(__ino_fd))
+    _weaken(__ino_fd)(fd, IN_ACCESS);
   STRACE("preadv(%d, [%s], %d, %'ld) → %'ld% m", fd,
          DescribeIovec(rc, iov, iovlen), iovlen, off, rc);
   return rc;

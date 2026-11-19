@@ -74,6 +74,7 @@ int _ptsname(int fd, char *buf, size_t size) {
     if (sys_ioctl(fd, TIOCPTYGNAME, t.sn)) {
       return -1;
     }
+    __ptsname_linux_xnu(t.sn);
   } else if (IsFreebsd()) {
     struct fiodgname_arg fgn = {sizeof(t.sn) - 5, t.sn + 5};
     if (sys_ioctl(fd, FIODGNAME, &fgn) == -1) {

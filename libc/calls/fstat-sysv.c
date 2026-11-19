@@ -19,6 +19,23 @@
 #include "libc/calls/struct/metastat.internal.h"
 #include "libc/calls/struct/stat.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
+#include "libc/dce.h"
+#include "libc/errno.h"
+#include "libc/calls/calls.h"
+#include "libc/sysv/consts/s.h"
+
+// the two ends of a pipe are one inode on linux. xnu numbers each end
+// by its handle, and proc_info knows the other's: the smaller is the
+// pair's. a named fifo has a device, an anonymous pipe hasn't
+static void PipeIno(int fd, struct stat *st) {
+  uint64_t pi[23];  // proc_fileinfo, vinfo_stat, handle, peer, status
+  int e = errno;
+  if (sys_proc_info(3 /* PIDFDINFO */, getpid(), 6 /* PIPEINFO */, fd, pi,
+                    sizeof(pi)) >= 176 &&
+      pi[21] && pi[21] < st->st_ino)
+    st->st_ino = pi[21];
+  errno = e;
+}
 
 int32_t sys_fstat(int32_t fd, struct stat *st) {
   void *p;
@@ -30,6 +47,8 @@ int32_t sys_fstat(int32_t fd, struct stat *st) {
   }
   if (__sys_fstat(fd, p) != -1) {
     __stat2cosmo(st, &ms);
+    if (IsXnu() && st && S_ISFIFO(st->st_mode) && !st->st_dev)
+      PipeIno(fd, st);
     return 0;
   } else {
     return -1;

@@ -26,7 +26,9 @@
 #include "libc/intrin/strace.h"
 #include "libc/macros.h"
 #include "libc/str/str.h"
+#include "libc/intrin/kprintf.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/runtime/runtime.h"
 
 #define CTL_KERN      1
 #define CTL_VM        2
@@ -78,6 +80,17 @@ static int sys_sysinfo_bsd(struct sysinfo *info) {
   info->totalram = GetPhysmem();
   info->bufferram = GetPhysmem();
   info->mem_unit = 1;
+  if (IsXnu()) {
+    uint32_t pages = 0;
+    size_t n = sizeof(pages);
+    if (!sysctlbyname("vm.page_free_count", &pages, &n, 0, 0))
+      info->freeram = (uint64_t)pages * getpagesize();
+    // the process table, 648 bytes an entry
+    int mib[3] = {CTL_KERN, 14 /* KERN_PROC */, 0 /* KERN_PROC_ALL */};
+    n = 0;
+    if (!sysctl(mib, 3, 0, &n, 0, 0))
+      info->procs = n / 648;
+  }
   return 0;
 }
 
@@ -94,7 +107,9 @@ static int sys_sysinfo_bsd(struct sysinfo *info) {
 int sysinfo(struct sysinfo *info) {
   int rc;
   struct sysinfo x = {0};
-  if (!IsWindows()) {
+  if (kisdangerous(info)) {
+    rc = efault();
+  } else if (!IsWindows()) {
     if (IsLinux()) {
       rc = sys_sysinfo(&x);
     } else {

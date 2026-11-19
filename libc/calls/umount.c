@@ -2,10 +2,11 @@
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/dce.h"
 #include "libc/intrin/strace.h"
+#include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/consts/unmount.h"
 #include "libc/sysv/errfuns.h"
 
-#define MNT_FORCE_linux 1
+__HOSTCONST(int, MNT_FORCE);
 
 /**
  * Unmounts file system, with Linux flag values.
@@ -23,10 +24,10 @@ int umount2(const char *target, int flags) {
     rc = sys_umount2(target, flags);
   } else if (IsWindows()) {
     rc = enosys();
-  } else if (flags & ~MNT_FORCE_linux) {
+  } else if (flags & ~MNT_FORCE) {
     rc = einval();
   } else {
-    rc = sys_unmount(target, flags ? MNT_FORCE : 0);
+    rc = sys_unmount(target, flags ? __host_MNT_FORCE : 0);
   }
   STRACE("umount2(%#s, %#x) → %d% m", target, flags, rc);
   return rc;

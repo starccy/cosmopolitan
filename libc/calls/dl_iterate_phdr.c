@@ -17,7 +17,10 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "ape/sections.internal.h"
+#include "libc/elf/def.h"
 #include "libc/elf/link.h"
+#include "libc/elf/struct/ehdr.h"
+#include "libc/serialize.h"
 #include "libc/runtime/runtime.h"
 
 // the host's libraries, once cosmo_dlopen() has loaded one; see dlopen.c
@@ -32,11 +35,23 @@ int dl_iterate_phdr(int callback(struct dl_phdr_info *info, size_t size,
                                  void *data),
                     void *data) {
   int rc;
+  const Elf64_Phdr *phdr = (const Elf64_Phdr *)ape_phdrs;
+  size_t phnum = 3;
+  if (!phdr) {
+    // aarch64 links a plain elf, whose header is the first thing mapped
+    const Elf64_Ehdr *e = (const Elf64_Ehdr *)__executable_start;
+    if (READ32LE(e->e_ident) == READ32LE(ELFMAG)) {
+      phdr = (const Elf64_Phdr *)((const char *)e + e->e_phoff);
+      phnum = e->e_phnum;
+    }
+  }
+  // the program headers carry the addresses they were linked at and
+  // that's where the image is, so the bias a caller adds to them is zero
   struct dl_phdr_info info = {
-      .dlpi_addr = (uintptr_t)__executable_start,
+      .dlpi_addr = 0,
       .dlpi_name = GetProgramExecutableName(),
-      .dlpi_phdr = (const Elf64_Phdr *)ape_phdrs,
-      .dlpi_phnum = 3,
+      .dlpi_phdr = phdr,
+      .dlpi_phnum = phnum,
   };
   if ((rc = callback(&info, sizeof(info), data)))
     return rc;

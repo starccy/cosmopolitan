@@ -382,6 +382,7 @@ bool pfs_xnu_fdsock(uint32_t pid, int fd, struct xnu_sock_id *out);
 // Thread ids (64-bit here) of any process the caller may see, malloc'd
 // into *out; the caller frees it.
 int pfs_xnu_threads(uint32_t pid, uint64_t **out);
+bool pfs_xnu_zombie(uint32_t pid);
 // Another process's working directory; ours comes from getcwd.
 long pfs_xnu_cwd(uint32_t pid, char *buf, size_t n);
 // Whether a path names the ape loader.
@@ -397,6 +398,9 @@ bool pfs_xnu_rtdump(int af, int kind, int flags, char **out, size_t *len);
 bool pfs_xnu_region(uint64_t *addr, uint64_t *size, uint32_t *depth,
                     struct xnu_vm_region_submap_info_64 *info);
 long pfs_xnu_regionfile(uint64_t addr, char *buf, size_t n);
+bool pfs_xnu_region_other(uint32_t pid, uint64_t *addr, uint64_t *size,
+                          uint32_t *prot, bool *shared, uint64_t *off,
+                          uint64_t *ino, char *path, size_t n);
 bool pfs_xnu_pcblist(const char *name, char **out, size_t *len);
 
 int pfs_xnu_procs(const struct pfs_proc **out);

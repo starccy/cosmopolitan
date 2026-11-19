@@ -27,6 +27,10 @@
 #include "libc/runtime/zipos.internal.h"
 #include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/sysv/consts/at.h"
+#include "libc/mem/alloca.h"
+#include "libc/calls/internal.h"
+#include "libc/sysv/consts/in.h"
 
 /**
  * Creates hard filesystem link.
@@ -34,7 +38,7 @@
  * This allows two names to point to the same file data on disk. They
  * can only be differentiated by examining the inode number.
  *
- * @param flags can have AT_EMPTY_PATH or AT_SYMLINK_NOFOLLOW
+ * @param flags can have AT_EMPTY_PATH or AT_SYMLINK_FOLLOW
  * @return 0 on success, or -1 w/ errno
  * @raise EROFS if either path is under /zip/...
  * @asyncsignalsafe
@@ -44,17 +48,31 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
   int rc, hflags;
   if (kisdangerous(oldpath) || kisdangerous(newpath)) {
     rc = efault();
-  } else if ((hflags = __at2host(flags)) == -1) {
+  } else if ((flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) ||
+             (hflags = __at2host(flags)) == -1) {
     rc = einval();
   } else if (_weaken(__zipos_notat) &&
              ((rc = __zipos_notat(olddirfd, oldpath)) == -1 ||
               (rc = __zipos_notat(newdirfd, newpath)) == -1)) {
     rc = erofs();
+  } else if (IsXnu() && (flags & AT_EMPTY_PATH) && !*oldpath) {
+    // xnu has no AT_EMPTY_PATH: the descriptor's path is linked, which
+    // linux allows a process its own files without a capability
+    char *p = alloca(1024);
+    if (__sys_fcntl(olddirfd, 50 /* F_GETPATH */, p) == -1) {
+      rc = -1;
+    } else {
+      rc = sys_linkat(AT_FDCWD, p, __dirfd2host(newdirfd), newpath, 0);
+    }
   } else if (!IsWindows()) {
     rc = sys_linkat(__dirfd2host(olddirfd), oldpath, __dirfd2host(newdirfd),
                     newpath, hflags);
+    if (!rc && __inotify_watching && _weaken(__ino_linked))
+      _weaken(__ino_linked)(olddirfd, oldpath, newdirfd, newpath);
   } else {
-    rc = sys_linkat_nt(olddirfd, oldpath, newdirfd, newpath);
+    rc = sys_linkat_nt(olddirfd, oldpath, newdirfd, newpath, flags);
+    if (!rc && __inotify_watching && _weaken(__ino_linked))
+      _weaken(__ino_linked)(olddirfd, oldpath, newdirfd, newpath);
   }
   STRACE("linkat(%s, %#s, %s, %#s, %#b) → %d% m", DescribeDirfd(olddirfd),
          oldpath, DescribeDirfd(newdirfd), newpath, flags, rc);

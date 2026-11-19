@@ -29,6 +29,8 @@
 #include "libc/log/log.h"
 #include "libc/macros.h"
 #include "libc/nt/enum/computernameformat.h"
+#include "libc/nt/enum/reggetvalueflags.h"
+#include "libc/nt/registry.h"
 #include "libc/nt/systeminfo.h"
 #include "libc/runtime/runtime.h"
 #include "libc/str/str.h"
@@ -80,12 +82,30 @@ static textwindows void GetNtName(char *name, int kind) {
 }
 
 static textwindows void GetNtVersion(char *p) {
-  // We could ask GetVersionExW() for this information, but it'll simply
-  // report what we put in the MajorOperatingSystemVersion of the PE ape
-  // header fields. Windows doesn't want us detecting versions it seems.
-  // Chances are they bake all old versions of Windows into Windows, and
-  // run us on the intended one, like some kind of Docker container. Heh
-  strcpy(p, "10.0");
+  // GetVersionExW() reports whatever the PE header asked for, so the
+  // kernel version and build come from the registry instead
+  char16_t build[32];
+  uint32_t major, minor, cb;
+  const char16_t *key = u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+  cb = sizeof(major);
+  if (RegGetValue(kNtHkeyLocalMachine, key, u"CurrentMajorVersionNumber",
+                  kNtRrfRtRegDword, 0, &major, &cb)) {
+    strcpy(p, "10.0");
+    return;
+  }
+  cb = sizeof(minor);
+  if (RegGetValue(kNtHkeyLocalMachine, key, u"CurrentMinorVersionNumber",
+                  kNtRrfRtRegDword, 0, &minor, &cb))
+    minor = 0;
+  p = FormatUint32(p, major);
+  *p++ = '.';
+  p = FormatUint32(p, minor);
+  cb = sizeof(build);
+  if (!RegGetValue(kNtHkeyLocalMachine, key, u"CurrentBuild", kNtRrfRtRegSz, 0,
+                   build, &cb)) {
+    *p++ = '.';
+    tprecode16to8(p, 16, build);
+  }
 }
 
 static const char *Str(int rc, const char *s) {

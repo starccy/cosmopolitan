@@ -48,6 +48,8 @@
 #include "libc/intrin/weaken.h"
 #include "libc/calls/struct/stat.h"
 #include "libc/calls/calls.h"
+#include "libc/calls/exesuffix.internal.h"
+#include "libc/calls/internal.h"
 #include "libc/sysv/consts/at.h"
 #if SupportsWindows()
 
@@ -62,14 +64,28 @@ struct SpawnBlock {
   char16_t cwd[PATH_MAX];
 };
 
-int __ape_shim_exe_fallback(int, const char *, char *);
-
 textwindows static void *ntspawn_malloc(size_t size) {
   return HeapAlloc(GetProcessHeap(), 0, size);
 }
 
 textwindows static void ntspawn_free(void *ptr) {
   HeapFree(GetProcessHeap(), 0, ptr);
+}
+
+// whether the program at path16 is an ape binary, by its magic
+textwindows static bool ntspawn_is_ape(const char16_t *path16) {
+  char head[8];
+  uint32_t got = 0;
+  intptr_t fh = CreateFile(
+      path16, kNtFileGenericRead,
+      kNtFileShareRead | kNtFileShareWrite | kNtFileShareDelete, 0,
+      kNtOpenExisting, kNtFileAttributeNormal, 0);
+  if (fh == -1)
+    return false;
+  bool32 ok = ReadFile(fh, head, sizeof(head), &got, 0);
+  CloseHandle(fh);
+  return ok && got == sizeof(head) &&
+         (!memcmp(head, "MZqFpD='", 8) || !memcmp(head, "jartsr='", 8));
 }
 
 textwindows static int ntspawn2(struct NtSpawnArgs *a, struct SpawnBlock *sb) {
@@ -99,10 +115,26 @@ textwindows static int ntspawn2(struct NtSpawnArgs *a, struct SpawnBlock *sb) {
       return __fix_enotdir(__winerr(), sb->path);
     alias = true;
   } else {
+    uint32_t attr = GetFileAttributes(sb->path);
+    if (attr != -1u && (attr & kNtFileAttributeDirectory)) {
+      CloseHandle(fh);
+      return eacces();
+    }
+    uint32_t lxmode;
+    bool stored = __lxmode_get_nt(fh, &lxmode);
     ok = ReadFile(fh, p, pe - p, &got, 0);
     CloseHandle(fh);
     if (!ok)
       return enoexec();
+    // the x bit stat() shows: the stored mode, else the name or the
+    // first two bytes
+    int byname = IsWindowsExecutableName(sb->path);
+    if (stored ? !(lxmode & 0100)
+               : byname == 0 ||
+                     (byname == -1 &&
+                      !(got >= 2 && ((p[0] == '#' && p[1] == '!') ||
+                                     (p[0] == 'M' && p[1] == 'Z')))))
+      return eacces();
     if (got < 3)
       return enoexec();
   }
@@ -122,10 +154,18 @@ textwindows static int ntspawn2(struct NtSpawnArgs *a, struct SpawnBlock *sb) {
                             !memcmp(p, "jartsr='", 8)));
   } else if (p[0] == '#' && p[1] == '!') {
     p += 2;
-    // make sure we got a complete first line
-    pe = memchr(p, '\n', pe - p);
-    if (!pe)
-      return enoexec();
+    // the first line, ended by a newline, a nul or the end of a short
+    // file; the kernel reads 256 bytes and takes no more
+    char *end = memchr(p, '\n', pe - p);
+    char *nul = memchr(p, 0, pe - p);
+    if (nul && (!end || nul < end))
+      end = nul;
+    if (!end) {
+      if (got >= 256)
+        return enoexec();
+      end = pe;
+    }
+    pe = end;
     *pe = 0;
     int argc = 0;
     char *argv[4];
@@ -144,31 +184,52 @@ textwindows static int ntspawn2(struct NtSpawnArgs *a, struct SpawnBlock *sb) {
         ++p;
       if (p < pe) {
         argv[argc++] = p;
+        // trailing blanks belong to nobody
+        while (pe > p && (pe[-1] == ' ' || pe[-1] == '\t'))
+          *--pe = 0;
       }
     }
+    // "#!/usr/bin/env prog" means prog from PATH, and an interpreter
+    // that isn't at its unix path is looked up on PATH by its name too
+    char found[PATH_MAX];
+    const char *base = strrchr(argv[0], '/');
+    base = base ? base + 1 : argv[0];
+    if (!strcmp(base, "env") && argc == 2) {
+      argv[0] = argv[1];
+      argc = 1;
+      base = strrchr(argv[0], '/');
+      base = base ? base + 1 : argv[0];
+    }
+    struct stat ist;
+    if (fstatat(AT_FDCWD, argv[0], &ist, 0) == -1 &&
+        commandv(base, found, sizeof(found)))
+      argv[0] = found;
     // now add the prog
     argv[argc++] = (char *)a->prog;
     argv[argc] = 0;
     // ignore argv[0]
     if (*a->argv)
       ++a->argv;
-    // prepend arguments
-    if ((i += mkntcmdline(sb->cmdline + i, argv, 32767 - i)) >= 32767 - 1)
-      return e2big();
-    sb->cmdline[i++] = ' ';
-    sb->cmdline[i] = 0;
     // setup the true executable path
     // the interpreter gets the same executable suffix retry as exec
     const char *interp = argv[0];
     char magic[PATH_MAX];
     struct stat st;
-    if (_weaken(__ape_shim_exe_fallback) &&
-        (interp[0] == '/' || a->dirhand == AT_FDCWD) &&
-        fstatat(AT_FDCWD, interp, &st, 0) == -1 &&
-        _weaken(__ape_shim_exe_fallback)(AT_FDCWD, interp, magic))
+    if ((interp[0] == '/' || a->dirhand == AT_FDCWD) &&
+        __fstatat_plain(AT_FDCWD, interp, &st, 0) == -1 &&
+        __exe_suffix_nt(AT_FDCWD, interp, magic, kExeDirUnknown))
       interp = magic;
     if (__mkntpathath(a->dirhand, interp, sb->path, false) == -1)
       return -1;
+    // an ape interpreter reads unix paths itself: the script's path
+    // and the arguments go as typed, a native one gets them rewritten
+    native = !ntspawn_is_ape(sb->path);
+    // prepend arguments
+    if ((i += mkntcmdline2(sb->cmdline + i, argv, 32767 - i, native)) >=
+        32767 - 1)
+      return e2big();
+    sb->cmdline[i++] = ' ';
+    sb->cmdline[i] = 0;
   } else {
     // it's something else
     return enoexec();

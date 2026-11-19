@@ -16,8 +16,10 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include "libc/calls/calls.h"
 #include "libc/calls/mount.h"
 #include "libc/dce.h"
+#include "libc/sysv/consts/mount.h"
 #include "libc/str/str.h"
 #include "libc/sysv/errfuns.h"
 
@@ -78,12 +80,60 @@ int32_t sys_mount_bsd(const char *type, const char *dir, int32_t flags,
  * - `"iso8601"`
  *
  */
+// linux's mount flags as the bsds spell them; the flags only linux has
+// make the call fail
+static int64_t bsd_mount_flags(unsigned long flags) {
+  int64_t out = 0;
+  struct {
+    unsigned long linux;
+    int32_t xnu, freebsd, openbsd, netbsd;
+  } map[] = {
+      {MS_RDONLY, 1, 1, 1, 1},
+      {MS_NOSUID, 8, 8, 8, 8},
+      {MS_NODEV, 0x10, 0x10, 0x10, 0x10},
+      {MS_NOEXEC, 4, 4, 4, 4},
+      {MS_SYNCHRONOUS, 2, 2, 2, 2},
+      {MS_REMOUNT, 0x10000, 0x10000, 0x10000, 0x10000},
+      {MS_NOATIME, 0x10000000, 0x10000000, 0x8000, 0x04000000},
+      {MS_RELATIME, -1, -1, -1, 0x20000},
+      {MS_STRICTATIME, 0x80000000, 0x80000000, -1, -1},
+      {MNT_ASYNC, 0x40, 0x40, 0x40, 0x40},
+      {MNT_RELOAD, 0x40000, 0x40000, 0x40000, 0x40000},
+      {MNT_SUIDDIR, -1, 0x100000, -1, -1},
+      {MNT_NOCLUSTERR, -1, 0x40000000, -1, -1},
+      {MNT_NOCLUSTERW, -1, 0x80000000, -1, -1},
+      {MNT_SNAPSHOT, 0x40000000, 0x01000000, -1, -1},
+  };
+  for (int i = 0; i < sizeof(map) / sizeof(*map); ++i) {
+    if (!(flags & map[i].linux))
+      continue;
+    flags &= ~map[i].linux;
+    int32_t bit = IsXnu()       ? map[i].xnu
+                  : IsFreebsd() ? map[i].freebsd
+                  : IsOpenbsd() ? map[i].openbsd
+                                : map[i].netbsd;
+    if (bit == -1)
+      return -1;
+    out |= bit;
+  }
+  if (flags)
+    return -1;
+  return out;
+}
+
 int mount(const char *source, const char *target, const char *type,
           unsigned long flags, const void *data) {
   if (!IsWindows()) {
     if (!IsBsd()) {
       return sys_mount_linux(source, target, type, flags, data);
     } else {
+      // linux wants CAP_SYS_ADMIN, which a process here never has
+      if (IsXnu() && geteuid())
+        return eperm();
+      int64_t bsdflags = bsd_mount_flags(flags);
+      if (bsdflags == -1)
+        return einval();
+      flags = bsdflags;
       if (!strcmp(type, "iso9660"))
         type = "cd9660";
       if (!strcmp(type, "vfat")) {

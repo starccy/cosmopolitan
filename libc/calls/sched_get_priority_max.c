@@ -39,12 +39,27 @@ static int sys_sched_get_priority_max_netbsd(int policy) {
  * Returns maximum `sched_param::sched_priority` for `policy`.
  *
  * @return priority, or -1 w/ errno
- * @raise ENOSYS on XNU, Windows, OpenBSD
+ * @raise ENOSYS on OpenBSD
  * @raise EINVAL if `policy` is invalid
  */
 int sched_get_priority_max(int policy) {
   int rc;
-  if (IsNetbsd()) {
+  if (IsWindows() || IsXnu()) {
+    // linux's ranges: 1 to 99 for the realtime policies, 0 for the rest
+    switch (policy) {
+      case SCHED_FIFO:
+      case SCHED_RR:
+        rc = 99;
+        break;
+      case SCHED_OTHER:
+      case SCHED_BATCH:
+      case SCHED_IDLE:
+        rc = 0;
+        break;
+      default:
+        rc = einval();
+    }
+  } else if (IsNetbsd()) {
     rc = sys_sched_get_priority_max_netbsd(policy);
   } else if (__sched2host(policy) == 127) {
     rc = einval();

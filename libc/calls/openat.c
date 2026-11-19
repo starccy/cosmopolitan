@@ -22,6 +22,7 @@
 #include "libc/calls/internal.h"
 #include "libc/calls/state.internal.h"
 #include "libc/calls/struct/stat.h"
+#include "libc/sysv/consts/s.h"
 #include "libc/calls/syscall-nt.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/calls/syscall_support-nt.internal.h"
@@ -35,6 +36,7 @@
 #include "libc/intrin/strace.h"
 #include "libc/intrin/weaken.h"
 #include "libc/log/log.h"
+#include "libc/runtime/runtime.h"
 #include "libc/runtime/zipos.internal.h"
 #include "libc/str/str.h"
 #include "libc/sysv/consts/at.h"
@@ -159,7 +161,6 @@
  * @raise EEXIST if `O_CREAT|O_EXCL` are used and `path` already existed
  * @raise EINVAL if ASCII control codes are used in `path` on Windows
  * @raise EINVAL if `O_UNLINK` is used without `O_CREAT|O_EXCL`
- * @raise EINVAL if `O_TRUNC` is specified in `O_RDONLY` mode
  * @raise EINVAL if `flags` contains unsupported bits
  * @raise ECANCELED if thread was cancelled in masked mode
  * @raise ENOENT if `path` doesn't exist when `O_CREAT` isn't in `flags`
@@ -192,6 +193,11 @@ int openat(int dirfd, const char *path, int flags, ...) {
   va_end(va);
   BEGIN_CANCELATION_POINT;
 
+  // the kernel's /proc/self/exe is the ape loader, and the other systems
+  // have no such file
+  if (!kisdangerous(path) && path[0] == '/' && path[1] == 'p' &&
+      __is_own_exe_link(path))
+    path = GetProgramExecutableName();
   if (kisdangerous(path)) {
     rc = efault();
   } else if ((flags & O_CREAT) && __is_evil_path(path) &&
@@ -215,21 +221,74 @@ int openat(int dirfd, const char *path, int flags, ...) {
     } else {
       rc = enotsup();
     }
+  } else if (IsLinux() && path[0] == '/' && path[1] == 'p' &&
+             (rc = __open_own_cmdline(path, flags)) != -2) {
+    // the kernel's copy has the ape loader in front
   } else if (_weaken(__procfs_open) &&
              (rc = _weaken(__procfs_open)(dirfd, path, flags, mode)) != -2) {
     // the /proc emulation answered
-  } else if ((flags & O_ACCMODE) == O_RDONLY && (flags & O_TRUNC)) {
-    // Every operating system we've tested (with the notable exception
-    // of OpenBSD) will gladly truncate files opened in read-only mode
-    rc = einval();
+    if (rc != -1 && (IsXnu() || IsWindows()) && __inotify_watching)
+      __ino_open(rc, dirfd, path, flags, true);
   } else if (IsLinux() || IsXnu() || IsFreebsd() || IsOpenbsd() || IsNetbsd()) {
     // openat unix userspace
     char pts[64];
     if (IsXnu() && __ptsname_xnu(path, pts))
       path = pts;
+    if (IsXnu())
+      path = __xnu_devshm(path, alloca(1024), 1024);
+    // linux's /dev/full, which xnu hasn't, is /dev/zero with a mark that
+    // makes writes ENOSPC; and a character device takes O_CREAT and
+    // O_TRUNC on linux
+    bool full = IsXnu() && !strcmp(path, "/dev/full");
+    bool null = IsXnu() && !strcmp(path, "/dev/null");
+    if (full)
+      path = "/dev/zero";
+    if (full || null || (IsXnu() && !strcmp(path, "/dev/zero"))) {
+      flags &= ~O_TRUNC;
+      if (!(flags & O_EXCL))
+        flags &= ~O_CREAT;
+    }
+    // for the inotify events on a file this process makes, see inoself.c
+    bool existed = !IsXnu() || !__inotify_watching || !(flags & O_CREAT) ||
+                   !fstatat(dirfd, path, &(struct stat){0}, 0);
+    // linux opens a file for neither reading nor writing with O_WRONLY
+    // | O_RDWR, which xnu refuses; see __opath_xnu() for the mark
+    bool noacc = IsXnu() && (flags & O_ACCMODE) == O_ACCMODE;
+    if (noacc)
+      flags &= ~O_ACCMODE;
     rc = sys_openat(dirfd, path, flags & ~O_UNLINK, mode);
+    if (rc != -1 && noacc) {
+      __fds_lock();
+      if (__ensurefds_unlocked(rc) != -1)
+        __get_pib()->fds.p[rc].xnuopath = 8;
+      __fds_unlock();
+    }
     if (rc != -1 && IsXnu() && !strcmp(path, "/dev/ptmx"))
       __ptmx_opened_xnu(rc);
+    // xnu won't mmap() /dev/zero; the mark lets mmap() map anonymous
+    // memory for it, the way linux does
+    if (rc != -1 && (full || null || (IsXnu() && !strcmp(path, "/dev/zero")))) {
+      __fds_lock();
+      if (__ensurefds_unlocked(rc) != -1) {
+        __get_pib()->fds.p[rc].devzero = !full && !null;
+        __get_pib()->fds.p[rc].devfull = full;
+        __get_pib()->fds.p[rc].devnull = null;
+      }
+      __fds_unlock();
+    }
+    if (rc != -1 && IsXnu())
+      __pts_opened_xnu(rc, path);
+    if (rc != -1 && IsXnu() && !(flags & O_NOCTTY))
+      __pts_ctty_xnu(rc, path);
+    // xnu refuses to open a socket's file with EOPNOTSUPP, linux ENXIO
+    if (rc == -1 && IsXnu() && errno == EOPNOTSUPP) {
+      struct stat st;
+      int e2 = errno;
+      if (!fstatat(dirfd, path, &st, 0) && S_ISSOCK(st.st_mode))
+        errno = ENXIO;
+      else
+        errno = e2;
+    }
     if (rc == -1 && IsXnu() && _weaken(__procfs_open) &&
         !(flags & (O_CREAT | O_NOFOLLOW)) &&
         (errno == ENOENT || errno == ENOTDIR)) {
@@ -253,8 +312,35 @@ int openat(int dirfd, const char *path, int flags, ...) {
     }
     if (rc != -1) {
       // openat succeeded
-      if (IsXnu() && (flags & _O_PATH) && !(flags & O_NONBLOCK))
-        __sys_fcntl(rc, F_SETFL, 0);
+      if (IsXnu() && (flags & (O_CREAT | O_ACCMODE | O_DIRECTORY)) == O_CREAT) {
+        // xnu opens a directory read only with O_CREAT, linux refuses
+        struct stat st;
+        if (!fstat(rc, &st) && S_ISDIR(st.st_mode)) {
+          sys_close(rc);
+          rc = eisdir();
+        }
+      }
+      if (rc != -1 && IsXnu() && (flags & O_DIRECT) && !(flags & _O_PATH)) {
+        // linux refuses O_DIRECT on a directory
+        struct stat st;
+        if (!fstat(rc, &st) && S_ISDIR(st.st_mode)) {
+          sys_close(rc);
+          rc = einval();
+        } else {
+          __sys_fcntl(rc, 48 /* F_NOCACHE */, 1);
+        }
+      }
+      if (rc != -1 && IsXnu() && __inotify_watching)
+        __ino_open(rc, dirfd, path, flags, existed);
+      if (rc != -1 && IsXnu() && (flags & _O_PATH)) {
+        if (!(flags & O_NONBLOCK))
+          __sys_fcntl(rc, F_SETFL, 0);
+        __fds_lock();
+        if (__ensurefds_unlocked(rc) != -1)
+          __get_pib()->fds.p[rc].xnuopath =
+              1 | (flags & O_NOFOLLOW ? 2 : 0) | (flags & O_DIRECTORY ? 4 : 0);
+        __fds_unlock();
+      }
       if (flags & O_UNLINK) {
         // Implement Cosmopolitan O_UNLINK extension for UNIX
         // This cannot fail since we require O_CREAT / O_EXCL
@@ -262,6 +348,22 @@ int openat(int dirfd, const char *path, int flags, ...) {
       }
     } else {
       // openat failed
+      size_t n;
+      if (IsXnu() && (flags & O_CREAT) && errno == ENOENT &&
+          (n = strlen(path)) > 1 && path[n - 1] == '/' && n < PATH_MAX) {
+        // linux says EISDIR for O_CREAT of "name/" in a directory that
+        // exists, xnu ENOENT
+        char parent[PATH_MAX];
+        memcpy(parent, path, n + 1);
+        while (n > 1 && parent[n - 1] == '/')
+          parent[--n] = 0;
+        while (n && parent[n - 1] != '/')
+          parent[--n] = 0;
+        struct stat st;
+        bool isdir = !fstatat(dirfd, n ? parent : ".", &st, 0) &&
+                     S_ISDIR(st.st_mode);
+        errno = isdir ? EISDIR : ENOENT;
+      }
       if (IsFreebsd() && errno == EMLINK) {
         // Address FreeBSD divergence from IEEE Std 1003.1-2008 (POSIX.1)
         // in the case when O_NOFOLLOW is used, but fails due to symlink.
@@ -276,7 +378,24 @@ int openat(int dirfd, const char *path, int flags, ...) {
   } else if (IsMetal()) {
     rc = sys_openat_metal(dirfd, path, flags, mode);
   } else if (IsWindows()) {
-    rc = sys_open_nt(dirfd, path, flags, mode);
+    // for the inotify events on a file this process makes, see inoself.c
+    bool existed = !__inotify_watching || !(flags & O_CREAT) ||
+                   !fstatat(dirfd, path, &(struct stat){0}, 0);
+    // O_CREAT of "name/" is EISDIR on linux, unless name is a file
+    size_t n = strlen(path);
+    struct stat st;
+    int sr;
+    if ((flags & O_CREAT) && n && path[n - 1] == '/' &&
+        ((sr = fstatat(dirfd, path, &st, 0)) || S_ISDIR(st.st_mode))) {
+      rc = sr && errno == ENOTDIR ? -1 : eisdir();
+    } else {
+      // a 64-bit kernel marks every open() description with O_LARGEFILE
+      rc = sys_open_nt(dirfd, path, flags, mode);
+    }
+    if (rc != -1 && !(flags & _O_PATH))
+      __get_pib()->fds.p[rc].flags |= O_LARGEFILE;
+    if (rc != -1 && __inotify_watching)
+      __ino_open(rc, dirfd, path, flags, existed);
   } else {
     rc = enosys();
   }

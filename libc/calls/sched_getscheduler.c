@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/sched-sysv.internal.h"
+#include "libc/calls/syscall-nt.internal.h"
 #include "libc/calls/struct/sched_param.h"
 #include "libc/dce.h"
 #include "libc/intrin/describeflags.h"
@@ -39,13 +40,19 @@
  */
 int sched_getscheduler(int pid) {
   int rc;
-  if (IsNetbsd()) {
-    struct sched_param p;
-    rc = sys_sched_getscheduler_netbsd(pid, &p);
+  if (IsWindows()) {
+    rc = sys_sched_getscheduler_nt(pid);
+  } else if (IsXnu()) {
+    rc = sys_sched_getscheduler_xnu(pid);
   } else {
-    rc = sys_sched_getscheduler(pid);
+    if (IsNetbsd()) {
+      struct sched_param p;
+      rc = sys_sched_getscheduler_netbsd(pid, &p);
+    } else {
+      rc = sys_sched_getscheduler(pid);
+    }
+    rc = __sched2linux(rc);
   }
-  rc = __sched2linux(rc);
   STRACE("sched_getscheduler(%d) → %s% m", pid, DescribeSchedPolicy(rc));
   return rc;
 }

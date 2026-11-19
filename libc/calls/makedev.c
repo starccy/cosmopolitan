@@ -29,7 +29,10 @@
  */
 uint64_t makedev(uint32_t major, uint32_t minor) {
   if (IsWindows()) {
-    return (uint64_t)major << 32 | minor;
+    // st_dev is made in linux's layout there (fstat-nt.c), so this is
+    // the linux formula too
+    return (uint64_t)(major & 0xfffff000) << 32 | (major & 0x00000fff) << 8 |
+           (minor & 0xffffff00) << 12 | (minor & 0x000000ff);
   } else if (IsXnu()) {
     return major << 24 | minor;
   } else if (IsNetbsd()) {

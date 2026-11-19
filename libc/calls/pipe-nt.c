@@ -16,7 +16,9 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include "libc/calls/fasync.internal.h"
 #include "libc/calls/internal.h"
+#include "libc/calls/pipesz.internal.h"
 #include "libc/calls/sig.internal.h"
 #include "libc/calls/state.internal.h"
 #include "libc/calls/struct/sigset.internal.h"
@@ -56,7 +58,8 @@ textwindows static int sys_pipe_nt_impl(int pipefd[2], unsigned flags) {
   }
   __fds_unlock();
   hin = CreateNamedPipe(pipename, kNtPipeAccessInbound | kNtFileFlagOverlapped,
-                        mode, 1, 65536, 65536, 0, &kNtIsInheritable);
+                        mode, 1, PIPE_MAX_SZ, PIPE_MAX_SZ, 0,
+                        &kNtIsInheritable);
   if (hin != -1) {
     if ((hout = CreateFile(
              pipename, kNtGenericWrite,
@@ -73,6 +76,11 @@ textwindows static int sys_pipe_nt_impl(int pipefd[2], unsigned flags) {
       __get_pib()->fds.p[writer].mode = 0010222;
       __get_pib()->fds.p[writer].handle = hout;
       __get_pib()->fds.p[writer].was_created_during_vfork = __vforked;
+      int pipeid = __fd_newpipeid();
+      __get_pib()->fds.p[reader].pipeid = pipeid;
+      __get_pib()->fds.p[reader].pipeend = 0;
+      __get_pib()->fds.p[writer].pipeid = pipeid;
+      __get_pib()->fds.p[writer].pipeend = 1;
       pipefd[0] = reader;
       pipefd[1] = writer;
       return 0;

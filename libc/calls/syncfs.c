@@ -50,6 +50,8 @@ int syncfs(int fd) {
     // xnu has no per-filesystem sync; the whole machine then
     if (fcntl(fd, F_GETFD) == -1)
       return -1;
+    if (IsXnu() && (__opath_xnu(fd) & 1))
+      return ebadf();
     return sys_sync();
   }
 }

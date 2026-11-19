@@ -1,4 +1,8 @@
 #include "libc/procfs/internal.h"
+#include "libc/calls/syscall_support-sysv.internal.h"
+#include "libc/dce.h"
+#include "libc/limits.h"
+#include "libc/str/str.h"
 
 // readlink() of the tree's symlinks: /proc/self, and exe, cwd, root and
 // fd/<n> of a process or one of its threads. -2 sends the caller to the
@@ -19,9 +23,29 @@ static ssize_t link_of_node(const struct node *n, const char *sub, char *buf,
     snprintf(num, sizeof num, "%u", n->pid);
     return put(buf, bufsiz, num);
   }
+  if (pc_spelled_thread_self(sub)) {
+    char text[48];
+    snprintf(text, sizeof text, "%u/task/%u", n->pid, (unsigned)gettid());
+    return put(buf, bufsiz, text);
+  }
+  if (n->kind == K_TOP && !strcmp(n->name, "mounts"))
+    return put(buf, bufsiz, "self/mounts");
+  if (n->kind == K_NET_DIR)
+    return put(buf, bufsiz, "self/net");
   if (n->kind != K_PID_SUB)
     return einval();
   const char *link = pc_link_name(n);
+  if (link && !strcmp(link, "ns")) {
+    // a zombie has left its namespaces
+    const struct pfs_proc *p = pfs_proc_find(n->pid);
+    if (p && p->zombie)
+      return enoent();
+    char text[64];
+    long r = pfs_ns_link(n->rest, text, sizeof text);
+    if (r < 0)
+      return enoent();
+    return put(buf, bufsiz, text);
+  }
   if (link) {
     char target[PATH_MAX];
     long r = pfs_pid_link(n->pid, link, target, sizeof target - 1);
@@ -39,7 +63,13 @@ static ssize_t link_of_node(const struct node *n, const char *sub, char *buf,
       ssize_t r = enoent();
       for (int i = 0; i < nfd; i++)
         if (ents[i].fd == k) {
-          r = put(buf, bufsiz, ents[i].text);
+          // xnu's slave name, as linux's devpts spells it
+          char pts[PATH_MAX];
+          if (IsXnu() && strlen(ents[i].text) < sizeof(pts) &&
+              __ptsname_linux_xnu(strcpy(pts, ents[i].text)))
+            r = put(buf, bufsiz, pts);
+          else
+            r = put(buf, bufsiz, ents[i].text);
           break;
         }
       free(ents);
@@ -70,6 +100,9 @@ ssize_t __procfs_readlink(int dirfd, const char *path, char *buf,
       return einval();
     return put(buf, bufsiz, h->p);
   }
+  ssize_t er;
+  if ((er = pc_etc_readlink(dirfd, path, buf, bufsiz)) != -2)
+    return er;
   char vpath[PATH_MAX];
   int r = pc_resolve(dirfd, path, vpath, sizeof vpath);
   if (r == 0)
@@ -86,12 +119,14 @@ ssize_t __procfs_readlink(int dirfd, const char *path, char *buf,
   }
   struct node n;
   pc_parse(vpath + 5, &n);
-  if (n.pid && !pc_spelled_self(vpath + 5)) {
+  if (n.pid && !pc_spelled_self(vpath + 5) &&
+      !pc_spelled_thread_self(vpath + 5)) {
     pc_enter();
     bool live = !!pfs_proc_find(n.pid);
     pc_leave();
+    // linux answers ESRCH under the directory of a child reaped lately
     if (!live)
-      return enoent();
+      return pfs_recently_gone(n.pid) ? esrch() : enoent();
   }
   if (!pc_link_mode(vpath)) {
     struct stat st;

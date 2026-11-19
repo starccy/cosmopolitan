@@ -19,6 +19,7 @@
 #include "libc/calls/calls.h"
 #include "libc/calls/cp.internal.h"
 #include "libc/calls/internal.h"
+#include "libc/calls/pty.internal.h"
 #include "libc/calls/struct/iovec.h"
 #include "libc/calls/struct/iovec.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
@@ -37,12 +38,19 @@
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
 #include "libc/procfs/procfs.internal.h"
+#include "libc/sysv/consts/in.h"
+#include "libc/runtime/runtime.h"
 
 // a read for __xnu_unix_recv(), which shapes it like linux's
 static ssize_t XnuRead(struct XnuIo *a, int flags) {
+  ssize_t rc;
   if (a->iovlen == 1)
-    return sys_read(a->fd, a->iov[0].iov_base, a->iov[0].iov_len);
-  return sys_readv(a->fd, a->iov, a->iovlen);
+    rc = sys_read(a->fd, a->iov[0].iov_base, a->iov[0].iov_len);
+  else
+    rc = sys_readv(a->fd, a->iov, a->iovlen);
+  if (rc == -1 && errno == EFAULT)
+    rc = __xnu_read_prefix(a->fd, a->iov, a->iovlen, -1);
+  return rc;
 }
 
 static size_t SumIovecBytes(const struct iovec *iov, int iovlen) {
@@ -53,24 +61,36 @@ static size_t SumIovecBytes(const struct iovec *iov, int iovlen) {
   return count;
 }
 
+// xnu takes a pty master to end of file once its last slave closed,
+// where linux reports an error there until a slave comes back
+static ssize_t PtyEof(int fd, ssize_t rc, const struct iovec *iov, int iovlen) {
+  if (rc || !IsXnu() || !__pty_ismaster(fd))
+    return rc;
+  return SumIovecBytes(iov, iovlen) ? eio() : rc;
+}
+
 static ssize_t readv_impl(int fd, const struct iovec *iov, int iovlen) {
   if (fd < 0)
     return ebadf();
   if (iovlen < 0)
     return einval();
+  // no buffers at all reads nothing on linux, where xnu says EINVAL
+  if (!iovlen && IsXnu())
+    return sys_read(fd, (char[1]){0}, 0);
 
   if (iovlen) {
     if (kisdangerous(iov))
       return efault();
     for (int i = 0; i < iovlen; ++i)
-      if (iov[i].iov_len && kisdangerous(iov[i].iov_base))
+      if (iov[i].iov_len ? kisdangerous(iov[i].iov_base)
+                         : !IsLinux() && (uintptr_t)iov[i].iov_base >> 47)
         return efault();
   }
 
   // XNU and BSDs will EINVAL if requested bytes exceeds INT_MAX
   // this is inconsistent with Linux which ignores huge requests
   if (!IsLinux()) {
-    size_t sum, remain = 0x7ffff000;
+    size_t sum, remain = 0x7fffffff & -(size_t)__pagesize;
     if ((sum = SumIovecBytes(iov, iovlen)) > remain) {
       struct iovec *iov2;
 #pragma GCC push_options
@@ -100,15 +120,20 @@ static ssize_t readv_impl(int fd, const struct iovec *iov, int iovlen) {
         iovlen, -1);
   } else if (__isfdkind(fd, kFdEvent)) {
     return __eventfd_read(fd, iov[0].iov_base, iovlen ? iov[0].iov_len : 0);
+  } else if (IsXnu() && __opath_xnu(fd)) {
+    return ebadf();
   } else if (IsXnu() && _weaken(__xnu_unix_recv)) {
-    return _weaken(__xnu_unix_recv)(fd, 0, XnuRead,
-                                    &(struct XnuIo){fd, iov, iovlen});
+    return PtyEof(fd, _weaken(__xnu_unix_recv)(fd, 0, XnuRead,
+                                               &(struct XnuIo){fd, iov, iovlen}),
+                  iov, iovlen);
   } else if (IsLinux() || IsXnu() || IsFreebsd() || IsOpenbsd() || IsNetbsd()) {
+    ssize_t rc;
     if (iovlen == 1) {
-      return sys_read(fd, iov[0].iov_base, iov[0].iov_len);
+      rc = sys_read(fd, iov[0].iov_base, iov[0].iov_len);
     } else {
-      return sys_readv(fd, iov, iovlen);
+      rc = sys_readv(fd, iov, iovlen);
     }
+    return PtyEof(fd, rc, iov, iovlen);
   } else if (fd >= __get_pib()->fds.n) {
     return ebadf();
   } else if (IsMetal()) {
@@ -144,6 +169,10 @@ ssize_t readv(int fd, const struct iovec *iov, int iovlen) {
   BEGIN_CANCELATION_POINT;
   rc = readv_impl(fd, iov, iovlen);
   END_CANCELATION_POINT;
+  if (!IsLinux() && _weaken(__ioacct))
+    _weaken(__ioacct)(false, rc);
+  if (rc > 0 && __inotify_watching && _weaken(__ino_fd))
+    _weaken(__ino_fd)(fd, IN_ACCESS);
   STRACE("readv(%d, [%s], %d) → %'ld% m", fd, DescribeIovec(rc, iov, iovlen),
          iovlen, rc);
   return rc;

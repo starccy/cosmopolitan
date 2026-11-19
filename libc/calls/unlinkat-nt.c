@@ -18,14 +18,26 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/errno.h"
+#include "libc/intrin/weaken.h"
+#include "libc/nt/enum/accessmask.h"
+#include "libc/nt/enum/creationdisposition.h"
+#include "libc/nt/enum/filesharemode.h"
+#include "libc/nt/struct/byhandlefileinformation.h"
+#include "libc/nt/struct/fileattributetaginformation.h"
+#include "libc/nt/enum/fileinfobyhandleclass.h"
 #include "libc/limits.h"
 #include "libc/nt/enum/fileflagandattributes.h"
+#include "libc/nt/createfile.h"
+#include "libc/nt/errors.h"
 #include "libc/nt/files.h"
 #include "libc/nt/runtime.h"
 #include "libc/str/str.h"
 #include "libc/sysv/consts/at.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/errno.h"
+
+void __inotify_unlinked(uint64_t);
+extern bool __inotify_watching;
 
 textwindows int sys_unlinkat_nt(int dirfd, const char *path, int flags) {
 
@@ -39,9 +51,33 @@ textwindows int sys_unlinkat_nt(int dirfd, const char *path, int flags) {
   if ((n = __mkntpathat(dirfd, path, path16)) == -1)
     return -1;
 
+  // a plain file goes through one handle, which says what it is and
+  // then deletes it, as DeleteFile() would after a look by name
+  uint32_t dwFileAttrs = -1u;
+  int64_t dh = -1;
+  if (!(flags & AT_REMOVEDIR)) {
+    dh = CreateFile(path16, kNtDelete | kNtFileReadAttributes,
+                    kNtFileShareRead | kNtFileShareWrite | kNtFileShareDelete,
+                    0, kNtOpenExisting,
+                    kNtFileFlagBackupSemantics | kNtFileFlagOpenReparsePoint,
+                    0);
+    if (dh == -1 && (GetLastError() == kNtErrorFileNotFound ||
+                     GetLastError() == kNtErrorPathNotFound))
+      return __fix_enotdir(__winerr(), path16);
+    struct NtFileAttributeTagInformation tag;
+    if (dh != -1 &&
+        GetFileInformationByHandleEx(dh, kNtFileAttributeTagInfo, &tag,
+                                     sizeof(tag)) &&
+        !(tag.FileAttributes & kNtFileAttributeDirectory)) {
+      dwFileAttrs = tag.FileAttributes;
+    } else if (dh != -1) {
+      CloseHandle(dh);
+      dh = -1;
+    }
+  }
+
   // get info about file (not following symlinks)
-  uint32_t dwFileAttrs;
-  if ((dwFileAttrs = GetFileAttributes(path16)) == -1u)
+  if (dh == -1 && (dwFileAttrs = GetFileAttributes(path16)) == -1u)
     return __fix_enotdir(__winerr(), path16);
   bool bIsActuallyDirectory = (dwFileAttrs & kNtFileAttributeDirectory) &&
                               !(dwFileAttrs & kNtFileAttributeReparsePoint);
@@ -62,17 +98,60 @@ textwindows int sys_unlinkat_nt(int dirfd, const char *path, int flags) {
     --n;
   char16_t save = path16[n];
   path16[n] = 0;
-  uint32_t dwParentAttrs;
-  if ((dwParentAttrs = GetFileAttributes(path16)) != -1u)
-    if (dwParentAttrs & kNtFileAttributeReadonly)
-      return eacces();
+  if (__dir_readonly_nt(path16)) {
+    if (dh != -1)
+      CloseHandle(dh);
+    return eacces();
+  }
   path16[n] = save;
+
+  // the index the inotify scanner wants, off the handle when there's one
+  uint64_t ino = 0;
+  bool watched = !(dwFileAttrs & kNtFileAttributeDirectory) &&
+                 _weaken(__inotify_unlinked) && _weaken(__inotify_watching) &&
+                 *_weaken(__inotify_watching);
+  if (dh != -1) {
+    if (watched) {
+      struct NtByHandleFileInformation fi;
+      if (GetFileInformationByHandle(dh, &fi))
+        ino = (uint64_t)fi.nFileIndexHigh << 32 | fi.nFileIndexLow;
+    }
+    // delete, with posix semantics, a read-only file included
+    uint32_t how = 1 | 2 | 0x10;
+    bool32 gone =
+        SetFileInformationByHandle(dh, kNtFileDispositionInfoEx, &how, 4);
+    CloseHandle(dh);
+    dh = -1;
+    if (gone) {
+      if (ino)
+        _weaken(__inotify_unlinked)(ino);
+      return 0;
+    }
+    // a file system without that goes the old way
+  }
 
   // unix unlink() is designed to delete read-only files
   // we need to explicitly clear the read-only status on win32
   if (dwFileAttrs & kNtFileAttributeReadonly)
     if (!SetFileAttributes(path16, dwFileAttrs & ~kNtFileAttributeReadonly))
       return eacces();
+
+  // the inotify scanner wants to know which file we deleted, see
+  // __inotify_unlinked(); the index is only worth a handle when a
+  // watch exists
+  if (watched && !ino) {
+    int64_t h = CreateFile(
+        path16, kNtFileReadAttributes,
+        kNtFileShareRead | kNtFileShareWrite | kNtFileShareDelete, 0,
+        kNtOpenExisting,
+        kNtFileFlagBackupSemantics | kNtFileFlagOpenReparsePoint, 0);
+    if (h != -1) {
+      struct NtByHandleFileInformation fi;
+      if (GetFileInformationByHandle(h, &fi))
+        ino = (uint64_t)fi.nFileIndexHigh << 32 | fi.nFileIndexLow;
+      CloseHandle(h);
+    }
+  }
 
   // now delete the file
   bool32 ok;
@@ -81,6 +160,8 @@ textwindows int sys_unlinkat_nt(int dirfd, const char *path, int flags) {
   } else {
     ok = DeleteFile(path16);
   }
+  if (ok && ino)
+    _weaken(__inotify_unlinked)(ino);
   if (!ok) {
     uint32_t dwErrorCode = GetLastError();
     if (dwFileAttrs & kNtFileAttributeReadonly)

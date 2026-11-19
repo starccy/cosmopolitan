@@ -42,6 +42,7 @@
 #include "libc/nt/struct/filenotifyinformation.h"
 #include "libc/nt/struct/overlapped.h"
 #include "libc/nt/struct/win32finddata.h"
+#include "libc/nt/synchronization.h"
 #include "libc/nt/thread.h"
 #include "libc/runtime/runtime.h"
 #include "libc/runtime/syslib.internal.h"
@@ -75,7 +76,10 @@
  * waits on, so a change is seen as it happens and an idle tree costs
  * nothing; the listing is still what's compared, the request only says
  * which directory to compare, and its rename pairs become IN_MOVED_FROM
- * and IN_MOVED_TO with a cookie. On XNU each watch holds an O_EVTONLY
+ * and IN_MOVED_TO with a cookie. The volume's change journal, read on
+ * every look, says which files another process wrote and closed, for
+ * IN_CLOSE_WRITE, and which names were renamed into a directory from
+ * somewhere unwatched. On XNU each watch holds an O_EVTONLY
  * descriptor with an EVFILT_VNODE filter on a kqueue the thread waits
  * on: a directory is compared as soon as its entries change, and a
  * watched file's writes, attribute changes, rename and deletion are
@@ -86,7 +90,7 @@
  * request get a safety scan every five seconds.
  *
  * What a scan can't report: IN_OPEN, IN_ACCESS and the IN_CLOSE pair have
- * no trace in a stat. A rename within a directory is paired by inode
+ * no trace in a stat (but see the journal above for IN_CLOSE_WRITE). A rename within a directory is paired by inode
  * number where the listing has one, so it's IN_MOVED_FROM and IN_MOVED_TO
  * with a cookie; a move between two directories is a delete and a
  * create, and on Windows a rename onto an existing name that no request
@@ -104,12 +108,25 @@
 #define INOTIFY_SWEEP_MS    5000  // windows: scan of the request-backed watches
 #define INOTIFY_COALESCE_MS 2     // wait for the rest of a burst
 #define INOTIFY_NUDGE_MS    50    // windows: a nonblocking read waits this long for a round
+#define INOTIFY_START_MS    500   // xnu: and this long for a scanner that is starting
 
 // the completion keys of the scanner's port: a request's overlapped
 // says which, 0 is close() or InotifyWake(), this one is a reader
 // asking for a round right away
 #define kInotifyNudge 1
 #define INOTIFY_EVENT_SIZE  sizeof(struct inotify_event)
+#define INOTIFY_JOURNALS    4      // windows: volumes whose journal is read
+#define INOTIFY_JOURNAL_BUF 32768
+
+// <sync with winioctl.h>
+#define kNtFsctlQueryUsnJournal            0x000900f4u
+#define kNtFsctlReadUnprivilegedUsnJournal 0x000903abu
+#define kNtUsnReasonData                   0x00000007u  // overwrite, extend, truncation
+#define kNtUsnReasonFileCreate             0x00000100u
+#define kNtUsnReasonFileDelete             0x00000200u
+#define kNtUsnReasonRenameNewName          0x00002000u
+#define kNtUsnReasonClose                  0x80000000u
+// </sync with winioctl.h>
 
 // <sync with the xnu headers>
 #define XNU_O_EVTONLY    0x00008000
@@ -153,10 +170,66 @@ struct KeventXnu {
 struct InotifyRec {
   struct InotifyRec *next;
   size_t size;  // of the inotify_event that follows
+  char origin;  // a change found by a scan 's', or reported by its call 'c'
+};
+
+struct NtUsnJournalData {
+  uint64_t UsnJournalID;
+  int64_t FirstUsn;
+  int64_t NextUsn;
+  int64_t LowestValidUsn;
+  int64_t MaxUsn;
+  uint64_t MaximumSize;
+  uint64_t AllocationDelta;
+};
+
+struct NtReadUsnJournalData {
+  int64_t StartUsn;
+  uint32_t ReasonMask;
+  uint32_t ReturnOnlyOnClose;
+  uint64_t Timeout;
+  uint64_t BytesToWaitFor;
+  uint64_t UsnJournalID;
+};
+
+struct NtUsnRecord {
+  uint32_t RecordLength;
+  uint16_t MajorVersion;
+  uint16_t MinorVersion;
+  uint64_t FileReferenceNumber;
+  uint64_t ParentFileReferenceNumber;
+  int64_t Usn;
+  int64_t TimeStamp;
+  uint32_t Reason;
+  uint32_t SourceInfo;
+  uint32_t SecurityId;
+  uint32_t FileAttributes;
+  uint16_t FileNameLength;
+  uint16_t FileNameOffset;
+};
+
+// windows: a volume's change journal and how far it's been read
+struct InotifyJournal {
+  int64_t handle;  // 0 when the volume has none that can be read
+  uint64_t dev;
+  uint64_t id;
+  int64_t next;
+};
+
+// a file the journal says was written and closed, for the watch to
+// report once the scan has seen what the writes did
+struct InotifyClosed {
+  int wd;
+  bool data;  // and its contents changed
+  uint64_t ino;
 };
 
 struct InotifyKid {
   char *name;
+  bool quiet;     // its change was reported as it happened, see __inotify_self
+  int64_t quietat;  // when, in InotifyNowMs() terms
+  bool unlinked;  // this process removed the name; kept while it holds the file
+  bool fresh;     // arrived in the last scan
   uint64_t ino;
   int64_t mtime;
   int64_t mtime_ns;
@@ -226,6 +299,11 @@ struct InotifyWatch {
   size_t nrenames;
   char **hints;  // names the host reported renamed since the last scan
   size_t nhints;
+  uint64_t *inohints;  // windows: and files, by index, renamed into here
+  size_t ninohints;
+  bool selfquiet;           // self changed as reported by __inotify_self
+  bool unlinked;            // removed by this process, IN_DELETE_SELF held
+                            // back while it keeps a descriptor open
   struct InotifyKid self;   // a file: its last stat
   struct InotifyKid *kids;  // a directory: its last listing, sorted by name
   size_t nkids;
@@ -238,6 +316,7 @@ struct Inotify {
   int refs;
   int next_wd;
   int inflight;   // windows: requests that haven't landed
+  bool selfpush;  // __inotify_self() is the one pushing
   int64_t port;   // windows: where they land
   int kq;         // xnu: where the vnode filters are, or -1
   bool fs;         // xnu: watched through fsevents rather than the kqueue
@@ -257,6 +336,11 @@ struct Inotify {
   uint32_t rounds;        // scanner passes, for the nudge below
   pthread_cond_t rounded;
   bool nudged;  // xnu: a reader asked for a full look
+  struct InotifyJournal jrn[INOTIFY_JOURNALS];
+  int njrn;
+  char *jbuf;
+  struct InotifyClosed *closed;
+  size_t nclosed;
   bool overflow;  // IN_Q_OVERFLOW is the last record queued
   size_t queued;
   struct InotifyRec *head;
@@ -330,6 +414,9 @@ static void InotifyRenamesFree(struct InotifyWatch *w) {
   free(w->hints);
   w->hints = 0;
   w->nhints = 0;
+  free(w->inohints);
+  w->inohints = 0;
+  w->ninohints = 0;
 }
 
 // the request in flight is cancelled and freed when it lands; in a forked
@@ -388,6 +475,11 @@ static void InotifyFree(struct Inotify *in, bool live) {
   }
   if (in->port && live)
     CloseHandle(in->port);
+  for (int i = 0; i < in->njrn; ++i)
+    if (in->jrn[i].handle && live)
+      CloseHandle(in->jrn[i].handle);
+  free(in->jbuf);
+  free(in->closed);
   if (in->kq >= 0 && live)
     sys_close(in->kq);
   pthread_mutex_destroy(&in->lock);
@@ -417,9 +509,44 @@ static void InotifyPush(struct Inotify *in, int wd, uint32_t mask,
       n = NAME_MAX;
     len = ROUNDUP(n + 1, INOTIFY_EVENT_SIZE);
   }
+  // linux drops an event identical to the last one queued
+  if (in->head) {
+    struct InotifyRec *last = (struct InotifyRec *)((char *)in->tail -
+                                                   offsetof(struct InotifyRec, next));
+    struct inotify_event *lv = (struct inotify_event *)(last + 1);
+    if (last->size == INOTIFY_EVENT_SIZE + len && lv->wd == wd &&
+        lv->mask == mask && lv->cookie == cookie &&
+        (!len || !strncmp(lv->name, name, n + 1)))
+      return;
+  }
+  // a change the scan found and the call that made it reported, in
+  // either order, is one event: the other one queued unread is it. the
+  // call reports the watches in the order linux does, so the scan's copy
+  // that got in first gives way to it
+  char origin = in->selfpush ? 'c' : 's';
+  if (mask & (IN_MODIFY | IN_ATTRIB)) {
+    for (struct InotifyRec **pq = &in->head, *q; (q = *pq); pq = &q->next) {
+      struct inotify_event *qv = (struct inotify_event *)(q + 1);
+      if (q->origin && q->origin != origin &&
+          q->size == INOTIFY_EVENT_SIZE + len && qv->wd == wd &&
+          qv->mask == mask && (!len || !strncmp(qv->name, name, n + 1))) {
+        if (origin == 's') {
+          q->origin = 0;
+          return;
+        }
+        if (!(*pq = q->next))
+          in->tail = pq;
+        --in->queued;
+        free(q);
+        origin = 0;
+        break;
+      }
+    }
+  }
   struct InotifyRec *r = malloc(sizeof(*r) + INOTIFY_EVENT_SIZE + len);
   if (!r)
     return;
+  r->origin = (mask & (IN_MODIFY | IN_ATTRIB)) ? origin : 0;  // 0: paired
   struct inotify_event *ev = (struct inotify_event *)(r + 1);
   r->next = 0;
   r->size = INOTIFY_EVENT_SIZE + len;
@@ -455,7 +582,7 @@ static void InotifyEmit(struct Inotify *in, struct InotifyWatch *w,
 
 static void InotifyKidFromStat(struct InotifyKid *k, const struct stat *st) {
   k->ino = st->st_ino;
-  k->birth = IsLinux() ? 0 : st->st_birthtim.tv_sec;
+  k->birth = IsLinux() ? 0 : st->st_birthtime;
   k->mtime = st->st_mtim.tv_sec;
   k->mtime_ns = st->st_mtim.tv_nsec;
   k->size = st->st_size;
@@ -537,8 +664,8 @@ static int InotifyListNt(const char *path, struct InotifyKid **out,
       if (len <= NAME_MAX) {
         memcpy(name16, e->FileName, len * 2);
         name16[len] = 0;
-        if (tprecode16to8(name, PATH_MAX, name16).ax && strcmp(name, ".") &&
-            strcmp(name, "..")) {
+        if (__ntname_unmap(name, tprecode16to8(name, PATH_MAX, name16).ax) &&
+            strcmp(name, ".") && strcmp(name, "..")) {
           struct InotifyKid *k = InotifyKidNew(&kids, &n, &cap, name);
           if (!k) {
             InotifyKidsFree(kids, n);
@@ -780,7 +907,7 @@ static int (*InotifyFsgetpath(void))(char *, size_t, int32_t[2], uint64_t) {
 // windows: turns \\?\C:\x\y into /C/x/y and \\?\UNC\h\s into //h/s
 static bool InotifyNtPath(const char16_t *p16, char *buf, size_t size) {
   char tmp[PATH_MAX];
-  if (!tprecode16to8(tmp, sizeof(tmp), p16).ax)
+  if (!__ntname_unmap(tmp, tprecode16to8(tmp, sizeof(tmp), p16).ax))
     return false;
   char *p = tmp;
   if (!strncmp(p, "\\\\?\\", 4))
@@ -899,10 +1026,137 @@ static bool InotifyHinted(struct InotifyWatch *w, const char *name) {
   return false;
 }
 
+// windows: files this process unlinked lately, by file index. NT deletes
+// a file that's still open by moving it to \$Extend\$Deleted, which the
+// directory reports as a rename with no new name, the shape a move to
+// another directory has too. unlink() leaves the index here so the scan
+// can tell the two apart; another process's such delete still reads as
+// a move.
+extern bool __inotify_watching;  // inoself.c
+static struct {
+  uint64_t ino;
+  int64_t ms;
+} g_unlinked[32];
+static unsigned g_unlinked_at;
+static pthread_mutex_t g_unlinked_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void __inotify_unlinked(uint64_t ino) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  STRACE("inotify: unlinked file index %#lx", ino);
+  pthread_mutex_lock(&g_unlinked_lock);
+  g_unlinked[g_unlinked_at].ino = ino;
+  g_unlinked[g_unlinked_at].ms = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+  g_unlinked_at = (g_unlinked_at + 1) % ARRAYLEN(g_unlinked);
+  pthread_mutex_unlock(&g_unlinked_lock);
+}
+
+// windows: files this process wrote lately, by file index. a directory
+// reports a write only once the writer flushes or closes, since that's
+// when its size and times move; linux reports every write. write()
+// leaves the index here and the next round emits IN_MODIFY for the
+// entry of a watched directory that has it.
+static struct {
+  uint64_t ino;
+} g_written[64];
+static unsigned g_nwritten;
+
+void __inotify_wrote(uint64_t ino) {
+  pthread_mutex_lock(&g_unlinked_lock);
+  bool seen = false;
+  for (unsigned i = 0; i < g_nwritten && !seen; ++i)
+    seen = g_written[i].ino == ino;
+  if (!seen && g_nwritten < ARRAYLEN(g_written))
+    g_written[g_nwritten++].ino = ino;
+  pthread_mutex_unlock(&g_unlinked_lock);
+}
+
+// windows: files this process closed lately after opening them for
+// writing. its own close already said IN_CLOSE_WRITE, so the journal's
+// record of the same close is passed over
+static struct {
+  uint64_t ino;
+  int64_t when;  // in the journal's clock
+} g_closed[32];
+static unsigned g_closed_at;
+
+void __inotify_closed(uint64_t ino) {
+  struct NtFileTime ft;
+  GetSystemTimeAsFileTime(&ft);
+  pthread_mutex_lock(&g_unlinked_lock);
+  g_closed[g_closed_at].ino = ino;
+  g_closed[g_closed_at].when = (int64_t)ft.dwHighDateTime << 32 | ft.dwLowDateTime;
+  g_closed_at = (g_closed_at + 1) % ARRAYLEN(g_closed);
+  pthread_mutex_unlock(&g_unlinked_lock);
+}
+
+static bool InotifyClosedByUs(uint64_t ino, int64_t when) {
+  bool r = false;
+  pthread_mutex_lock(&g_unlinked_lock);
+  for (size_t i = 0; i < ARRAYLEN(g_closed) && !r; ++i) {
+    // the handle goes a moment after the call notes it
+    if (g_closed[i].ino == ino && when >= g_closed[i].when - 500000 &&
+        when <= g_closed[i].when + 5000000) {
+      g_closed[i].ino = 0;
+      r = true;
+    }
+  }
+  pthread_mutex_unlock(&g_unlinked_lock);
+  return r;
+}
+
+static void InotifyDrainWrites(struct Inotify *in) {
+  uint64_t inos[ARRAYLEN(g_written)];
+  unsigned n;
+  pthread_mutex_lock(&g_unlinked_lock);
+  n = g_nwritten;
+  for (unsigned i = 0; i < n; ++i)
+    inos[i] = g_written[i].ino;
+  g_nwritten = 0;
+  pthread_mutex_unlock(&g_unlinked_lock);
+  for (unsigned i = 0; i < n; ++i)
+    for (size_t j = 0; j < in->nwatches; ++j) {
+      struct InotifyWatch *w = &in->watches[j];
+      if (w->dropped || !w->isdir || !(w->mask & IN_MODIFY))
+        continue;
+      for (size_t k = 0; k < w->nkids; ++k)
+        if (w->kids[k].ino == inos[i] && !w->kids[k].isdir) {
+          // a write through a descriptor of ours was reported as it
+          // happened, see __ino_fd()
+          if (!w->kids[k].quiet)
+            InotifyEmit(in, w, IN_MODIFY, 0, w->kids[k].name);
+          break;
+        }
+    }
+}
+
+static bool InotifyUnlinkedByUs(uint64_t ino) {
+  if (!ino)
+    return false;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  int64_t now = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+  bool r = false;
+  pthread_mutex_lock(&g_unlinked_lock);
+  for (size_t i = 0; i < ARRAYLEN(g_unlinked) && !r; ++i)
+    r = g_unlinked[i].ino == ino && now - g_unlinked[i].ms < 30000;
+  pthread_mutex_unlock(&g_unlinked_lock);
+  return r;
+}
+
 static int InotifyPendAdd(struct Inotify *in, struct InotifyWatch *w,
                           struct InotifyKid *k, bool came) {
   bool hint = InotifyHinted(w, k->name);
   char where[PATH_MAX];
+  for (size_t i = 0; came && !hint && i < w->ninohints; ++i)
+    hint = w->inohints[i] == k->ino;
+  if (hint && !came && IsWindows()) {
+    bool ours = InotifyUnlinkedByUs(k->ino);
+    STRACE("inotify: %s gone with a move hint, index %#lx, ours %d", k->name,
+           k->ino, ours);
+    if (ours)
+      hint = false;  // see __inotify_unlinked
+  }
   if (hint) {
   } else if (came) {
     // xnu's kqueue watches have nothing better to go by: a file made
@@ -911,6 +1165,10 @@ static int InotifyPendAdd(struct Inotify *in, struct InotifyWatch *w,
     // again within 15 seconds the old file's creation time back
     hint = IsXnu() && !in->fs && k->birth && w->listed &&
            k->birth < w->listed - 1;
+  } else if (IsWindows() && InotifyUnlinkedByUs(k->ino)) {
+    // still reachable by its index, but only because a handle keeps
+    // the deleted file alive (see __inotify_unlinked)
+    hint = false;
   } else {
     // still somewhere, so it went somewhere else
     hint = InotifyInoPath(w, k->ino, where, sizeof(where));
@@ -1030,7 +1288,7 @@ static void InotifyRoundEnd(struct Inotify *in) {
         InotifyEmit(in, fw, IN_MOVED_FROM | isdir, cookie, f->name);
       if (tw)
         InotifyEmit(in, tw, IN_MOVED_TO | isdir, cookie, t->name);
-    } else if (e->over >= 0 && p[e->over].pair >= 0) {
+    } else if (e->over >= 0 && (p[e->over].pair >= 0 || p[e->over].hint)) {
       // overwritten by a move from another directory
     } else if (w && e->hint) {
       InotifyEmit(in, w, (e->came ? IN_MOVED_TO : IN_MOVED_FROM) | isdir,
@@ -1059,6 +1317,27 @@ static void InotifyScanDir(struct Inotify *in, struct InotifyWatch *w) {
   struct InotifyKid *now = 0;
   size_t n = 0;
   int64_t listed = time(0);
+  if (w->unlinked)
+    return;
+  // names this process removed stay listed while it holds the file,
+  // off the comparison
+  struct InotifyKid *gonekids = 0;
+  size_t ngonekids = 0;
+  for (size_t i = 0; i < w->nkids;) {
+    if (!w->kids[i].unlinked) {
+      ++i;
+      continue;
+    }
+    struct InotifyKid *p = realloc(gonekids, (ngonekids + 1) * sizeof(*p));
+    if (p) {
+      gonekids = p;
+      gonekids[ngonekids++] = w->kids[i];
+    } else {
+      free(w->kids[i].name);
+    }
+    memmove(&w->kids[i], &w->kids[i + 1], (w->nkids - i - 1) * sizeof(*w->kids));
+    --w->nkids;
+  }
   if (InotifyList(w->path, &now, &n)) {
     if (errno == ENOENT || errno == ENOTDIR) {
       if (InotifyRelocate(in, w)) {
@@ -1106,11 +1385,29 @@ Listed:;
       } else {
         // a directory changes its times when its entries do, which
         // linux doesn't report on the parent
-        if (!p->isdir && (o->mtime != p->mtime || o->mtime_ns != p->mtime_ns ||
-                          o->size != p->size))
-          InotifyEmit(in, w, IN_MODIFY, 0, p->name);
-        if (o->mode != p->mode)
-          InotifyEmit(in, w, IN_ATTRIB | isdir, 0, p->name);
+        if (o->quiet) {
+          // already reported by the call that made the change. ntfs puts
+          // a file's new size and times in the directory's entry a little
+          // later, so a listing that doesn't show them yet keeps it quiet
+          // for the one that does
+          if (!p->isdir && o->mtime == p->mtime && o->mtime_ns == p->mtime_ns &&
+              o->size == p->size && InotifyNowMs() - o->quietat < 2000) {
+            p->quiet = true;
+            p->quietat = o->quietat;
+          }
+        } else {
+          // windows lists a mode made of the attributes, where stat()
+          // reads the file for the x bits, and a reparse point's size
+          // as zero
+          bool link = IsWindows() && S_ISLNK(p->mode);
+          if (!p->isdir && !link &&
+              (o->mtime != p->mtime || o->mtime_ns != p->mtime_ns ||
+               o->size != p->size))
+            InotifyEmit(in, w, IN_MODIFY, 0, p->name);
+          if (IsWindows() ? !!((o->mode ^ p->mode) & (S_IFMT | 0200))
+                          : o->mode != p->mode)
+            InotifyEmit(in, w, IN_ATTRIB | isdir, 0, p->name);
+        }
       }
     }
   }
@@ -1138,7 +1435,13 @@ Listed:;
       InotifyEmit(in, w, IN_MOVED_FROM | isdir, cookie, o->name);
       InotifyEmit(in, w, IN_MOVED_TO | isdir, cookie, p->name);
     } else if ((r = InotifyRenameFrom(w, o->name))) {
-      InotifyEmit(in, w, IN_MOVED_FROM | isdir, r->cookie, o->name);
+      STRACE("inotify: %s gone, renamed per the host, index %#lx", o->name,
+             o->ino);
+      if (IsWindows() && InotifyUnlinkedByUs(o->ino)) {
+        InotifyEmit(in, w, IN_DELETE | isdir, 0, o->name);
+      } else {
+        InotifyEmit(in, w, IN_MOVED_FROM | isdir, r->cookie, o->name);
+      }
     } else if (gone[b].twin &&
                (gone[b].twin->pair || InotifyRenameTo(w, o->name))) {
       // overwritten by a rename, which reports only the rename
@@ -1161,6 +1464,7 @@ Listed:;
     } else if ((r = InotifyRenameTo(w, p->name))) {
       InotifyEmit(in, w, IN_MOVED_TO | isdir, r->cookie, p->name);
     } else {
+      p->fresh = true;
       InotifyPendAdd(in, w, p, true);
     }
   }
@@ -1168,12 +1472,24 @@ Listed:;
   InotifyKidsFree(w->kids, w->nkids);
   w->kids = now;
   w->nkids = n;
+  for (size_t i = 0; i < ngonekids; ++i) {
+    struct InotifyKid *k = &gonekids[i];
+    if (_weaken(__ino_held) && _weaken(__ino_held)(w->vdev, k->ino, -1) &&
+        (w->kids = realloc(w->kids, (w->nkids + 1) * sizeof(*w->kids)))) {
+      w->kids[w->nkids++] = *k;
+    } else {
+      free(k->name);
+    }
+  }
+  free(gonekids);
   w->listed = listed;
   InotifyRenamesFree(w);
 }
 
 static void InotifyScanFile(struct Inotify *in, struct InotifyWatch *w) {
   struct stat st;
+  if (w->unlinked)
+    return;
   int rc = (w->mask & IN_DONT_FOLLOW) ? lstat(w->path, &st)
                                       : stat(w->path, &st);
   if ((in->fs || IsWindows()) && (rc ? errno == ENOENT || errno == ENOTDIR
@@ -1182,7 +1498,8 @@ static void InotifyScanFile(struct Inotify *in, struct InotifyWatch *w) {
     if (InotifyRelocate(in, w)) {
       rc = lstat(w->path, &st);
     } else {
-      InotifyEmit(in, w, IN_ATTRIB, 0, 0);
+      if (!w->selfquiet)
+        InotifyEmit(in, w, IN_ATTRIB, 0, 0);
       InotifyEmit(in, w, IN_DELETE_SELF, 0, 0);
       InotifyDrop(in, w);
       return;
@@ -1201,6 +1518,11 @@ static void InotifyScanFile(struct Inotify *in, struct InotifyWatch *w) {
     // replaced by rename: the kernel reports the link count changing on
     // the old inode, then drops the watch; this keeps watching the path
     InotifyEmit(in, w, IN_ATTRIB, 0, 0);
+  } else if (st.st_dev == 0x15) {
+    // procfs (see libc/procfs/stat.c): its times and sizes move on every
+    // look, and linux reports no change to such a file
+  } else if (w->selfquiet) {
+    // already reported by the call that made the change
   } else {
     if (now.mtime != w->self.mtime || now.mtime_ns != w->self.mtime_ns ||
         now.size != w->self.size)
@@ -1208,6 +1530,7 @@ static void InotifyScanFile(struct Inotify *in, struct InotifyWatch *w) {
     if (now.mode != w->self.mode)
       InotifyEmit(in, w, IN_ATTRIB, 0, 0);
   }
+  w->selfquiet = false;
   w->self = now;
 }
 
@@ -1247,6 +1570,8 @@ static bool InotifyPolled(struct InotifyWatch *w) {
 // one round: what left one directory and arrived in another is paired
 // once all of them have been looked at
 static void InotifyScan(struct Inotify *in, int which) {
+  if (IsWindows())
+    InotifyDrainWrites(in);
   in->round = true;
   if (!++in->roundno)
     ++in->roundno;
@@ -1408,10 +1733,11 @@ static void *InotifyScannerFs(struct Inotify *in) {
     if (in->fsrebuild)
       InotifyFsRebuild(in);
     bool polling = !in->stream || !src;
+    bool asked = in->nudged;
     pthread_mutex_unlock(&in->lock);
     now = InotifyNowMs();
     int64_t due = polling ? MIN(poll_due, sweep_due) : sweep_due;
-    double secs = due > now ? (due - now) / 1000. : 0;
+    double secs = due > now && !asked ? (due - now) / 1000. : 0;
     if (src) {
       g_cf.CFRunLoopRunInMode(g_cf.mode, secs, true);
     } else {
@@ -1613,6 +1939,193 @@ static struct InotifyWatch *InotifyWatchByWd(struct Inotify *in, int wd) {
   return 0;
 }
 
+// windows: finds the journal of the volume a watched directory is on.
+// the unprivileged read needs no more than traverse access to the volume
+// and leaves the names out of its records, which the listings have
+static void InotifyJournalOpen(struct Inotify *in, uint64_t dev, int64_t dir) {
+  for (int i = 0; i < in->njrn; ++i)
+    if (in->jrn[i].dev == dev)
+      return;
+  if (in->njrn == INOTIFY_JOURNALS)
+    return;
+  struct InotifyJournal *j = &in->jrn[in->njrn++];
+  j->dev = dev;
+  j->handle = 0;
+  char16_t *vol;
+  if (!(vol = malloc(PATH_MAX * sizeof(char16_t))))
+    return;
+  uint32_t n = GetFinalPathNameByHandle(dir, vol, PATH_MAX, kNtVolumeNameGuid);
+  char16_t *end = n && n < PATH_MAX ? strchr16(vol, u'}') : 0;
+  int64_t h = -1;
+  if (end) {
+    end[1] = 0;
+    h = CreateFile(vol, kNtFileTraverse | kNtSynchronize,
+                   kNtFileShareRead | kNtFileShareWrite | kNtFileShareDelete,
+                   0, kNtOpenExisting, 0, 0);
+  }
+  free(vol);
+  if (h == -1)
+    return;
+  uint32_t got;
+  struct NtUsnJournalData jd;
+  if (!DeviceIoControl(h, kNtFsctlQueryUsnJournal, 0, 0, &jd, sizeof(jd), &got,
+                       0)) {
+    STRACE("inotify: volume %#lx has no change journal% m", dev);
+    CloseHandle(h);
+    return;
+  }
+  j->handle = h;
+  j->id = jd.UsnJournalID;
+  j->next = jd.NextUsn;
+  STRACE("inotify: reading the change journal of volume %#lx from %ld", dev,
+         j->next);
+}
+
+static void InotifyJournalRecord(struct Inotify *in, struct NtUsnRecord *r,
+                                 uint32_t *tab, size_t mask) {
+  struct InotifyWatch *pw = 0, *fw = 0;
+  for (int which = 0; which < 2; ++which) {
+    uint64_t ino = which ? r->FileReferenceNumber : r->ParentFileReferenceNumber;
+    for (size_t h = (ino * 0x9e3779b97f4a7c15ull) >> 32;; ++h) {
+      uint32_t i = tab[h & mask];
+      if (!i)
+        break;
+      if (in->watches[i - 1].vino == ino) {
+        *(which ? &fw : &pw) = &in->watches[i - 1];
+        break;
+      }
+    }
+  }
+  if (pw && !pw->isdir)
+    pw = 0;
+  if (fw && fw->isdir)
+    fw = 0;
+  if (!pw && !fw)
+    return;
+  STRACE("inotify: journal says %#x for file index %#lx", r->Reason,
+         r->FileReferenceNumber);
+  if (pw && (r->Reason & kNtUsnReasonRenameNewName)) {
+    uint64_t *p = realloc(pw->inohints, (pw->ninohints + 1) * sizeof(*p));
+    if (p) {
+      pw->inohints = p;
+      p[pw->ninohints++] = r->FileReferenceNumber;
+    }
+    pw->dirty = true;
+  }
+  if (!(r->Reason & kNtUsnReasonClose) ||
+      (r->Reason & kNtUsnReasonFileDelete) ||
+      !(r->Reason & (kNtUsnReasonData | kNtUsnReasonFileCreate)) ||
+      (r->FileAttributes & kNtFileAttributeDirectory) ||
+      InotifyClosedByUs(r->FileReferenceNumber, r->TimeStamp))
+    return;
+  for (int which = 0; which < 2; ++which) {
+    struct InotifyWatch *w = which ? fw : pw;
+    if (!w || !(w->mask & IN_CLOSE_WRITE))
+      continue;
+    struct InotifyClosed *c =
+        realloc(in->closed, (in->nclosed + 1) * sizeof(*c));
+    if (!c)
+      return;
+    in->closed = c;
+    c[in->nclosed++] = (struct InotifyClosed){
+        w->wd, !!(r->Reason & kNtUsnReasonData), r->FileReferenceNumber};
+    w->dirty = true;
+  }
+}
+
+// windows: takes what the journals recorded since the last look. the
+// read doesn't wait. a record names its file and the directory holding
+// it by index, which is what the watches are looked up by
+static void InotifyJournalRead(struct Inotify *in) {
+  uint32_t *tab = 0;
+  size_t mask = 0;
+  for (int i = 0; i < in->njrn; ++i) {
+    struct InotifyJournal *j = &in->jrn[i];
+    if (!j->handle)
+      continue;
+    if (!in->jbuf && !(in->jbuf = malloc(INOTIFY_JOURNAL_BUF)))
+      return;
+    for (int rounds = 0; rounds < 64; ++rounds) {
+      uint32_t got = 0;
+      struct NtReadUsnJournalData rd = {
+          j->next, kNtUsnReasonClose | kNtUsnReasonRenameNewName, 0, 0, 0,
+          j->id};
+      if (!DeviceIoControl(j->handle, kNtFsctlReadUnprivilegedUsnJournal, &rd,
+                           sizeof(rd), in->jbuf, INOTIFY_JOURNAL_BUF, &got,
+                           0)) {
+        // the journal was trimmed past where this got to, or made anew
+        struct NtUsnJournalData jd;
+        STRACE("inotify: journal read failed% m");
+        if (DeviceIoControl(j->handle, kNtFsctlQueryUsnJournal, 0, 0, &jd,
+                            sizeof(jd), &got, 0) &&
+            (jd.UsnJournalID != j->id || jd.NextUsn != j->next)) {
+          j->id = jd.UsnJournalID;
+          j->next = jd.NextUsn;
+        } else {
+          CloseHandle(j->handle);
+          j->handle = 0;
+        }
+        break;
+      }
+      if (got < 8)
+        break;
+      j->next = *(int64_t *)in->jbuf;
+      if (got == 8)
+        break;
+      if (!tab) {
+        size_t n = 16;
+        while (n < in->nwatches * 2)
+          n *= 2;
+        if (!(tab = calloc(n, sizeof(*tab))))
+          return;
+        mask = n - 1;
+        for (size_t k = 0; k < in->nwatches; ++k) {
+          struct InotifyWatch *w = &in->watches[k];
+          if (w->dropped || !w->vino || w->vdev != j->dev)
+            continue;
+          size_t h = (w->vino * 0x9e3779b97f4a7c15ull) >> 32;
+          while (tab[h & mask])
+            ++h;
+          tab[h & mask] = k + 1;
+        }
+      }
+      for (uint32_t off = 8; off + sizeof(struct NtUsnRecord) <= got;) {
+        struct NtUsnRecord *r = (void *)(in->jbuf + off);
+        if (r->RecordLength < sizeof(*r) || r->RecordLength > got - off)
+          break;
+        if (r->MajorVersion == 2)
+          InotifyJournalRecord(in, r, tab, mask);
+        off += r->RecordLength;
+      }
+    }
+    free(tab);
+    tab = 0;
+  }
+}
+
+static struct InotifyKid *InotifyKidByIno(struct InotifyWatch *, uint64_t,
+                                          uint64_t);
+
+// after the scan, so the name is listed and what the writes changed is
+// already queued
+static void InotifyJournalCloses(struct Inotify *in) {
+  for (size_t i = 0; i < in->nclosed; ++i) {
+    struct InotifyWatch *w = InotifyWatchByWd(in, in->closed[i].wd);
+    struct InotifyKid *k;
+    if (!w) {
+    } else if (!w->isdir) {
+      InotifyEmit(in, w, IN_CLOSE_WRITE, 0, 0);
+    } else if ((k = InotifyKidByIno(w, in->closed[i].ino, 0))) {
+      // made, written and closed between two looks: the listing had
+      // nothing to compare the writes against
+      if (k->fresh && in->closed[i].data)
+        InotifyEmit(in, w, IN_MODIFY, 0, k->name);
+      InotifyEmit(in, w, IN_CLOSE_WRITE, 0, k->name);
+    }
+  }
+  in->nclosed = 0;
+}
+
 // windows: opens the directory the request is made on. the scanner sends
 // the request itself, since windows cancels a thread's i/o when it exits
 static void InotifyIoOpen(struct Inotify *in, struct InotifyWatch *w) {
@@ -1657,6 +2170,7 @@ static void InotifyIoOpen(struct Inotify *in, struct InotifyWatch *w) {
   io->issue = true;
   io->first = true;
   w->io = io;
+  InotifyJournalOpen(in, w->vdev, h);
   STRACE("inotify: wd %d watches %#s through a change request", w->wd, w->path);
 }
 
@@ -1725,7 +2239,8 @@ static void InotifyIoParse(struct Inotify *in, struct InotifyWatch *w,
         off + sizeof(*fni) + fni->FileNameLength <= bytes) {
       memcpy(name16, fni->FileName, n * 2);
       name16[n] = 0;
-      if (tprecode16to8(name, sizeof(name), name16).ax) {
+      if (__ntname_unmap(name, tprecode16to8(name, sizeof(name), name16).ax)) {
+        STRACE("inotify: host action %u on %s", fni->Action, name);
         if (fni->Action == kNtFileActionRenamedOldName) {
           free(from);
           from = strdup(name);
@@ -1752,7 +2267,7 @@ static bool InotifyIoNames(struct InotifyIo *io, uint32_t bytes) {
     if (n <= NAME_MAX && off + sizeof(*fni) + fni->FileNameLength <= bytes) {
       memcpy(name16, fni->FileName, n * 2);
       name16[n] = 0;
-      if (tprecode16to8(name, sizeof(name), name16).ax &&
+      if (__ntname_unmap(name, tprecode16to8(name, sizeof(name), name16).ax) &&
           !strcasecmp(name, io->name))
         return true;
     }
@@ -1771,6 +2286,10 @@ static void InotifyIoLanded(struct Inotify *in, struct InotifyLanded *l) {
          l->bytes, l->err);
   struct InotifyWatch *w = io->dead ? 0 : InotifyWatchByWd(in, io->wd);
   if (!w) {
+    // a watch dropped since the request went out still points at it
+    for (size_t i = 0; i < in->nwatches; ++i)
+      if (in->watches[i].io == io)
+        in->watches[i].io = 0;
     InotifyIoFree(io);
     return;
   }
@@ -1871,6 +2390,7 @@ static void *InotifyScannerNt(struct Inotify *in) {
     if (in->dead)
       goto Dead;
     now = InotifyNowMs();
+    InotifyJournalRead(in);
     if (now >= sweep_due) {
       InotifyScan(in, kInotifyAll);
       sweep_due = now + INOTIFY_SWEEP_MS;
@@ -1883,6 +2403,7 @@ static void *InotifyScannerNt(struct Inotify *in) {
       // directory may have changed before it did
       InotifyScan(in, kInotifyDirty);
     }
+    InotifyJournalCloses(in);
     InotifyIssue(in);  // a watch that followed its file has a new request
     ++in->rounds;
     pthread_cond_broadcast(&in->rounded);
@@ -1910,6 +2431,7 @@ Dead:
 
 static void *InotifyScanner(void *arg) {
   struct Inotify *in = arg;
+  __inotify_busy = true;  // its files aren't the program's doing
   if (IsWindows() && in->port)
     return InotifyScannerNt(in);
   if (in->fs && InotifyCfLoad())
@@ -1941,7 +2463,11 @@ static void InotifyWake(struct Inotify *in) {
 
 static struct Inotify *GetInotify(int fd) {
   if (!__isfdopen(fd)) {
-    ebadf();
+    // xnu's open() leaves files out of the table
+    if (!IsWindows() && fd >= 0 && __sys_fcntl(fd, F_GETFD, 0) != -1)
+      einval();
+    else
+      ebadf();
     return 0;
   }
   struct Fd *f = __get_pib()->fds.p + fd;
@@ -1952,10 +2478,207 @@ static struct Inotify *GetInotify(int fd) {
   return f->inotify;
 }
 
+// the watches of an inotify descriptor, for /proc/<pid>/fdinfo: cb gets
+// each live watch's number, mask and path, and a nonzero return stops
+// the walk. returns -1 with errno if fd isn't an inotify descriptor
+int __inotify_watches(int fd,
+                      int (*cb)(void *, int, uint32_t, const char *),
+                      void *arg) {
+  struct Inotify *in;
+  if (!(in = GetInotify(fd)))
+    return -1;
+  pthread_mutex_lock(&in->lock);
+  for (size_t i = 0; i < in->nwatches; ++i) {
+    struct InotifyWatch *w = &in->watches[i];
+    if (w->dropped)
+      continue;
+    if (cb(arg, w->wd, w->mask, w->path))
+      break;
+  }
+  pthread_mutex_unlock(&in->lock);
+  return 0;
+}
+
+// a forked child gets the instances but not the scanner threads, one of
+// which may have held a lock at the time: they start over unlocked
+static void InotifyForked(void) {
+  struct Fd *p = __get_pib()->fds.p;
+  for (int fd = 0, n = __get_pib()->fds.n; fd < n; ++fd) {
+    if (p[fd].kind != kFdEvent || !(p[fd].evflags & __EFD_INOTIFY) ||
+        !p[fd].inotify)
+      continue;
+    struct Inotify *in = p[fd].inotify;
+    pthread_mutex_init(&in->lock, 0);
+    pthread_cond_init(&in->rounded, 0);
+  }
+  pthread_mutex_init(&g_unlinked_lock, 0);
+}
+
+static void InotifyAtfork(void) {
+  pthread_atfork(0, 0, InotifyForked);
+}
+
+// the instances alive in this process, for __inotify_self()
+static struct Inotify *g_live[64];
+static size_t g_nlive;
+static pthread_mutex_t g_live_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void InotifyLiveAdd(struct Inotify *in) {
+  pthread_mutex_lock(&g_live_lock);
+  if (g_nlive < ARRAYLEN(g_live))
+    g_live[g_nlive++] = in;
+  pthread_mutex_unlock(&g_live_lock);
+}
+
+static void InotifyLiveDel(struct Inotify *in) {
+  pthread_mutex_lock(&g_live_lock);
+  for (size_t i = 0; i < g_nlive; ++i)
+    if (g_live[i] == in) {
+      g_live[i] = g_live[--g_nlive];
+      break;
+    }
+  pthread_mutex_unlock(&g_live_lock);
+}
+
+// a hard link makes two names with one inode: the hash of the name it
+// was opened by picks between them, see __ino_hash()
+static struct InotifyKid *InotifyKidByIno(struct InotifyWatch *w,
+                                          uint64_t ino, uint64_t namehash) {
+  struct InotifyKid *first = 0;
+  for (size_t k = 0; k < w->nkids; ++k)
+    if (w->kids[k].ino == ino) {
+      if (namehash && _weaken(__ino_hash) &&
+          _weaken(__ino_hash)(w->kids[k].name) == namehash)
+        return &w->kids[k];
+      if (!first)
+        first = &w->kids[k];
+    }
+  return first;
+}
+
+static struct InotifyKid *InotifyKidByName(struct InotifyWatch *w,
+                                           const char *name) {
+  for (size_t k = 0; k < w->nkids; ++k)
+    if (!strcmp(w->kids[k].name, name))
+      return &w->kids[k];
+  return 0;
+}
+
+// a name this process made or removed in a watched directory goes into
+// or out of its listing now, so the scanner's next look has nothing
+// new to say about it
+static void InotifyKidsMade(struct InotifyWatch *w, const char *name,
+                            const struct stat *st) {
+  if (InotifyKidByName(w, name))
+    return;
+  struct InotifyKid *p = realloc(w->kids, (w->nkids + 1) * sizeof(*p));
+  if (!p)
+    return;
+  w->kids = p;
+  struct InotifyKid *k = &w->kids[w->nkids];
+  bzero(k, sizeof(*k));
+  if (!(k->name = strdup(name)))
+    return;
+  InotifyKidFromStat(k, st);
+  ++w->nkids;
+  qsort(w->kids, w->nkids, sizeof(*w->kids), InotifyKidCompare);
+}
+
+
+/**
+ * Reports what this process just did to a file, see inoself.c.
+ *
+ * @param st is the file, at least its device, inode and type
+ * @param pdev and pino name the directory it was reached in, 0 if unknown
+ * @param name is its name there, or null to find it by inode
+ * @param mask is the event
+ */
+void __inotify_self(const struct stat *st, int64_t pdev, int64_t pino,
+                    const char *name, uint64_t namehash, uint32_t mask) {
+  bool isdir = S_ISDIR(st->st_mode);
+  bool inode_only = !!(mask & 0x80000000u);
+  bool force = !!(mask & 0x08000000u);
+  bool inode_level = !!(mask & 0x10000000u);
+  mask &= ~(0x80000000u | 0x08000000u | 0x10000000u);
+  uint32_t dirbit = isdir ? IN_ISDIR : 0;
+  pthread_mutex_lock(&g_live_lock);
+  for (size_t i = 0; i < g_nlive; ++i) {
+    struct Inotify *in = g_live[i];
+    pthread_mutex_lock(&in->lock);
+    in->selfpush = true;
+    for (size_t j = 0; j < in->nwatches; ++j) {
+      struct InotifyWatch *w = &in->watches[j];
+      if (w->dropped)
+        continue;
+      bool self = st->st_ino && w->vdev == (uint64_t)st->st_dev &&
+                  w->vino == (uint64_t)st->st_ino;
+      // the watched thing itself
+      if (self && mask == IN_DELETE_SELF) {
+        if (!force && _weaken(__ino_held) &&
+            _weaken(__ino_held)(st->st_dev, st->st_ino, -1)) {
+          w->unlinked = true;
+        } else if (force && !w->unlinked) {
+          // a close of something that wasn't removed
+        } else {
+          InotifyEmit(in, w, IN_DELETE_SELF, 0, 0);
+          InotifyDrop(in, w);
+        }
+        continue;
+      }
+      // what this process removed is quiet under IN_EXCL_UNLINK, except
+      // for what's done to the inode rather than through its path
+      if (self && w->unlinked && (w->mask & IN_EXCL_UNLINK) && !inode_level)
+        continue;
+      if (self && mask != IN_CREATE && mask != IN_DELETE) {
+        InotifyEmit(in, w, mask | dirbit, 0, 0);
+        if (!w->isdir && (mask == IN_MODIFY || mask == IN_ATTRIB))
+          w->selfquiet = true;
+      }
+      if (!w->isdir)
+        continue;
+      // a change to a file's content or attributes is seen by every
+      // directory that lists it; linux tells only the one it was
+      // reached through
+      struct InotifyKid *k;
+      if (!name && (mask == IN_MODIFY || mask == IN_ATTRIB) &&
+          (k = InotifyKidByIno(w, st->st_ino, 0))) {
+        k->quiet = true;
+        k->quietat = InotifyNowMs();
+      }
+      // an entry of a watched directory
+      if (inode_only || !pino || w->vdev != (uint64_t)pdev ||
+          w->vino != (uint64_t)pino)
+        continue;
+      k = name ? InotifyKidByName(w, name)
+               : InotifyKidByIno(w, st->st_ino, namehash);
+      const char *kname = name ? name : k ? k->name : 0;
+      if (!kname)
+        continue;
+      if (k && k->unlinked && (w->mask & IN_EXCL_UNLINK) && !inode_level)
+        continue;
+      InotifyEmit(in, w, mask | dirbit, 0, kname);
+      if (mask == IN_CREATE) {
+        InotifyKidsMade(w, kname, st);
+      } else if (mask == IN_DELETE) {
+        if (k)
+          k->unlinked = true;
+      } else if (k && (mask == IN_MODIFY || mask == IN_ATTRIB)) {
+        k->quiet = true;
+        k->quietat = InotifyNowMs();
+      }
+    }
+    in->selfpush = false;
+    pthread_mutex_unlock(&in->lock);
+  }
+  pthread_mutex_unlock(&g_live_lock);
+}
+
 static int InotifyInit(int flags) {
   struct Inotify *in;
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
   if (flags & ~(IN_NONBLOCK | IN_CLOEXEC))
     return einval();
+  pthread_once(&once, InotifyAtfork);
   if (!(in = calloc(1, sizeof(*in))))
     return -1;
   int fd = __eventfd_emu(0, (flags & IN_NONBLOCK ? EFD_NONBLOCK : 0) |
@@ -1992,14 +2715,27 @@ static int InotifyInit(int flags) {
   f->flags = (f->flags & ~O_ACCMODE) | O_RDONLY;
   f->evflags |= __EFD_INOTIFY;
   f->inotify = in;
+  InotifyLiveAdd(in);
   return fd;
 }
 
+static int InotifyAddWatchBusy(struct Inotify *, const char *, uint32_t);
+static int InotifyRmWatchBusy(struct Inotify *, int);
+static void InotifyCloseBusy(struct Fd *, struct Inotify *);
+
 static int InotifyAddWatch(struct Inotify *in, const char *path,
                            uint32_t mask) {
-  struct stat st;
   if (!(mask & IN_ALL_EVENTS))
     return einval();
+  __inotify_busy = true;
+  int rc = InotifyAddWatchBusy(in, path, mask);
+  __inotify_busy = false;
+  return rc;
+}
+
+static int InotifyAddWatchBusy(struct Inotify *in, const char *path,
+                               uint32_t mask) {
+  struct stat st;
   if ((mask & IN_DONT_FOLLOW) ? lstat(path, &st) : stat(path, &st))
     return -1;
   bool isdir = S_ISDIR(st.st_mode);
@@ -2009,7 +2745,12 @@ static int InotifyAddWatch(struct Inotify *in, const char *path,
   pthread_mutex_lock(&in->lock);
   for (size_t i = 0; i < in->nwatches; ++i) {
     struct InotifyWatch *w = &in->watches[i];
-    if (w->dropped || strcmp(w->path, path))
+    // a watch is on an inode, which a hard link names as well and a
+    // symlink followed or not doesn't; the path tells where there's no
+    // inode number
+    if (w->dropped ||
+        (st.st_ino ? !(w->vino == st.st_ino && w->vdev == st.st_dev)
+                   : !!strcmp(w->path, path)))
       continue;
     if (mask & IN_MASK_CREATE) {
       pthread_mutex_unlock(&in->lock);
@@ -2084,6 +2825,13 @@ static int InotifyAddWatch(struct Inotify *in, const char *path,
 }
 
 static int InotifyRmWatch(struct Inotify *in, int wd) {
+  __inotify_busy = true;
+  int rc = InotifyRmWatchBusy(in, wd);
+  __inotify_busy = false;
+  return rc;
+}
+
+static int InotifyRmWatchBusy(struct Inotify *in, int wd) {
   pthread_mutex_lock(&in->lock);
   for (size_t i = 0; i < in->nwatches; ++i) {
     struct InotifyWatch *w = &in->watches[i];
@@ -2107,6 +2855,8 @@ static int InotifyRmWatch(struct Inotify *in, int wd) {
 static ssize_t InotifyTake(struct Inotify *in, int fd, struct Fd *f,
                            char *buf, size_t size) {
   ssize_t got = 0;
+  if (size < INOTIFY_EVENT_SIZE)
+    return einval();
   pthread_mutex_lock(&in->lock);
   if (in->head && in->head->size > size) {
     got = einval();
@@ -2150,11 +2900,17 @@ static bool InotifyNudge(struct Inotify *in) {
   }
   uint32_t round = in->rounds;
   bool woke = false;
+  int ms = INOTIFY_NUDGE_MS;
   if (IsWindows() && in->port) {
     woke = PostQueuedCompletionStatus(in->port, 0, kInotifyNudge, 0);
   } else if (in->fs && in->src) {
     in->nudged = true;
     woke = InotifyFsWake(in);
+  } else if (in->fs && !in->rl) {
+    // the scanner is still on its way up and takes the round first thing
+    in->nudged = true;
+    woke = true;
+    ms = INOTIFY_START_MS;
   } else if (in->kq >= 0) {
     struct KeventXnu k = {0, XNU_EVFILT_USER, 0, XNU_NOTE_TRIGGER};
     in->nudged = true;
@@ -2165,7 +2921,7 @@ static bool InotifyNudge(struct Inotify *in) {
     return false;
   }
   struct timespec deadline =
-      timespec_add(timespec_real(), timespec_frommillis(INOTIFY_NUDGE_MS));
+      timespec_add(timespec_real(), timespec_frommillis(ms));
   while (in->rounds == round && !in->dead)
     if (pthread_cond_timedwait(&in->rounded, &in->lock, &deadline))
       break;
@@ -2213,6 +2969,23 @@ ssize_t __inotify_read(int fd, struct Fd *f, void *buf, size_t size) {
   return rc;
 }
 
+// called by ioctl(FIONREAD) on an inotify descriptor: the bytes the
+// queued events add up to, after one round if nothing's queued yet
+int __inotify_fionread(int fd, struct Fd *f, uint32_t *out) {
+  struct Inotify *in = f->inotify;
+  for (int pass = 0;; ++pass) {
+    size_t n = 0;
+    pthread_mutex_lock(&in->lock);
+    for (struct InotifyRec *r = in->head; r; r = r->next)
+      n += r->size;
+    pthread_mutex_unlock(&in->lock);
+    if (n || pass || !InotifyNudge(in)) {
+      *out = n;
+      return 0;
+    }
+  }
+}
+
 // called by dup() on windows, where the table entry is copied
 void __inotify_ref(struct Fd *f) {
   struct Inotify *in = f->inotify;
@@ -2226,12 +2999,23 @@ void __inotify_close(struct Fd *f) {
   struct Inotify *in = f->inotify;
   if (!in)
     return;
+  __inotify_busy = true;
+  InotifyCloseBusy(f, in);
+  __inotify_busy = false;
+}
+
+static void InotifyCloseBusy(struct Fd *f, struct Inotify *in) {
   f->inotify = 0;
   pthread_mutex_lock(&in->lock);
   if (--in->refs > 0) {
     pthread_mutex_unlock(&in->lock);
     return;
   }
+  // off the registry before the scanner may free the instance: a
+  // __inotify_self() that found it there is done once this returns
+  pthread_mutex_unlock(&in->lock);
+  InotifyLiveDel(in);
+  pthread_mutex_lock(&in->lock);
   in->dead = true;
   bool scanning = InotifyScanning(in);
   bool live = InotifyLive(in);
@@ -2293,6 +3077,14 @@ int inotify_init(void) {
  * @return watch descriptor, or -1 w/ errno
  */
 int inotify_add_watch(int fd, const char *path, uint32_t mask) {
+  __inotify_watching = true;
+  // writes before the watch aren't its business
+  pthread_mutex_lock(&g_unlinked_lock);
+  g_nwritten = 0;
+  pthread_mutex_unlock(&g_unlinked_lock);
+  // unlinkat-nt.c only refers to the hook weakly, which the linker's
+  // section gc wouldn't keep by itself
+  asm("" : : "r"(__inotify_unlinked), "r"(__inotify_wrote));
   int rc;
   struct Inotify *in;
   if (!InotifyEmulated()) {

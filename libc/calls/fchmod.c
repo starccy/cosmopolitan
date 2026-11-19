@@ -21,8 +21,13 @@
 #include "libc/calls/syscall-nt.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/dce.h"
+#include "libc/calls/state.internal.h"
+#include "libc/errno.h"
 #include "libc/intrin/strace.h"
+#include "libc/intrin/weaken.h"
+#include "libc/sock/internal.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/sysv/consts/in.h"
 
 /**
  * Changes file permissions via open()'d file descriptor.
@@ -36,10 +41,36 @@ int fchmod(int fd, uint32_t mode) {
   int rc;
   if (__isfdkind(fd, kFdZip)) {
     rc = erofs();
+  } else if (IsXnu() && (__opath_xnu(fd) & 1)) {
+    rc = ebadf();
   } else if (IsLinux() || IsXnu() || IsFreebsd() || IsOpenbsd() || IsNetbsd()) {
     rc = sys_fchmod(fd, mode);
+    if (!rc && __inotify_watching && _weaken(__ino_fd))
+      _weaken(__ino_fd)(fd, IN_ATTRIB | __INO_INODE_LEVEL);
+    // linux lets a unix socket's mode be set before bind() makes its
+    // file, which then gets that mode; xnu has no mode on a socket, so
+    // the descriptor keeps it for bind(), see bind.c
+    if (rc == -1 && errno == EINVAL && IsXnu() && _weaken(__xnu_sock_type) &&
+        _weaken(__xnu_sock_type)(fd) != -1) {
+      __fds_lock();
+      if ((rc = __ensurefds_unlocked(fd)) != -1) {
+        __get_pib()->fds.p[fd].mode = 0140000 | (mode & 07777);
+        rc = 0;
+      }
+      __fds_unlock();
+    }
+  } else if (IsWindows() && (__isfdkind(fd, kFdSocket) ||
+                              (__isfdkind(fd, kFdFile) &&
+                               (__get_pib()->fds.p[fd].mode & 0170000) ==
+                                   0140000))) {
+    // a socket's mode is its inode's, which bind() gives the file it
+    // makes, see bind-nt.c
+    __get_pib()->fds.p[fd].mode = 0140000 | (mode & 07777);
+    rc = 0;
   } else if (IsWindows()) {
     rc = sys_fchmod_nt(fd, mode);
+    if (!rc && __inotify_watching && _weaken(__ino_fd))
+      _weaken(__ino_fd)(fd, IN_ATTRIB | __INO_INODE_LEVEL);
   } else {
     rc = enosys();
   }

@@ -20,10 +20,12 @@
 #include "libc/calls/calls.h"
 #include "libc/calls/cp.internal.h"
 #include "libc/calls/internal.h"
+#include "libc/calls/pty.internal.h"
 #include "libc/calls/struct/iovec.h"
 #include "libc/calls/struct/iovec.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/dce.h"
+#include "libc/errno.h"
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/strace.h"
 #include "libc/intrin/weaken.h"
@@ -34,13 +36,28 @@
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
 #include "libc/procfs/procfs.internal.h"
+#include "libc/sysv/consts/in.h"
+#include "libc/runtime/runtime.h"
 #undef read
 
 // a read for __xnu_unix_recv(), which shapes it like linux's
 static ssize_t XnuRead(struct XnuIo *a, int flags) {
+  ssize_t rc;
   if (a->iovlen == 1)
-    return sys_read(a->fd, a->iov[0].iov_base, a->iov[0].iov_len);
-  return sys_readv(a->fd, a->iov, a->iovlen);
+    rc = sys_read(a->fd, a->iov[0].iov_base, a->iov[0].iov_len);
+  else
+    rc = sys_readv(a->fd, a->iov, a->iovlen);
+  if (rc == -1 && errno == EFAULT)
+    rc = __xnu_read_prefix(a->fd, a->iov, a->iovlen, -1);
+  return rc;
+}
+
+// xnu takes a pty master to end of file once its last slave closed,
+// where linux reports an error there until a slave comes back
+static ssize_t PtyEof(int fd, ssize_t rc, size_t size) {
+  if (!rc && size && IsXnu() && __pty_ismaster(fd))
+    return eio();
+  return rc;
 }
 
 /**
@@ -81,7 +98,7 @@ ssize_t read(int fd, void *buf, size_t size) {
 
   // XNU and BSDs will EINVAL if requested bytes exceeds INT_MAX
   // this is inconsistent with Linux which ignores huge requests
-  size = MIN(size, 0x7ffff000);
+  size = MIN(size, 0x7fffffff & -(size_t)__pagesize);
 
   if (fd < 0) {
     rc = ebadf();
@@ -95,12 +112,19 @@ ssize_t read(int fd, void *buf, size_t size) {
         &(struct iovec){buf, size}, 1, -1);
   } else if (__isfdkind(fd, kFdEvent)) {
     rc = __eventfd_read(fd, buf, size);
+  } else if (IsXnu() && __opath_xnu(fd)) {
+    rc = ebadf();
+  } else if (IsXnuSilicon() && _weaken(__signalfd_read_xnu) &&
+             _weaken(__signalfd_read_xnu)(fd, buf, size, &rc)) {
+    // a signalfd
   } else if (IsXnu() && _weaken(__xnu_unix_recv)) {
     rc = _weaken(__xnu_unix_recv)(
         fd, 0, XnuRead,
         &(struct XnuIo){fd, &(struct iovec){buf, size}, 1});
+    rc = PtyEof(fd, rc, size);
   } else if (IsLinux() || IsXnu() || IsFreebsd() || IsOpenbsd() || IsNetbsd()) {
     rc = sys_read(fd, buf, size);
+    rc = PtyEof(fd, rc, size);
   } else if (fd >= __get_pib()->fds.n) {
     rc = ebadf();
   } else if (IsMetal()) {
@@ -111,6 +135,10 @@ ssize_t read(int fd, void *buf, size_t size) {
     rc = enosys();
   }
   END_CANCELATION_POINT;
+  if (!IsLinux() && _weaken(__ioacct))
+    _weaken(__ioacct)(false, rc);
+  if (rc > 0 && __inotify_watching && _weaken(__ino_fd))
+    _weaken(__ino_fd)(fd, IN_ACCESS);
   DATATRACE("read(%d, [%#.*hhs%s], %'zu) → %'zd% m", fd,
             (int)MAX(0, MIN(40, rc)), buf, rc > 40 ? "..." : "", size, rc);
   return rc;

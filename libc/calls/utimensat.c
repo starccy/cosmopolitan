@@ -22,6 +22,10 @@
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/strace.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/calls/internal.h"
+#include "libc/intrin/weaken.h"
+#include "libc/sysv/consts/in.h"
+#include "libc/sysv/consts/at.h"
 
 /**
  * Sets access/modified time on file, the modern way.
@@ -58,7 +62,7 @@
 int utimensat(int dirfd, const char *path, const struct timespec ts[2],
               int flags) {
   int rc;
-  if (kisdangerous(path) || (ts && kisdangerous(ts))) {
+  if ((path && kisdangerous(path)) || (ts && kisdangerous(ts))) {
     rc = efault();
   } else {
     rc = __utimens(dirfd, path, ts, flags);

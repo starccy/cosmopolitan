@@ -20,6 +20,9 @@
 #include "libc/calls/internal.h"
 #include "libc/calls/struct/stat.internal.h"
 #include "libc/dce.h"
+#include "libc/intrin/weaken.h"
+#include "libc/sysv/consts/s.h"
+uint64_t __xnu_socket_inode(int);
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/strace.h"
 #include "libc/intrin/weaken.h"
@@ -50,6 +53,14 @@ int fstat(int fd, struct stat *st) {
         (struct ZiposHandle *)(intptr_t)__get_pib()->fds.p[fd].handle, st);
   } else if (IsLinux() || IsXnu() || IsFreebsd() || IsOpenbsd() || IsNetbsd()) {
     rc = sys_fstat(fd, st);
+    // an inet socket's inode, the one /proc/net names it by, which xnu
+    // leaves at 0
+    if (!rc && IsXnu() && S_ISSOCK(st->st_mode) && !st->st_ino &&
+        _weaken(__xnu_socket_inode))
+      st->st_ino = _weaken(__xnu_socket_inode)(fd);
+    // linux's socket inodes are 0777
+    if (!rc && IsXnu() && S_ISSOCK(st->st_mode))
+      st->st_mode |= 0777;
   } else if (IsMetal()) {
     rc = sys_fstat_metal(fd, st);
   } else if (IsWindows()) {

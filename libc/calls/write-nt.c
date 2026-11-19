@@ -19,6 +19,7 @@
 #include "libc/calls/fifo.internal.h"
 #include "libc/sock/struct/msghdr.h"
 #include "libc/calls/internal.h"
+#include "libc/calls/pipesz.internal.h"
 #include "libc/calls/pty.internal.h"
 #include "libc/calls/sig.internal.h"
 #include "libc/calls/struct/iovec.h"
@@ -28,12 +29,18 @@
 #include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/dce.h"
 #include "libc/errno.h"
+#include "libc/nt/enum/filetype.h"
 #include "libc/intrin/atomic.h"
 #include "libc/intrin/fds.h"
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/nomultics.h"
 #include "libc/intrin/pgrp.h"
 #include "libc/intrin/weaken.h"
+#include "libc/nt/files.h"
+#include "libc/nt/struct/byhandlefileinformation.h"
+
+void __inotify_wrote(uint64_t);
+extern bool __inotify_watching;
 #include "libc/nt/console.h"
 #include "libc/nt/enum/consolemodeflags.h"
 #include "libc/nt/errors.h"
@@ -80,22 +87,19 @@ textwindows static ssize_t sys_write_nt_impl(int fd, void *data, size_t size,
     default:
       return ebadf();
   }
-  if (f->flags & _O_PATH)
+  // O_WRONLY|O_RDWR opens for neither, as on linux
+  if ((f->flags & _O_PATH) || (f->flags & O_ACCMODE) == O_ACCMODE)
     return ebadf();
+  if (f->pty) {
+    if (offset != -1)
+      return espipe();
+    return __pty_write_nt(f, data, size, waitmask);
+  }
 
   // determine win32 handle for writing
-  //
-  // if we're a detached process (e.g. setsid) that inherited a console
-  // file descriptor, then CONOUT$ can't be opened, because we have not
-  // got a console attached. in that case, use the inherited handle.
   int64_t handle = f->handle;
-  if (isconsole && _weaken(GetConsoleOutputHandle)) {
-    int64_t cot = _weaken(GetConsoleOutputHandle)();
-    if (cot && cot != -1)
-      handle = cot;
-  }
-  if (f->pty && _weaken(__pty_write_handle))
-    handle = _weaken(__pty_write_handle)(f);
+  if (isconsole && _weaken(GetConsoleOutputHandle))
+    handle = _weaken(GetConsoleOutputHandle)();
   bool fifo = f->kind == kFdFile && f->type == kFifoMark &&
               _weaken(__fifo_write_handle_nt);
   if (fifo)
@@ -125,9 +129,22 @@ textwindows static ssize_t sys_write_nt_impl(int fd, void *data, size_t size,
     _weaken(InterceptTerminalCommands)(data, size);
 
   // perform heavy lifting
-  ssize_t rc;
-  rc = sys_readwrite_nt(fd, data, size, offset, handle, waitmask,
-                        (void *)WriteFile);
+  ssize_t rc = 0;
+  // a pipe's quota here is more than its capacity, so a write takes
+  // what the capacity has room for, waiting for the reader when it has
+  // none, the way linux paces a writer at the buffer
+  if (f->kind == kFdFile && !f->pty && size &&
+      (f->mode & 0170000) != 0140000 && f->disk != 1 &&
+      GetFileType(handle) == kNtFileTypePipe) {
+    ssize_t fit = __pipe_take_nt(fd, f, handle, size, waitmask);
+    if (fit == -1)
+      return -1;
+    rc = fit;
+    size = fit;
+  }
+  if (rc != -2)
+    rc = sys_readwrite_nt(fd, data, size, offset, handle, waitmask,
+                          (void *)WriteFile);
   // a fifo whose readers left may have new ones on a later pipe
   if (rc == -2 && fifo &&
       (GetLastError() == kNtErrorBrokenPipe ||
@@ -160,6 +177,29 @@ textwindows static ssize_t sys_write_nt_impl(int fd, void *data, size_t size,
   }
 }
 
+// a pipe takes a write a piece at a time, each what its capacity has
+// room for, so a reader that leaves partway is seen between two pieces:
+// what went before it is returned, the way linux returns the part of a
+// write that fit before the pipe broke, with the SIGPIPE raised. a
+// write that won't wait stops at the first piece that would
+textwindows static ssize_t sys_write_nt_pipe(int fd, char *data, size_t size,
+                                             ssize_t opt_offset,
+                                             uint64_t waitmask) {
+  ssize_t total = 0;
+  while (size) {
+    size_t n = size < 65536 ? size : 65536;
+    ssize_t rc = sys_write_nt_impl(fd, data, n, opt_offset, waitmask);
+    if (rc == -1)
+      return total && errno != ECANCELED ? total : -1;
+    if (!rc)
+      break;
+    total += rc;
+    data += rc;
+    size -= rc;
+  }
+  return total;
+}
+
 textwindows static ssize_t sys_write_nt2(int fd, const struct iovec *iov,
                                          size_t iovlen, ssize_t opt_offset,
                                          uint64_t waitmask) {
@@ -169,12 +209,21 @@ textwindows static ssize_t sys_write_nt2(int fd, const struct iovec *iov,
     return einval();
   while (iovlen && !iov[0].iov_len)
     iov++, iovlen--;
+  struct Fd *f = __get_pib()->fds.p + fd;
+  if (f->kind == kFdFile && !f->disk)
+    f->disk = GetFileType(f->handle) == kNtFileTypeDisk ? 1 : 2;
+  bool pipe = f->kind == kFdFile && !f->pty && f->disk != 1 &&
+              GetFileType(f->handle) == kNtFileTypePipe;
   if (iovlen) {
     for (total = i = 0; i < iovlen; ++i) {
       if (!iov[i].iov_len)
         continue;
-      rc = sys_write_nt_impl(fd, iov[i].iov_base, iov[i].iov_len, opt_offset,
-                             waitmask);
+      if (pipe)
+        rc = sys_write_nt_pipe(fd, iov[i].iov_base, iov[i].iov_len,
+                               opt_offset, waitmask);
+      else
+        rc = sys_write_nt_impl(fd, iov[i].iov_base, iov[i].iov_len,
+                               opt_offset, waitmask);
       if (rc == -1) {
         if (total && errno != ECANCELED) {
           return total;
@@ -198,9 +247,14 @@ textwindows ssize_t sys_write_nt(int fd, const struct iovec *iov, size_t iovlen,
                                  ssize_t opt_offset) {
   ssize_t rc;
   struct Fd *f = __get_pib()->fds.p + fd;
+  // a socketpair message end that's shut down, or whose peer's read
+  // side is, takes nothing
+  if (f->kind == kFdFile && (f->mode & 0170000) == 0140000 &&
+      _weaken(__scm_msgpipe_epipe_nt) && _weaken(__scm_msgpipe_epipe_nt)(f, 0))
+    return -1;
   // a socketpair message from a process that has to say it sent it
   if (f->kind == kFdFile && (f->mode & 0170000) == 0140000 &&
-      f->credpid != __get_pib()->pid && opt_offset == -1 &&
+      opt_offset == -1 &&
       _weaken(__scm_msgpipe_send_nt))
     return _weaken(__scm_msgpipe_send_nt)(
         fd, &(struct msghdr){.msg_iov = (void *)iov, .msg_iovlen = iovlen}, 0);
@@ -211,6 +265,20 @@ textwindows ssize_t sys_write_nt(int fd, const struct iovec *iov, size_t iovlen,
   else
     rc = sys_write_nt2(fd, iov, iovlen, opt_offset, m);
   __sig_unblock(m);
+  // the inotify scanner wants to hear about writes, which a directory
+  // reports only on flush or close, see __inotify_wrote()
+  if (rc > 0 && f->kind == kFdFile && _weaken(__inotify_wrote) &&
+      _weaken(__inotify_watching) && *_weaken(__inotify_watching)) {
+    if (!f->ino) {
+      struct NtByHandleFileInformation fi;
+      if (GetFileInformationByHandle(f->handle, &fi)) {
+        f->dev = fi.dwVolumeSerialNumber;
+        f->ino = (uint64_t)fi.nFileIndexHigh << 32 | fi.nFileIndexLow;
+      }
+    }
+    if (f->ino)
+      _weaken(__inotify_wrote)(f->ino);
+  }
   if (_weaken(__epoll_rearm_out)) {
     size_t want = 0;
     for (size_t i = 0; i < iovlen; ++i)

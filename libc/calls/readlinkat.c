@@ -29,6 +29,7 @@
 #include "libc/stdio/sysparam.h"
 #include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/limits.h"
 #include "libc/str/str.h"
 #include "libc/calls/calls.h"
 #include "libc/calls/struct/stat.h"
@@ -60,13 +61,16 @@
  * @raise ENOMEM if insufficient memory was available to the impl
  * @asyncsignalsafe
  */
-// whether an absolute path names this process's own exe link
-static bool IsOwnExeLink(const char *path) {
+// whether an absolute path names a file `name` of this process's own
+// procfs directory, or of one of its threads'
+bool __is_own_proc_file(const char *path, const char *name) {
   if (strncmp(path, "/proc/", 6))
     return false;
   path += 6;
   if (!strncmp(path, "self/", 5)) {
     path += 5;
+  } else if (!strncmp(path, "thread-self/", 12)) {
+    return !strcmp(path + 12, name);
   } else {
     int pid = getpid();
     char num[12], *q = num + sizeof(num);
@@ -79,7 +83,49 @@ static bool IsOwnExeLink(const char *path) {
       return false;
     path += n + 1;
   }
-  return !strcmp(path, "exe");
+  // a thread's directory of this process, task/<tid>/
+  if (!strncmp(path, "task/", 5) && path[5] >= '0' && path[5] <= '9') {
+    path += 5;
+    while (*path >= '0' && *path <= '9')
+      ++path;
+    if (*path++ != '/')
+      return false;
+  }
+  return !strcmp(path, name);
+}
+
+bool __is_own_exe_link(const char *path) {
+  return __is_own_proc_file(path, "exe");
+}
+
+// the same for a path relative to a directory descriptor, as in
+// readlinkat(open("/proc/<pid>"), "exe"), and for an empty path
+// naming an O_PATH descriptor of the link's target
+static bool IsOwnExeLinkAt(int dirfd, const char *path) {
+  if (*path == '/')
+    return __is_own_exe_link(path);
+  if (dirfd == AT_FDCWD)
+    return false;
+  if (!*path)
+    return true;
+  char fdlink[32], full[PATH_MAX];
+  char *p = fdlink + sizeof(fdlink);
+  *--p = 0;
+  int n = dirfd;
+  do
+    *--p = '0' + n % 10;
+  while ((n /= 10));
+  p -= 14;
+  memcpy(p, "/proc/self/fd/", 14);
+  ssize_t got = sys_readlinkat(AT_FDCWD, p, full, sizeof(full) - 1);
+  if (got <= 0)
+    return false;
+  size_t len = strlen(path);
+  if (got + 1 + len >= sizeof(full))
+    return false;
+  full[got] = '/';
+  memcpy(full + got + 1, path, len + 1);
+  return __is_own_exe_link(full);
 }
 
 // whether link text names the ape loader rather than a program, the
@@ -143,8 +189,8 @@ ssize_t readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
     // loader when an ape is run through one. a program locating itself
     // this way would re-exec, self-update or find its resources next to
     // the loader, so answer with the program the loader ran instead
-    if (IsLinux() && bytes > 0 && IsOwnExeLink(path) &&
-        IsApeLoader(buf, bytes)) {
+    if (IsLinux() && bytes > 0 && IsApeLoader(buf, bytes) &&
+        IsOwnExeLinkAt(dirfd, path)) {
       const char *exe = GetProgramExecutableName();
       size_t n = strlen(exe);
       if (n && *exe == '/' && !IsApeLoader(exe, n)) {

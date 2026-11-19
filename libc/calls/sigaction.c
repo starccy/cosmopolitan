@@ -31,6 +31,7 @@
 #include "libc/calls/syscall_support-sysv.internal.h"
 #include "libc/calls/ucontext.h"
 #include "libc/dce.h"
+#include "libc/errno.h"
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/dll.h"
 #include "libc/intrin/kprintf.h"
@@ -197,6 +198,106 @@ static void sigaction_native2cosmo(union metasigaction *sa) {
   sa->cosmo.sa_handler = handler;
   sa->cosmo.sa_restorer = restorer;
   sa->cosmo.sa_mask = __mask2linux(masklo | (uint64_t)maskhi << 32);
+  bzero(sa->cosmo.__sa_pad, sizeof(sa->cosmo.__sa_pad));
+}
+
+/**
+ * Keeps a catcher on xnu's SIGBUS while the program has it at SIG_DFL.
+ *
+ * xnu reports a protection fault as SIGBUS where linux says SIGSEGV,
+ * see __sigenter_xnu, which tells the two apart and gives the fault
+ * SIGSEGV's disposition, the default one included. The table isn't
+ * touched, so sigaction() keeps reporting SIG_DFL.
+ */
+void __sigbus_catch_xnu(void) {
+  if (!IsXnuSilicon() || !__syslib)
+    return;
+  struct sigaction sa = {0};
+  sa.sa_sigaction = (sigaction_f)__sigenter_xnu;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  sa.sa_restorer = (void *)&__sigenter_xnu;
+  sigaction_cosmo2native((union metasigaction *)&sa);
+  __syslib->__sigaction(__linux2sig(SIGBUS), &sa, 0);
+}
+
+/**
+ * Puts the realtime signals' carrier on xnu's SIGIO, see rtsig-xnu.c:
+ * it runs with everything blocked.
+ */
+void __rtsig_carrier_install_xnu(void) {
+  struct sigaction sa = {0};
+  sa.sa_sigaction = (sigaction_f)__sigenter_xnu;
+  sa.sa_flags = SA_SIGINFO;
+  sa.sa_restorer = (void *)&__sigenter_xnu;
+  sa.sa_mask = -1;
+  sigaction_cosmo2native((union metasigaction *)&sa);
+  __syslib->__sigaction(23 /* xnu SIGIO */, &sa, 0);
+}
+
+__attribute__((__constructor__(70))) static void sigbus_catch_init(void) {
+  __sigbus_catch_xnu();
+}
+
+// a signal whose disposition is to ignore it, which xnu drops as it
+// comes even when it's blocked, where linux keeps it pending for
+// sigwait() and friends. SIGCHLD at SIG_IGN stays the kernel's: that's
+// its reaping of the children, and linux sends nothing then either
+static bool Ignored(int sig) {
+  intptr_t rva = __get_pib()->sighandrvas[sig - 1];
+  if (rva == (intptr_t)SIG_IGN)
+    return sig != SIGCHLD;
+  if (rva == (intptr_t)SIG_DFL)
+    return sig == SIGCHLD || sig == SIGWINCH || sig == SIGURG;
+  return false;
+}
+
+/**
+ * Keeps blocked signals xnu would drop, see Ignored().
+ *
+ * While a thread blocks such a signal a catcher stands in for the
+ * ignoring on the host, so the kernel holds the signal; __sigenter_xnu
+ * calls nothing for it when it's unblocked, which is what linux does.
+ *
+ * @param blocked has the signals a thread just blocked
+ * @param unblocked has the ones it just unblocked
+ */
+uint32_t __sig_held_xnu;  // the signals a catcher stands in for
+
+void __sig_hold_xnu(uint32_t blocked, uint32_t unblocked) {
+  if (!IsXnuSilicon() || !__syslib)
+    return;
+  for (int sig = 1; sig <= 31; ++sig) {
+    uint32_t bit = 1u << (sig - 1);
+    if (!((blocked | unblocked) & bit) || !Ignored(sig))
+      continue;
+    struct sigaction sa = {0};
+    if (blocked & bit) {
+      __sig_held_xnu |= bit;
+      sa.sa_sigaction = (sigaction_f)__sigenter_xnu;
+      sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+      sa.sa_restorer = (void *)&__sigenter_xnu;
+    } else {
+      __sig_held_xnu &= ~bit;
+      sa.sa_handler = (sighandler_t)(intptr_t)__get_pib()->sighandrvas[sig - 1];
+    }
+    sigaction_cosmo2native((union metasigaction *)&sa);
+    __syslib->__sigaction(__linux2sig(sig), &sa, 0);
+  }
+}
+
+/**
+ * Sends the SIGCHLD a reap took, see __sig_hold_xnu(): xnu's wait
+ * clears the pending SIGCHLD as it reaps a child, where linux leaves
+ * it. Called after a wait reaped one while SIGCHLD is held.
+ */
+void __sigchld_restore_xnu(void) {
+  uint64_t p[2] = {0};
+  if (!IsXnu() || !(__sig_held_xnu & (1u << (SIGCHLD - 1))))
+    return;
+  if (sys_sigpending(p, 8) == -1)
+    return;
+  if (!((uint32_t)p[0] & __linux2mask(1ull << (SIGCHLD - 1))))
+    sys_kill(getpid(), __linux2sig(SIGCHLD), 1);
 }
 
 static int __sigaction(int sig, const struct sigaction *act,
@@ -216,9 +317,9 @@ static int __sigaction(int sig, const struct sigaction *act,
   struct CosmoPib *pib = __get_pib();
   if (IsMetal())
     return enosys(); /* TODO: Signals on Metal */
-  if (!(1 <= sig && sig <= _NSIG))
+  if (!(1 <= sig && sig <= (IsXnuSilicon() ? 64 : _NSIG)))
     return einval();
-  if (sig == SIGKILL || sig == SIGSTOP)
+  if ((sig == SIGKILL || sig == SIGSTOP) && act)
     return einval();
   if (!act) {
     rva = (int32_t)(intptr_t)SIG_DFL;
@@ -234,7 +335,10 @@ static int __sigaction(int sig, const struct sigaction *act,
   }
   if (__vforked && rva != (intptr_t)SIG_DFL && rva != (intptr_t)SIG_IGN)
     return einval();
-  if (!IsWindows()) {
+  // xnu refuses even to report SIGKILL and SIGSTOP
+  // linux's realtime signals are all ours on xnu, see rtsig-xnu.c
+  bool ours = IsXnuSilicon() && sig >= 33;
+  if (!IsWindows() && !ours && !(IsXnu() && (sig == SIGKILL || sig == SIGSTOP))) {
     if (act) {
       memcpy(&copy, act, sizeof(copy));
       ap = &copy;
@@ -314,9 +418,17 @@ static int __sigaction(int sig, const struct sigaction *act,
           oldact->sa_handler != SIG_DFL &&  //
           oldact->sa_handler != SIG_IGN &&  //
           (IsFreebsd() || IsOpenbsd() || IsNetbsd() || IsXnu())) {
-        oldact->sa_handler = (sighandler_t)((uintptr_t)__executable_start +
-                                            pib->sighandrvas[sig - 1]);
+        // the kernel's handler is the trampoline; the table says whose,
+        // or that there is none (xnu's SIGBUS catcher, above)
+        unsigned oldrva2 = pib->sighandrvas[sig - 1];
+        oldact->sa_handler =
+            oldrva2 < kSigactionMinRva
+                ? (sighandler_t)(uintptr_t)oldrva2
+                : (sighandler_t)((uintptr_t)__executable_start + oldrva2);
       }
+      // SIG_DFL on xnu's SIGBUS means the catcher
+      if (act && IsXnuSilicon() && sig == SIGBUS && rva == (intptr_t)SIG_DFL)
+        __sigbus_catch_xnu();
     }
   } else {
     if (oldact) {
@@ -338,9 +450,33 @@ static int __sigaction(int sig, const struct sigaction *act,
       pib->sighandflags[sig - 1] = act->sa_flags;
       if (IsWindows() && __sig_ignored(sig))
         __sig_delete(sig);
+      if (ours)
+        __rtsig_sigaction_xnu(sig);
+      // a disposition the thread blocks under, see __sig_hold_xnu()
+      if (IsXnuSilicon() && sig <= 31 && Ignored(sig)) {
+        sigset_t cur;
+        if (!sys_sigprocmask(SIG_BLOCK, 0, &cur) && (cur & (1ull << (sig - 1))))
+          __sig_hold_xnu(1u << (sig - 1), 0);
+      }
     }
   }
   return rc;
+}
+
+// what the program installed for each signal. the handler table holds
+// 32-bit offsets into the image, so the function a signal really enters
+// is __sig_enter_user, which also lets a handler be a function of a
+// host library or code made at run time
+static void *__sig_user[NSIG];
+
+// puts back the errno of the code the signal interrupted
+static void __sig_enter_user(int sig, siginfo_t *si, void *ctx) {
+  void (*f)(int, siginfo_t *, void *) = __sig_user[sig - 1];
+  if (f) {
+    int e = errno;
+    f(sig, si, ctx);
+    errno = e;
+  }
 }
 
 /**
@@ -561,14 +697,28 @@ static int __sigaction(int sig, const struct sigaction *act,
  */
 int sigaction(int sig, const struct sigaction *act, struct sigaction *oldact) {
   int rc;
-  if (sig == SIGKILL || sig == SIGSTOP) {
+  if ((sig == SIGKILL || sig == SIGSTOP) && act) {
     rc = einval();
   } else if (kprintf_crash &&
              (sig == SIGABRT || sig == SIGSEGV || sig == SIGBUS ||
               sig == SIGFPE || sig == SIGILL)) {
     rc = 0;
   } else {
-    rc = __sigaction(sig, act, oldact);
+    struct sigaction mine;
+    bool slot = 1 <= sig && sig <= NSIG;
+    void *prev = slot ? __sig_user[sig - 1] : 0;
+    bool wrap = slot && act && !kisdangerous(act) &&
+                (intptr_t)act->sa_handler >= kSigactionMinRva;
+    if (wrap) {
+      mine = *act;
+      mine.sa_sigaction = __sig_enter_user;
+      __sig_user[sig - 1] = act->sa_handler;
+    }
+    rc = __sigaction(sig, wrap ? &mine : act, oldact);
+    if (wrap && rc == -1)
+      __sig_user[sig - 1] = prev;
+    if (!rc && oldact && oldact->sa_sigaction == __sig_enter_user)
+      oldact->sa_handler = prev;
   }
   STRACE("sigaction(%G, %s, [%s]) → %d% m", sig, DescribeSigaction(0, act),
          DescribeSigaction(rc, oldact), rc);

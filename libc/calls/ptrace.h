@@ -2,6 +2,9 @@
 #define COSMOPOLITAN_LIBC_CALLS_PTRACE_H_
 COSMOPOLITAN_C_START_
 
+enum __ptrace_request {
+  __PTRACE_REQUEST_RANGE = 0x7fffffff
+};
 #define PTRACE_TRACEME                         0
 #define PTRACE_PEEKTEXT                        1
 #define PTRACE_PEEKDATA                        2

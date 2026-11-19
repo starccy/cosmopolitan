@@ -50,6 +50,7 @@
 #define WIFSIGNALED(s)  (((signed char)(((s) & 0x7f) + 1) >> 1) > 0)
 #define WCOREDUMP(s)    ((s) & 0x80)
 #define WIFCONTINUED(s) (((s) & 0xffff) == 0xffff)
+#define W_EXITCODE(ret, sig) ((ret) << 8 | (sig))
 #define W_STOPCODE(s)   ((s) << 8 | 0x7f)
 
 COSMOPOLITAN_C_START_
@@ -80,6 +81,7 @@ int execle(const char *, const char *, ...) nullterminated((1)) libcesque __read
 int execlp(const char *, const char *, ...) nullterminated() libcesque __read_only(1) __read_only(2);
 int execv(const char *, char *const[]) libcesque __read_only(1) __read_only(2);
 int execve(const char *, char *const[], char *const[]) libcesque __read_only(1) __read_only(2) __read_only(3);
+int execveat(int, const char *, char *const[], char *const[], int) libcesque __read_only(2) __read_only(3) __read_only(4);
 int execvp(const char *, char *const[]) libcesque __read_only(1) __read_only(2);
 int faccessat(int, const char *, int, int) libcesque __read_only(2);
 int fchdir(int) libcesque;
@@ -192,6 +194,7 @@ unsigned sleep(unsigned) libcesque;
 unsigned ualarm(unsigned, unsigned) libcesque;
 unsigned umask(unsigned) libcesque;
 void sync(void) libcesque;
+long syscall(long, ...);
 
 #if defined(_COSMO_SOURCE) || defined(_GNU_SOURCE) || defined(_BSD_SOURCE)
 int madvise(void *, size_t, int);
@@ -202,6 +205,22 @@ void closefrom(int) libcesque;
 int syncfs(int) libcesque;
 int prctl(int, ...) libcesque;
 int gettid(void) libcesque;
+int tgkill(int, int, int) libcesque;
+int tkill(int, int) libcesque;
+int capget(void *, void *) libcesque;
+int capset(void *, const void *) libcesque;
+int brk(void *) libcesque;
+void *sbrk(intptr_t) libcesque;
+int unshare(int) libcesque;
+int setns(int, int) libcesque;
+int setdomainname(const char *, size_t) libcesque;
+int mlockall(int) libcesque;
+int munlockall(void) libcesque;
+int sync_file_range(int, int64_t, int64_t, unsigned);
+int readahead(int, int64_t, size_t);
+#define SYNC_FILE_RANGE_WAIT_BEFORE 1
+#define SYNC_FILE_RANGE_WRITE       2
+#define SYNC_FILE_RANGE_WAIT_AFTER  4
 int setresgid(unsigned, unsigned, unsigned) libcesque;
 int setresuid(unsigned, unsigned, unsigned) libcesque;
 int getresgid(unsigned *, unsigned *, unsigned *) libcesque __write_only(1) __write_only(2) __write_only(3);
@@ -239,6 +258,9 @@ int sys_mlockall(int) libcesque;
 int sys_munlock(const void *, size_t) libcesque __read_only(1);
 int sys_munlockall(void) libcesque;
 int sys_personality(uint64_t) libcesque;
+int sys_unshare(int) libcesque;
+int sys_setns(int, int) libcesque;
+int sys_setdomainname(const char *, size_t) libcesque;
 int sysctl(int *, unsigned, void *, size_t *, void *, size_t) libcesque __read_write(1) __read_write(4) __read_write(5);
 int sysctlbyname(const char *, void *, size_t *, void *, size_t) libcesque __read_only(1) __write_only(2) __read_write(3) __read_only(4);
 int sysctlnametomib(const char *, int *, size_t *) libcesque __read_only(1) __write_only(2) __read_write(3);

@@ -32,9 +32,9 @@ int __fcntl_setfd(int fd, ...) {
   va_start(va, fd);
   arg = va_arg(va, int);
   va_end(va);
-  if (arg & ~FD_CLOEXEC) {
-    rc = einval();
-  } else if (__isfdkind(fd, kFdZip) ||
+  // linux only looks at the close-on-exec bit
+  arg &= FD_CLOEXEC;
+  if (__isfdkind(fd, kFdZip) ||
              (__isfdkind(fd, kFdProc) && !IsWindows())) {
     if (arg == FD_CLOEXEC) {
       rc = 0;

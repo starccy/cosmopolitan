@@ -1,21 +1,31 @@
 #include "libc/calls/calls.h"
+#include "libc/calls/struct/stat.h"
 #include "libc/calls/xattr.h"
+#include "libc/sysv/consts/at.h"
+#include "libc/sysv/consts/s.h"
 #include "libc/dce.h"
+#include "libc/calls/internal.h"
+#include "libc/limits.h"
 #include "libc/errno.h"
 #include "libc/intrin/strace.h"
 #include "libc/intrin/weaken.h"
 #include "libc/mem/mem.h"
 #include "libc/str/str.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/sysv/pib.h"
+#include "libc/intrin/fds.h"
+#include "libc/sysv/consts/o.h"
+#include "libc/sysv/consts/in.h"
 
 // Extended attributes, with Linux's interface and name space on every
 // host that has them. Linux and NetBSD have this exact interface. XNU
 // spells the calls with a position and an options argument, and has no
 // l* forms, which XATTR_NOFOLLOW stands in for. FreeBSD keeps the name
 // space (user, system) as an argument, and lists names with a length
-// byte in front of each. Windows and OpenBSD have nothing comparable
-// and answer ENOTSUP, which is also what a file system without them
-// says on Linux.
+// byte in front of each. Windows keeps them in a stream of the file, see
+// xattr-nt.c, behind the same checks as xnu. OpenBSD has nothing
+// comparable and answers ENOTSUP, which is also what a file system
+// without them says on Linux.
 
 // the extra arguments are xnu's position and options, which linux and
 // netbsd ignore; except that the set calls take flags where xnu has its
@@ -56,6 +66,14 @@ int sys_extattr_delete_fd(int, int, const char *);
 #define EXTATTR_NAMESPACE_USER_freebsd   1
 #define EXTATTR_NAMESPACE_SYSTEM_freebsd 2
 
+ssize_t __xattr_nt(int, const char *, int, bool, const char *, void *, size_t,
+                   int);
+
+// a windows call of xattr-nt.c for the target
+#define NT(op, name, value, size, flags)                                  \
+  __xattr_nt(op, how == BY_FD ? 0 : t.path, how == BY_FD ? t.fd : -1, \
+             how == NOFOLLOW, name, value, size, flags)
+
 #define FOLLOW   0
 #define NOFOLLOW 1
 #define BY_FD    2
@@ -66,6 +84,80 @@ union Target {
   const char *path;
   int fd;
 };
+
+// linux's rules for a name, which xnu doesn't have: an empty one or one
+// past 255 bytes is ERANGE; a name space other than user, trusted,
+// system and security is ENOTSUP; trusted and security belong to root,
+// system to the kernel. 0 for a name that may go to the host
+#define NS_USER     1
+#define NS_TRUSTED  2
+#define NS_SYSTEM   3
+#define NS_SECURITY 4
+
+static int LinuxNameSpace(const char *name) {
+  if (!strncmp(name, "user.", 5))
+    return NS_USER;
+  if (!strncmp(name, "trusted.", 8))
+    return NS_TRUSTED;
+  if (!strncmp(name, "system.", 7))
+    return NS_SYSTEM;
+  if (!strncmp(name, "security.", 9))
+    return NS_SECURITY;
+  return 0;
+}
+
+static int LinuxNameCheck(const char *name) {
+  if (!name)
+    return efault();
+  size_t n = strlen(name);
+  if (!n || n > 255)
+    return erange();
+  if (!LinuxNameSpace(name))
+    return enotsup();
+  return 0;
+}
+
+// the kind of file at the target: 'l' a symlink (looked at with
+// NOFOLLOW), 'd' a device, 0 anything else
+static char LinuxFileKind(union Target t, int how) {
+  struct stat st;
+  int e = errno, rc;
+  if (how == BY_FD)
+    rc = fstat(t.fd, &st);
+  else
+    rc = fstatat(AT_FDCWD, t.path, &st, how == NOFOLLOW ? AT_SYMLINK_NOFOLLOW : 0);
+  errno = e;
+  if (rc == -1)
+    return 0;
+  if (S_ISLNK(st.st_mode))
+    return 'l';
+  if (S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode) || S_ISFIFO(st.st_mode) ||
+      S_ISSOCK(st.st_mode))
+    return 'd';
+  return 0;
+}
+
+// xnu: a path under /dev/shm is one of ours, see devshm-xnu.c
+static union Target Mapped(union Target t, int how, char *buf) {
+  if (how != BY_FD)
+    t.path = __xnu_devshm(t.path, buf, PATH_MAX);
+  return t;
+}
+
+// an O_PATH descriptor, which linux's f*xattr() refuse with EBADF
+static bool OPathFd(union Target t, int how) {
+  return how == BY_FD && t.fd >= 0 && t.fd < __get_pib()->fds.n &&
+         ((__get_pib()->fds.p[t.fd].flags & _O_PATH) ||
+          __get_pib()->fds.p[t.fd].xnuopath);
+}
+
+// xnu's errno for a name longer than its 127 bytes is linux's ERANGE
+// case; a missing attribute is ENODATA
+static ssize_t XnuError(ssize_t rc) {
+  if (rc == -1 && errno == ENAMETOOLONG)
+    errno = ERANGE;
+  return rc;
+}
 
 static int XnuFlags(int flags, int how) {
   int f = how == NOFOLLOW ? XATTR_NOFOLLOW_xnu : 0;
@@ -116,6 +208,8 @@ static ssize_t FreebsdList(union Target t, int how, int ns, void *buf,
 
 static ssize_t XGet(union Target t, int how, const char *name, void *value,
                     size_t size) {
+  char devshm[PATH_MAX];
+  t = Mapped(t, how, devshm);
   if (IsLinux() || IsNetbsd()) {
     switch (how) {
       case FOLLOW:
@@ -125,10 +219,36 @@ static ssize_t XGet(union Target t, int how, const char *name, void *value,
       default:
         return sys_fgetxattr(t.fd, name, value, size, 0, 0);
     }
-  } else if (IsXnu()) {
-    if (how == BY_FD)
-      return sys_fgetxattr(t.fd, name, value, size, 0, 0);
-    return sys_getxattr(t.path, name, value, size, 0, XnuFlags(0, how));
+  } else if (IsXnu() || IsWindows()) {
+    if (OPathFd(t, how))
+      return ebadf();
+    if (LinuxNameCheck(name))
+      return -1;
+    // a zero size asks the length, which xnu answers only to a null
+    // buffer. linux finds a missing buffer when it copies into it, so an
+    // empty value reads fine without one
+    bool missing = !value && size;
+    if (!size || missing)
+      value = 0;
+    if (missing)
+      size = 0;
+    int ns = LinuxNameSpace(name);
+    char kind = LinuxFileKind(t, how);
+    // nothing of these name spaces is on a device or a symlink, and the
+    // privileged ones hold nothing for a user
+    if (kind == 'd' || (kind == 'l' && ns == NS_USER) ||
+        ((ns == NS_TRUSTED || ns == NS_SECURITY) && geteuid()))
+      return enodata();
+    ssize_t rc;
+    if (IsWindows())
+      rc = NT('g', name, value, size, 0);
+    else if (how == BY_FD)
+      rc = XnuError(sys_fgetxattr(t.fd, name, value, size, 0, 0));
+    else
+      rc = XnuError(sys_getxattr(t.path, name, value, size, 0, XnuFlags(0, how)));
+    if (missing && rc > 0)
+      return efault();
+    return rc;
   } else if (IsFreebsd()) {
     int ns = FreebsdNamespace(&name);
     if (ns == -1)
@@ -149,6 +269,8 @@ static ssize_t XGet(union Target t, int how, const char *name, void *value,
 
 static int XSet(union Target t, int how, const char *name, const void *value,
                 size_t size, int flags) {
+  char devshm[PATH_MAX];
+  t = Mapped(t, how, devshm);
   if (flags & ~(XATTR_CREATE | XATTR_REPLACE))
     return einval();
   if (IsLinux() || IsNetbsd()) {
@@ -160,10 +282,30 @@ static int XSet(union Target t, int how, const char *name, const void *value,
       default:
         return sys_fsetxattr(t.fd, name, value, size, flags, 0);
     }
-  } else if (IsXnu()) {
+  } else if (IsXnu() || IsWindows()) {
+    if (OPathFd(t, how))
+      return ebadf();
+    if (LinuxNameCheck(name))
+      return -1;
+    if (!value && size)
+      return efault();
+    if (size > 65536)
+      return e2big();
+    int ns = LinuxNameSpace(name);
+    char kind = LinuxFileKind(t, how);
+    if (ns == NS_SYSTEM)
+      return enotsup();
+    if ((ns == NS_TRUSTED || ns == NS_SECURITY) && geteuid())
+      return eperm();
+    if (kind == 'l' || kind == 'd')
+      return eperm();
+    if (IsWindows())
+      return NT('s', name, (void *)value, size, flags);
     if (how == BY_FD)
-      return sys_fsetxattr(t.fd, name, value, size, 0, XnuFlags(flags, how));
-    return sys_setxattr(t.path, name, value, size, 0, XnuFlags(flags, how));
+      return XnuError(
+          sys_fsetxattr(t.fd, name, value, size, 0, XnuFlags(flags, how)));
+    return XnuError(
+        sys_setxattr(t.path, name, value, size, 0, XnuFlags(flags, how)));
   } else if (IsFreebsd()) {
     int ns = FreebsdNamespace(&name);
     if (ns == -1)
@@ -232,6 +374,8 @@ static ssize_t FreebsdListNames(union Target t, int how, int ns,
 }
 
 static ssize_t XList(union Target t, int how, char *list, size_t size) {
+  char devshm[PATH_MAX];
+  t = Mapped(t, how, devshm);
   if (IsLinux() || IsNetbsd()) {
     switch (how) {
       case FOLLOW:
@@ -241,10 +385,29 @@ static ssize_t XList(union Target t, int how, char *list, size_t size) {
       default:
         return sys_flistxattr(t.fd, list, size, 0);
     }
-  } else if (IsXnu()) {
-    if (how == BY_FD)
-      return sys_flistxattr(t.fd, list, size, 0);
-    return sys_listxattr(t.path, list, size, XnuFlags(0, how));
+  } else if (IsXnu() || IsWindows()) {
+    if (OPathFd(t, how))
+      return ebadf();
+    // linux finds a missing buffer when it copies into it, so an empty
+    // list reads fine without one
+    bool missing = !list && size;
+    if (!size || missing)
+      list = 0;
+    if (missing)
+      size = 0;
+    char kind = LinuxFileKind(t, how);
+    if (kind == 'd' || kind == 'l')
+      return 0;
+    ssize_t rc;
+    if (IsWindows())
+      rc = NT('l', 0, list, size, 0);
+    else if (how == BY_FD)
+      rc = sys_flistxattr(t.fd, list, size, 0);
+    else
+      rc = sys_listxattr(t.path, list, size, XnuFlags(0, how));
+    if (missing && rc > 0)
+      return efault();
+    return rc;
   } else if (IsFreebsd()) {
     size_t used = 0;
     if (FreebsdListNames(t, how, EXTATTR_NAMESPACE_USER_freebsd, "user.", list,
@@ -264,6 +427,8 @@ static ssize_t XList(union Target t, int how, char *list, size_t size) {
 }
 
 static int XRemove(union Target t, int how, const char *name) {
+  char devshm[PATH_MAX];
+  t = Mapped(t, how, devshm);
   if (IsLinux() || IsNetbsd()) {
     switch (how) {
       case FOLLOW:
@@ -273,10 +438,24 @@ static int XRemove(union Target t, int how, const char *name) {
       default:
         return sys_fremovexattr(t.fd, name, 0);
     }
-  } else if (IsXnu()) {
+  } else if (IsXnu() || IsWindows()) {
+    if (OPathFd(t, how))
+      return ebadf();
+    if (LinuxNameCheck(name))
+      return -1;
+    int ns = LinuxNameSpace(name);
+    char kind = LinuxFileKind(t, how);
+    if (ns == NS_SYSTEM)
+      return enotsup();
+    if ((ns == NS_TRUSTED || ns == NS_SECURITY) && geteuid())
+      return eperm();
+    if (kind == 'l' || kind == 'd')
+      return eperm();
+    if (IsWindows())
+      return NT('r', name, 0, 0, 0);
     if (how == BY_FD)
-      return sys_fremovexattr(t.fd, name, 0);
-    return sys_removexattr(t.path, name, XnuFlags(0, how));
+      return XnuError(sys_fremovexattr(t.fd, name, 0));
+    return XnuError(sys_removexattr(t.path, name, XnuFlags(0, how)));
   } else if (IsFreebsd()) {
     int ns = FreebsdNamespace(&name);
     if (ns == -1)
@@ -344,6 +523,8 @@ ssize_t fgetxattr(int fd, const char *name, void *value, size_t size) {
 int setxattr(const char *path, const char *name, const void *value,
              size_t size, int flags) {
   int rc = XSet((union Target){.path = path}, FOLLOW, name, value, size, flags);
+  if (!rc && __inotify_watching && _weaken(__ino_path))
+    _weaken(__ino_path)(AT_FDCWD, path, IN_ATTRIB, false);
   STRACE("setxattr(%#s, %#s, %p, %'zu, %#x) → %d% m", path, name, value, size,
          flags, rc);
   return rc;
@@ -356,6 +537,8 @@ int lsetxattr(const char *path, const char *name, const void *value,
               size_t size, int flags) {
   int rc =
       XSet((union Target){.path = path}, NOFOLLOW, name, value, size, flags);
+  if (!rc && __inotify_watching && _weaken(__ino_path))
+    _weaken(__ino_path)(AT_FDCWD, path, IN_ATTRIB, true);
   STRACE("lsetxattr(%#s, %#s, %p, %'zu, %#x) → %d% m", path, name, value,
          size, flags, rc);
   return rc;
@@ -367,6 +550,8 @@ int lsetxattr(const char *path, const char *name, const void *value,
 int fsetxattr(int fd, const char *name, const void *value, size_t size,
               int flags) {
   int rc = XSet((union Target){.fd = fd}, BY_FD, name, value, size, flags);
+  if (!rc && __inotify_watching && _weaken(__ino_fd))
+    _weaken(__ino_fd)(fd, IN_ATTRIB | __INO_INODE_LEVEL);
   STRACE("fsetxattr(%d, %#s, %p, %'zu, %#x) → %d% m", fd, name, value, size,
          flags, rc);
   return rc;
@@ -414,6 +599,8 @@ ssize_t flistxattr(int fd, char *list, size_t size) {
  */
 int removexattr(const char *path, const char *name) {
   int rc = XRemove((union Target){.path = path}, FOLLOW, name);
+  if (!rc && __inotify_watching && _weaken(__ino_path))
+    _weaken(__ino_path)(AT_FDCWD, path, IN_ATTRIB, false);
   STRACE("removexattr(%#s, %#s) → %d% m", path, name, rc);
   return rc;
 }
@@ -423,6 +610,8 @@ int removexattr(const char *path, const char *name) {
  */
 int lremovexattr(const char *path, const char *name) {
   int rc = XRemove((union Target){.path = path}, NOFOLLOW, name);
+  if (!rc && __inotify_watching && _weaken(__ino_path))
+    _weaken(__ino_path)(AT_FDCWD, path, IN_ATTRIB, true);
   STRACE("lremovexattr(%#s, %#s) → %d% m", path, name, rc);
   return rc;
 }
@@ -432,6 +621,8 @@ int lremovexattr(const char *path, const char *name) {
  */
 int fremovexattr(int fd, const char *name) {
   int rc = XRemove((union Target){.fd = fd}, BY_FD, name);
+  if (!rc && __inotify_watching && _weaken(__ino_fd))
+    _weaken(__ino_fd)(fd, IN_ATTRIB | __INO_INODE_LEVEL);
   STRACE("fremovexattr(%d, %#s) → %d% m", fd, name, rc);
   return rc;
 }

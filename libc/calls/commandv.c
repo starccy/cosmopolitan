@@ -17,6 +17,8 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/calls.h"
+#include "libc/calls/exesuffix.internal.h"
+#include "libc/sysv/consts/at.h"
 #include "libc/calls/struct/stat.h"
 #include "libc/dce.h"
 #include "libc/errno.h"
@@ -29,10 +31,15 @@
 #include "libc/sysv/errfuns.h"
 
 static bool commandv_is_executable(const char *path, bool *seen_eacces) {
-  if (!access(path, X_OK)) {
+  if (!__faccessat_plain(AT_FDCWD, path, X_OK, 0)) {
     struct stat st;
-    if (!stat(path, &st) && S_ISREG(st.st_mode))
-      return true;
+    if (!__fstatat_plain(AT_FDCWD, path, &st, 0)) {
+      if (S_ISREG(st.st_mode))
+        return true;
+      // a directory is what execve() refuses with EACCES
+      if (S_ISDIR(st.st_mode))
+        *seen_eacces = true;
+    }
   } else if (errno == EACCES) {
     *seen_eacces = true;
   }

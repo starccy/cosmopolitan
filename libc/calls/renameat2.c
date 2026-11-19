@@ -149,6 +149,11 @@ int renameat2(int olddirfd, const char *oldpath, int newdirfd,
                        __dirfd2host(newdirfd), newpath, flags);
     if (rc == -1 && errno == ENOSYS)
       rc = RenameEmulated(olddirfd, oldpath, newdirfd, newpath, flags);
+  } else if ((flags & RENAME_NOREPLACE) && __path_ends_in_dot(newpath)) {
+    // "." is there already
+    rc = eexist();
+  } else if (__path_ends_in_dot(oldpath) || __path_ends_in_dot(newpath)) {
+    rc = ebusy();
   } else if (IsXnu()) {
     rc = RenameXnu(olddirfd, oldpath, newdirfd, newpath, flags);
   } else if (IsWindows()) {

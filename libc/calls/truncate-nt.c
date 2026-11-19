@@ -22,10 +22,15 @@
 #include "libc/dce.h"
 #include "libc/nt/createfile.h"
 #include "libc/nt/enum/accessmask.h"
+#include "libc/calls/fifo.internal.h"
 #include "libc/nt/enum/creationdisposition.h"
 #include "libc/nt/enum/fileflagandattributes.h"
 #include "libc/nt/enum/filesharemode.h"
+#include "libc/nt/errors.h"
 #include "libc/nt/runtime.h"
+#include "libc/nt/process.h"
+#include "libc/str/str.h"
+#include "libc/sysv/errfuns.h"
 #if SupportsWindows()
 
 textwindows int sys_truncate_nt(const char *path, uint64_t length) {
@@ -34,6 +39,10 @@ textwindows int sys_truncate_nt(const char *path, uint64_t length) {
   uint16_t path16[PATH_MAX];
   if (__mkntpath(path, path16) == -1)
     return -1;
+  if (__fifo_path_nt(path16))
+    return einval();
+  if (!strcmp(path, "/dev/ptmx") || startswith(path, "/dev/pts/"))
+    return einval();
   BLOCK_SIGNALS;
   if ((fh = CreateFile(
            path16, kNtGenericWrite,
@@ -42,7 +51,13 @@ textwindows int sys_truncate_nt(const char *path, uint64_t length) {
     rc = sys_ftruncate_nt(fh, length);
     CloseHandle(fh);
   } else {
-    rc = __winerr();
+    uint32_t err = GetLastError();
+    if (err == kNtErrorSharingViolation && __nt_image_busy(path16)) {
+      rc = etxtbsy();
+    } else {
+      SetLastError(err);
+      rc = __winerr();
+    }
   }
   ALLOW_SIGNALS;
   return __fix_enotdir(rc, path16);

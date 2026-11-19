@@ -21,6 +21,7 @@
 #include "libc/calls/syscall-nt.internal.h"
 #include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/dce.h"
+#include "libc/intrin/maps.h"
 #include "libc/intrin/weaken.h"
 #include "libc/nt/enum/fileinfobyhandleclass.h"
 #include "libc/nt/errors.h"
@@ -67,6 +68,11 @@ textwindows int sys_ftruncate_nt(int64_t handle, uint64_t length) {
     switch (GetLastError()) {
       case kNtErrorAccessDenied:
         return einval();  // ftruncate() doesn't raise EACCES
+      case kNtErrorUserMappedFile:
+        // a view of ours stops the cut, see mmap.c
+        if (_weaken(__nt_truncate_views))
+          return _weaken(__nt_truncate_views)(handle, length);
+        return ebusy();
       default:
         return __winerr();
     }

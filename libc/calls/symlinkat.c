@@ -26,6 +26,9 @@
 #include "libc/sysv/consts/at.h"
 #include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/calls/internal.h"
+#include "libc/intrin/weaken.h"
+#include "libc/sysv/consts/in.h"
 
 /**
  * Creates symbolic link.
@@ -52,8 +55,12 @@ int symlinkat(const char *target, int newdirfd, const char *linkpath) {
     rc = enoent();
   } else if (!IsWindows()) {
     rc = sys_symlinkat(target, __dirfd2host(newdirfd), linkpath);
+    if (rc != -1 && IsXnu() && __inotify_watching && _weaken(__ino_path))
+      _weaken(__ino_path)(newdirfd, linkpath, IN_CREATE, true);
   } else {
     rc = sys_symlinkat_nt(target, newdirfd, linkpath);
+    if (rc != -1 && __inotify_watching && _weaken(__ino_path))
+      _weaken(__ino_path)(newdirfd, linkpath, IN_CREATE, true);
   }
   STRACE("symlinkat(%#s, %s, %#s) → %d% m", target, DescribeDirfd(newdirfd),
          linkpath, rc);

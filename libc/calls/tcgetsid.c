@@ -17,6 +17,8 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/internal.h"
+#include "libc/calls/pty.internal.h"
+#include "libc/intrin/weaken.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/calls/termios.h"
 #include "libc/dce.h"
@@ -35,8 +37,13 @@ int tcgetsid(int fd) {
   if (__isfdkind(fd, kFdZip)) {
     rc = enotty();
   } else if (IsWindows()) {
-    // a terminal here belongs to our own session
-    if (isatty(fd)) {
+    // a terminal here belongs to our own session, a pty to whichever
+    // session leader took it
+    if (__isfdopen(fd) && __get_pib()->fds.p[fd].pty &&
+        _weaken(__pty_tcgetsid_nt)) {
+      sid = _weaken(__pty_tcgetsid_nt)(__get_pib()->fds.p + fd);
+      rc = sid == -1 ? -1 : 0;
+    } else if (isatty(fd)) {
       sid = getsid(0);
       rc = sid == -1 ? -1 : 0;
     } else {

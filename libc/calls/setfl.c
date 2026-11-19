@@ -16,6 +16,8 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include "libc/calls/fasync.internal.h"
+#include "libc/intrin/weaken.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/intrin/fds.h"
@@ -35,8 +37,8 @@ textwindows int sys_fcntl_nt_setfl(struct Fd *fd, unsigned flags) {
   // - O_DIRECT       works but haven't tested
   //
   // the other bits are ignored.
-  unsigned allowed = O_APPEND | O_DIRECT | O_DSYNC | O_NONBLOCK;
-  unsigned needreo = O_APPEND | O_DIRECT | O_DSYNC;
+  unsigned allowed = O_APPEND | O_ASYNC | O_DIRECT | O_NONBLOCK | O_NOATIME;
+  unsigned needreo = O_APPEND;
   unsigned newflag = (fd->flags & ~allowed) | (flags & allowed);
 
   // linux refuses F_SETFL on an O_PATH descriptor
@@ -66,6 +68,9 @@ textwindows int sys_fcntl_nt_setfl(struct Fd *fd, unsigned flags) {
 
   // 1. ignore flags that aren't access mode flags
   // 2. return zero if nothing's changed
+  bool async_changed = (fd->flags ^ newflag) & O_ASYNC;
   fd->flags = newflag;
+  if (async_changed && _weaken(__fasync_toggle))
+    _weaken(__fasync_toggle)(fd - __get_pib()->fds.p, newflag & O_ASYNC);
   return 0;
 }

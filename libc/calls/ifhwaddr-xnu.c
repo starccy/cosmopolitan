@@ -11,6 +11,8 @@
 // length at 5, the address length at 6, name then address from byte 8
 int __xnu_ifhwaddr(const char *name, unsigned short *type,
                    unsigned char *addr, int *alen) {
+  if (!strcmp(name, "lo"))
+    name = "lo0";
   int mib[6] = {4 /* CTL_NET */, 17 /* PF_ROUTE */, 0, 0,
                 3 /* NET_RT_IFLIST */, 0};
   size_t len = 0, namelen = strlen(name);

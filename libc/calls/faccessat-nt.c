@@ -32,6 +32,7 @@
 #include "libc/nt/enum/filesharemode.h"
 #include "libc/nt/errors.h"
 #include "libc/nt/files.h"
+#include "libc/nt/process.h"
 #include "libc/nt/runtime.h"
 #include "libc/nt/struct/byhandlefileinformation.h"
 #include "libc/str/str.h"
@@ -113,11 +114,39 @@ TryAgain:
       flags |= AT_SYMLINK_NOFOLLOW;
       goto TryAgain;
     }
-    return __winerr();
+    // a name that is there, a link to nothing, leaves another last
+    // error than one that isn't, see fstatat-nt.c
+    int rc = __winerr();
+    if (!(flags & AT_SYMLINK_NOFOLLOW) &&
+        GetLastError() == kNtErrorFileNotFound) {
+      int64_t h = CreateFile(
+          path16, kNtFileReadAttributes,
+          kNtFileShareRead | kNtFileShareWrite | kNtFileShareDelete, 0,
+          kNtOpenExisting,
+          kNtFileFlagBackupSemantics | kNtFileFlagOpenReparsePoint, 0);
+      if (h != -1) {
+        CloseHandle(h);
+        SetLastError(kNtErrorCantResolveFilename);
+      } else {
+        SetLastError(kNtErrorFileNotFound);
+      }
+    }
+    return rc;
+  }
+
+  // a stored mode answers for its owner, see lxmode-nt.c
+  int rc = 0;
+  uint32_t lxmode;
+  if (amode != F_OK && __lxmode_get_nt(hFile, &lxmode)) {
+    if (((amode & R_OK) && !(lxmode & 0400)) ||
+        ((amode & W_OK) && !(lxmode & 0200)) ||
+        ((amode & X_OK) && !(lxmode & 0100)))
+      rc = eacces();
+    CloseHandle(hFile);
+    return rc;
   }
 
   // check for write and execute access
-  int rc = 0;
   if (amode & (W_OK | X_OK)) {
     struct NtByHandleFileInformation wst;
     if (!GetFileInformationByHandle(hFile, &wst))
@@ -125,7 +154,8 @@ TryAgain:
     // handle read-only files
     if (!rc)
       if (amode & W_OK)
-        if (wst.dwFileAttributes & kNtFileAttributeReadonly)
+        if ((wst.dwFileAttributes & kNtFileAttributeReadonly) &&
+            !(wst.dwFileAttributes & kNtFileAttributeDirectory))
           rc = eacces();
     // executables, directories, and symlinks are always executable
     if (!rc)

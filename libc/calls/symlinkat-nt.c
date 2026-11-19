@@ -26,6 +26,7 @@
 #include "libc/nt/files.h"
 #include "libc/nt/memory.h"
 #include "libc/str/str.h"
+#include "libc/errno.h"
 #include "libc/sysv/errfuns.h"
 
 struct Memory {
@@ -84,6 +85,7 @@ textwindows static int sys_symlinkat_nt_impl2(const char *target, int newdirfd,
     for (size_t i = 0; i < targetlen; ++i)
       if (m->target[i] == '/')
         m->target[i] = '\\';
+    __ntname_map(m->target, targetlen, 0);
     // check if dirname(link)/target is directory
     int resolvelen = linklen;
     // this will turn c:\foo into c:\ but c:\ will stay the same
@@ -100,9 +102,13 @@ textwindows static int sys_symlinkat_nt_impl2(const char *target, int newdirfd,
   }
 
   // create symbolic link
-  // TOODO(jart): this does nothing and returns true if dev mode isn't on
-  if (!CreateSymbolicLink(m->linkpath, m->target, dwFlags))
-    return __fix_enotdir(__winerr(), m->linkpath);
+  if (!CreateSymbolicLink(m->linkpath, m->target, dwFlags)) {
+    // a directory in the way is access denied here
+    int rc = __fix_enotdir(__winerr(), m->linkpath);
+    if (errno == EACCES && GetFileAttributes(m->linkpath) != -1u)
+      return eexist();
+    return rc;
+  }
 
   // we're done
   return 0;

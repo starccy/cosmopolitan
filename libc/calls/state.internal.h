@@ -3,6 +3,7 @@
 #include "libc/assert.h"
 #include "libc/calls/calls.h"
 #include "libc/nt/struct/securityattributes.h"
+#include "libc/intrin/atomic.h"
 #include "libc/thread/thread.h"
 #include "libc/thread/tls.h"
 COSMOPOLITAN_C_START_
@@ -10,7 +11,12 @@ COSMOPOLITAN_C_START_
 extern pthread_mutex_t __fds_lock_obj;
 extern const struct NtSecurityAttributes kNtIsInheritable;
 
+extern pthread_mutex_t __fds_gate_obj;
+extern atomic_int __fds_forking;
+extern atomic_int __fds_closing;
+
 void __fds_lock(void);
+void __fds_close_enter(void);
 void __fds_unlock(void);
 
 /* this helps us return ENOTSUP, when users try to open zipos files from

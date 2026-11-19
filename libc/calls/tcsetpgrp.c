@@ -23,6 +23,7 @@
 #include "libc/calls/termios.h"
 #include "libc/dce.h"
 #include "libc/calls/struct/sigset.internal.h"
+#include "libc/calls/pty.internal.h"
 #include "libc/intrin/pgrp.h"
 #include "libc/intrin/strace.h"
 #include "libc/intrin/weaken.h"
@@ -50,6 +51,9 @@ int tcsetpgrp(int fd, int pgrp) {
   int rc;
   if (__isfdkind(fd, kFdZip)) {
     rc = enotty();
+  } else if (IsWindows() && __isfdopen(fd) && __get_pib()->fds.p[fd].pty &&
+             _weaken(__pty_tcsetpgrp_nt)) {
+    rc = _weaken(__pty_tcsetpgrp_nt)(__get_pib()->fds.p + fd, pgrp);
   } else if (IsWindows() || IsMetal()) {
     if (IsWindows() && __isfdkind(fd, kFdConsole) && _weaken(__ttystop_nt)) {
       sigset_t m = __sig_block();
@@ -58,9 +62,7 @@ int tcsetpgrp(int fd, int pgrp) {
       if (rc == -1)
         goto done;
     }
-    if (IsWindows() && __isfdopen(fd) && __get_pib()->fds.p[fd].ptymaster) {
-      rc = enotty();  // a pty master is nobody's controlling terminal
-    } else if (sys_isatty(fd)) {
+    if (sys_isatty(fd)) {
       __fgpgrp = pgrp;
       if (IsWindows() && __isfdkind(fd, kFdConsole) &&
           _weaken(__pgrp_set_foreground))

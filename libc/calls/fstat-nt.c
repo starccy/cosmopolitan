@@ -18,7 +18,9 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/fifo.internal.h"
 #include "libc/intrin/weaken.h"
+#include "libc/sysv/consts/af.h"
 #include "libc/calls/internal.h"
+#include "libc/calls/pty.internal.h"
 #include "libc/calls/struct/stat.h"
 #include "libc/calls/struct/stat.internal.h"
 #include "libc/calls/syscall_support-nt.internal.h"
@@ -33,14 +35,22 @@
 #include "libc/nt/enum/filetype.h"
 #include "libc/nt/enum/io.h"
 #include "libc/nt/files.h"
+#include "libc/nt/struct/iostatusblock.h"
+#include "libc/nt/enum/fsinformationclass.h"
+#include "libc/nt/ntdll.h"
 #include "libc/nt/struct/byhandlefileinformation.h"
-#include "libc/nt/struct/filebasicinfo.h"
 #include "libc/str/str.h"
 #include "libc/sysv/consts/s.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
 
-#define MAKEDEV(major, minor) ((uint64_t)(major) << 32 | (minor))
+uint64_t __nt_socket_inode(int);
+
+// linux's layout (glibc's makedev), since programs built against the
+// linux abi split st_dev with that formula and statx hands out the parts
+#define MAKEDEV(major, minor)                                              \
+  ((uint64_t)((major) & 0xfffff000) << 32 | ((major) & 0x00000fff) << 8 | \
+   ((minor) & 0xffffff00) << 12 | ((minor) & 0x000000ff))
 
 textwindows dontinline static int sys_fstat_nt_symsize(
     int64_t hSymlink, uint32_t *opt_out_ReparseTag) {
@@ -71,6 +81,19 @@ textwindows int sys_fstat_nt_devdir(int which, struct stat *st) {
 textwindows int sys_fstat_nt(int fd, struct stat *st) {
   if (fd + 0u >= __get_pib()->fds.n)
     return ebadf();
+  // a socketpair(SOCK_DGRAM / SOCK_SEQPACKET) end is a message pipe
+  // underneath, see socketpair-nt.c; the record remembers it's a socket
+  if (__get_pib()->fds.p[fd].kind == kFdFile &&
+      (__get_pib()->fds.p[fd].mode & S_IFMT) == S_IFSOCK) {
+    bzero(st, sizeof(*st));
+    st->st_blksize = 512;
+    st->st_mode = S_IFSOCK | (__get_pib()->fds.p[fd].mode & 07777);
+    st->st_dev = MAKEDEV(kFdSocket, 0);
+    st->st_ino = fd;
+    return 0;
+  }
+  if (__get_pib()->fds.p[fd].pty && _weaken(__pty_fstat_nt))
+    return _weaken(__pty_fstat_nt)(__get_pib()->fds.p + fd, st);
   switch (__get_pib()->fds.p[fd].kind) {
     case kFdEmpty:
       return ebadf();
@@ -91,9 +114,17 @@ textwindows int sys_fstat_nt(int fd, struct stat *st) {
     case kFdSocket:
       bzero(st, sizeof(*st));
       st->st_blksize = 512;
-      st->st_mode = S_IFSOCK | 0666;
+      // linux's socket inodes are 0777 until fchmod() changes them
+      st->st_mode = (__get_pib()->fds.p[fd].mode & S_IFMT) == S_IFSOCK
+                        ? __get_pib()->fds.p[fd].mode
+                        : S_IFSOCK | 0777;
       st->st_dev = MAKEDEV(kFdSocket, 0);
       st->st_ino = fd;
+      // an inet socket is known by the inode /proc/net gives it
+      if ((__get_pib()->fds.p[fd].family == AF_INET ||
+           __get_pib()->fds.p[fd].family == AF_INET6) &&
+          _weaken(__nt_socket_inode))
+        st->st_ino = _weaken(__nt_socket_inode)(fd);
       return 0;
     default:
       // if the file was opened, then we know it's at least readable
@@ -110,14 +141,62 @@ textwindows int sys_fstat_nt(int fd, struct stat *st) {
 
 textwindows int sys_fstat_nt_handle(int64_t handle, const char16_t *path,
                                     struct stat *out_st, int mode) {
-  return sys_fstat_nt_handle_exec(handle, path, -1, out_st, mode);
+  return sys_fstat_nt_handle_lx(handle, path, -1, out_st, mode, 0);
 }
 
-// `exec` is 0 or 1 when the caller already knows whether the file counts
-// as an executable, and -1 to look at the name and then the content
 textwindows int sys_fstat_nt_handle_exec(int64_t handle, const char16_t *path,
                                          int exec, struct stat *out_st,
                                          int mode) {
+  return sys_fstat_nt_handle_lx(handle, path, exec, out_st, mode, 0);
+}
+
+// what GetFileInformationByHandle() says, from one FileStatLxInformation
+// query and one for the volume serial, where it takes two of its own and
+// FileStatLxInformation would still be wanted for the mode
+textwindows static bool sys_fstat_nt_info(int64_t handle, uint32_t ft,
+                                          struct NtByHandleFileInformation *w,
+                                          struct NtFileStatLx *lx,
+                                          bool *haslx) {
+  struct {
+    int64_t VolumeCreationTime;
+    uint32_t VolumeSerialNumber;
+    uint32_t VolumeLabelLength;
+    bool SupportsObjects;
+    char16_t VolumeLabel[34];
+  } vol;
+  struct NtIoStatusBlock iosb;
+  int32_t st;
+  *haslx = false;
+  // a label longer than the buffer still leaves the serial filled in
+  if (ft == kNtFileTypeDisk && __statlx_nt(handle, lx) &&
+      ((st = NtQueryVolumeInformationFile(handle, &iosb, &vol, sizeof(vol),
+                                          kNtFileFsVolumeInformation)) >= 0 ||
+       st == (int32_t)0x80000005 /* STATUS_BUFFER_OVERFLOW */)) {
+    *haslx = true;
+    w->dwFileAttributes = lx->FileAttributes;
+    w->ftCreationFileTime.dwLowDateTime = lx->CreationTime;
+    w->ftCreationFileTime.dwHighDateTime = lx->CreationTime >> 32;
+    w->ftLastAccessFileTime.dwLowDateTime = lx->LastAccessTime;
+    w->ftLastAccessFileTime.dwHighDateTime = lx->LastAccessTime >> 32;
+    w->ftLastWriteFileTime.dwLowDateTime = lx->LastWriteTime;
+    w->ftLastWriteFileTime.dwHighDateTime = lx->LastWriteTime >> 32;
+    w->dwVolumeSerialNumber = vol.VolumeSerialNumber;
+    w->nFileSizeLow = lx->EndOfFile;
+    w->nFileSizeHigh = lx->EndOfFile >> 32;
+    w->nNumberOfLinks = lx->NumberOfLinks;
+    w->nFileIndexLow = lx->FileId;
+    w->nFileIndexHigh = lx->FileId >> 32;
+    return true;
+  }
+  return GetFileInformationByHandle(handle, w);
+}
+
+// `exec` is 0 or 1 when the caller already knows whether the file counts
+// as an executable, and -1 to look at the name and then the content.
+// `*lxstate` gets 3 when the file has a stored mode, see lxmode-nt.c
+textwindows int sys_fstat_nt_handle_lx(int64_t handle, const char16_t *path,
+                                       int exec, struct stat *out_st,
+                                       int mode, int *lxstate) {
 
   // Always set st_blksize to avoid divide by zero issues.
   // The Linux kernel sets this for /dev/tty and similar too.
@@ -130,14 +209,21 @@ textwindows int sys_fstat_nt_handle_exec(int64_t handle, const char16_t *path,
 
   // get file information
   struct NtByHandleFileInformation wst;
-  if (GetFileInformationByHandle(handle, &wst)) {
+  struct NtFileStatLx lxi;
+  bool haslx;
+  if (lxstate)
+    *lxstate = 0;
+  if (sys_fstat_nt_info(handle, ft, &wst, &lxi, &haslx)) {
     st.st_mode = mode;
     if ((wst.dwFileAttributes & kNtFileAttributeDirectory) ||
         (ft == kNtFileTypeDisk &&
          (exec != -1 ? exec : IsWindowsExecutable(handle, path))))
       st.st_mode |= 0111;
     st.st_flags = wst.dwFileAttributes;
-    if (!(wst.dwFileAttributes & kNtFileAttributeReadonly))
+    // on a directory the attribute only matters with a stored mode,
+    // which replaces this one below, see __dir_readonly_nt()
+    if (!(wst.dwFileAttributes & kNtFileAttributeReadonly) ||
+        (wst.dwFileAttributes & kNtFileAttributeDirectory))
       st.st_mode |= 0220;
     if (wst.dwFileAttributes & kNtFileAttributeReparsePoint) {
       st.st_mode |= S_IFLNK;
@@ -152,20 +238,12 @@ textwindows int sys_fstat_nt_handle_exec(int64_t handle, const char16_t *path,
     }
     st.st_atim = FileTimeToTimeSpec(wst.ftLastAccessFileTime);
     st.st_mtim = FileTimeToTimeSpec(wst.ftLastWriteFileTime);
-    st.st_birthtim = FileTimeToTimeSpec(wst.ftCreationFileTime);
-    // get time of last status change
-    //
-    // ntfs tracks this for us. it changes when the file's content or
-    // metadata changes, but not when the file is merely read, which is
-    // what the last access time does. programs like git rely on ctime
-    // to know if a file may have changed. so if we were to derive it
-    // from atime, then `git status` would rehash the whole repository
-    // each time it's run, since reading files would change their ctime
-    struct NtFileBasicInfo fbi;
-    if (GetFileInformationByHandleEx(handle, kNtFileBasicInfo, &fbi,
-                                     sizeof(fbi)) &&
-        fbi.ChangeTime > 0) {
-      st.st_ctim = WindowsTimeToTimeSpec(fbi.ChangeTime);
+    struct timespec birth = FileTimeToTimeSpec(wst.ftCreationFileTime);
+    st.st_birthtime = birth.tv_sec;
+    st.st_birthtimensec = birth.tv_nsec;
+    // compute time of last status change
+    if (timespec_cmp(st.st_atim, st.st_mtim) > 0) {
+      st.st_ctim = st.st_atim;
     } else {
       st.st_ctim = st.st_mtim;
     }
@@ -182,6 +260,7 @@ textwindows int sys_fstat_nt_handle_exec(int64_t handle, const char16_t *path,
       int size = sys_fstat_nt_symsize(handle, &ReparseTag);
       if (size != -1) {
         st.st_size = size;
+        st.st_mode = S_IFLNK | 0777;
       } else if (errno == ENOLINK) {
         errno = e;
         if (ReparseTag == kNtIoReparseTagAfUnix) {
@@ -203,6 +282,29 @@ textwindows int sys_fstat_nt_handle_exec(int64_t handle, const char16_t *path,
         return -1;
       }
     }
+
+    // the mode a chmod(), mkdir() or open() stored, see lxmode-nt.c,
+    // and the time of the last status change ntfs keeps
+    uint32_t lxmode;
+    int64_t ctime;
+    int lx;
+    if (haslx) {
+      ctime = lxi.ChangeTime;
+      lxmode = lxi.LxMode;
+      lx = lxi.LxFlags & LX_FILE_METADATA_HAS_MODE ? 3 : 1;
+    } else {
+      lx = ft == kNtFileTypeDisk ? __lxinfo_get_nt(handle, &lxmode, &ctime) : 0;
+    }
+    if (lxstate)
+      *lxstate = lx;
+    // never before mtime, which a SetFileTime() moves without it
+    if (lx && ctime > 0 &&
+        timespec_cmp(WindowsTimeToTimeSpec(ctime), st.st_mtim) > 0)
+      st.st_ctim = WindowsTimeToTimeSpec(ctime);
+    else if (lx)
+      st.st_ctim = st.st_mtim;
+    if (lx == 3 && !S_ISLNK(st.st_mode))
+      st.st_mode = (st.st_mode & S_IFMT) | (lxmode & 07777);
 
     st.st_blocks = ROUNDUP(st.st_size, st.st_blksize) / 512;
   } else if (ft == kNtFileTypeDisk &&

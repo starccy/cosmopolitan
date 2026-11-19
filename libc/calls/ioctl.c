@@ -17,19 +17,29 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/assert.h"
+#include "libc/calls/fasync.internal.h"
 #include "libc/calls/internal.h"
+#include "libc/calls/pipesz.internal.h"
 #include "libc/calls/pty.internal.h"
+#include "libc/calls/struct/iovec.h"
+#include "libc/calls/struct/stat.h"
 #include "libc/calls/struct/termios.h"
+#include "libc/calls/struct/timespec.h"
+#include "libc/calls/struct/timeval.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/calls/termios.h"
 #include "libc/calls/termios.internal.h"
+#include "libc/cosmotime.h"
 #include "libc/dce.h"
 #include "libc/errno.h"
 #include "libc/intrin/cmpxchg.h"
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/fds.h"
+#include "libc/intrin/kprintf.h"
 #include "libc/intrin/strace.h"
+#include "libc/intrin/pgrp.h"
+#include "libc/sysv/consts/sig.h"
 #include "libc/intrin/weaken.h"
 #include "libc/macros.h"
 #include "libc/mem/alloca.h"
@@ -49,12 +59,16 @@
 #include "libc/serialize.h"
 #include "libc/sock/internal.h"
 #include "libc/sock/struct/ifconf.h"
+#include "libc/sock/ifname.h"
 #include "libc/sock/struct/ifreq.h"
 #include "libc/sock/struct/sockaddr.h"
+#include "libc/sock/syscall_fd.internal.h"
 #include "libc/fmt/conv.h"
 #include "libc/str/str.h"
 #include "libc/sysv/consts/at.h"
 #include "libc/sysv/consts/af.h"
+#include "libc/sysv/consts/msg.h"
+#include "libc/sysv/consts/sock.h"
 #include "libc/sysv/consts/arp.h"
 #include "libc/sysv/consts/f.h"
 #include "libc/sysv/consts/fio.h"
@@ -62,6 +76,7 @@
 #include "libc/sysv/consts/iff.h"
 #include "libc/sysv/consts/o.h"
 #include "libc/sysv/consts/sio.h"
+#include "libc/sysv/consts/s.h"
 #include "libc/sysv/consts/termios.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/thread/thread.h"
@@ -92,30 +107,11 @@ static pthread_mutex_t g_ifmutex = PTHREAD_MUTEX_INITIALIZER;
 #define TIOCSPTLCK  0x40045431
 #define TIOCGPTPEER 0x5441
 
-// what linux does with these on a pty master, see pty-nt.c
+// the pty ioctls on something that isn't a pty
 static int ioctl_pty_nt(int fd, unsigned long request, void *arg) {
   if (!__isfdopen(fd))
     return ebadf();
-  struct Fd *f = __get_pib()->fds.p + fd;
-  if (!f->pty || !f->ptymaster)
-    return enotty();
-  struct Pty *pty = f->pty;
-  if (request == TIOCGPTN) {
-    *(int *)arg = pty->num;
-    return 0;
-  }
-  if (request == TIOCSPTLCK)
-    return 0;
-  int nfd = __reservefd(-1);
-  if (nfd == -1)
-    return -1;
-  if (!_weaken(__pty_open_slave_nt) ||
-      _weaken(__pty_open_slave_nt)(nfd, pty->num, (int)(intptr_t)arg,
-                                   020620) == -1) {
-    __releasefd(nfd);
-    return -1;
-  }
-  return nfd;
+  return enotty();
 }
 
 #define TIOCPTYGNAME 0x40807453  // xnu
@@ -146,8 +142,11 @@ static int ioctl_default(int fd, unsigned long request, void *arg) {
   int rc;
   int64_t handle;
   unsigned long host = __ioctl2host(request);
-  if (!host)
-    return enotty();
+  if (!host) {
+    if (!IsWindows())
+      return sys_ioctl(fd, request, arg);
+    return __isfdopen(fd) ? enotty() : ebadf();
+  }
   if (!IsWindows()) {
     return sys_ioctl(fd, host, arg);
   } else if (__isfdopen(fd)) {
@@ -166,14 +165,99 @@ static int ioctl_default(int fd, unsigned long request, void *arg) {
   }
 }
 
+// a named fifo on xnu is a unix socket pair holding 8kb, whose writing
+// side is left that much less room by what the reader hasn't taken yet
+static uint32_t ioctl_fifo_queued_xnu(int fd) {
+  struct {
+    uint64_t ident;
+    int16_t filter;
+    uint16_t flags;
+    uint32_t fflags;
+    int64_t data;
+    uint64_t udata;
+  } in = {fd, -2 /* EVFILT_WRITE */, 1 /* EV_ADD */}, out = {0};
+  int kq = sys_kqueue();
+  if (kq == -1)
+    return 0;
+  struct timespec zero = {0};
+  int n = sys_kevent(kq, &in, 1, &out, 1, &zero);
+  sys_close(kq);
+  if (!n)
+    return 8192;  // no room at all
+  if (n != 1 || out.data < 0 || out.data >= 8192)
+    return 0;
+  return 8192 - out.data;
+}
+
 static int ioctl_fionread(int fd, uint32_t *arg) {
   int rc;
   int64_t handle;
-  if (!IsWindows()) {
-    return sys_ioctl(fd, __ioctl2host(FIONREAD), arg);
+  if (__isfdopen(fd) && (__get_pib()->fds.p[fd].evflags & __EFD_INOTIFY) &&
+      _weaken(__inotify_fionread)) {
+    return _weaken(__inotify_fionread)(fd, __get_pib()->fds.p + fd, arg);
+  } else if (IsXnu() && _weaken(__xnu_peek_bytes) &&
+             (rc = _weaken(__xnu_peek_bytes)(fd)) >= 0) {
+    // a message a MSG_PEEK took off the queue, see unixpeek-xnu.c
+    *arg = rc;
+    return 0;
+  } else if (IsXnu() && _weaken(__xnu_sock_type) &&
+             _weaken(__xnu_sock_type)(fd) == SOCK_DGRAM) {
+    // linux counts the next datagram, xnu the whole queue
+    uint32_t n = sizeof(int);
+    return sys_getsockopt(fd, 0xffff, 0x1020 /* SO_NREAD */, arg, &n);
+  } else if (IsXnu() && _weaken(__xnu_unix_seq) && _weaken(__xnu_unix_seq)(fd)) {
+    // a socket(SOCK_SEQPACKET) of ours is framed on a stream: the next
+    // frame's length is in its 4 byte header, see unixpair-xnu.c
+    uint32_t len = 0;
+    ssize_t r = sys_recvfrom(fd, &len, 4, 0x2 | 0x80 /* PEEK|DONTWAIT */, 0, 0);
+    *arg = r == 4 ? len : 0;
+    return 0;
+  } else if (!IsWindows()) {
+    rc = sys_ioctl(fd, __ioctl2host(FIONREAD), arg);
+    struct stat st;
+    int e = errno;
+    // xnu counts nothing on a pipe's write end, while its fstat() gives
+    // the bytes in the pipe from either end
+    if (IsXnu() && !rc && !*arg && !fstat(fd, &st) && S_ISFIFO(st.st_mode)) {
+      if (!st.st_dev && st.st_size > 0)
+        *arg = st.st_size;
+      else if (st.st_dev && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY)
+        *arg = ioctl_fifo_queued_xnu(fd);
+    }
+    errno = e;
+    return rc;
   } else if (__isfdopen(fd)) {
     handle = __get_pib()->fds.p[fd].handle;
     if (__get_pib()->fds.p[fd].kind == kFdSocket) {
+      // a unix stream's queue may start with a frame that isn't data
+      if (__get_pib()->fds.p[fd].family == AF_UNIX &&
+          __get_pib()->fds.p[fd].type != SOCK_DGRAM &&
+          _weaken(__scm_fionread_nt))
+        return _weaken(__scm_fionread_nt)(__get_pib()->fds.p + fd, arg);
+      // a unix datagram carries a head of ours, so the first datagram's
+      // own length is what a peek that takes nothing says
+      if (_weaken(__udg_nt) && _weaken(__udg_nt)(__get_pib()->fds.p + fd) &&
+          _weaken(__udg_recv_nt)) {
+        ssize_t n = _weaken(__udg_recv_nt)(
+            fd, 0, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT, 0, 0, 0);
+        *(int *)arg = n < 0 ? 0 : n;
+        return 0;
+      }
+      // linux counts the first datagram of a udp socket's queue, where
+      // winsock counts the queue, so the first one is peeked at
+      if (__get_pib()->fds.p[fd].type == SOCK_DGRAM &&
+          _weaken(sys_recvfrom_nt)) {
+        int e = errno;
+        void *buf = malloc(65536);
+        if (!buf)
+          return enomem();
+        ssize_t n = _weaken(sys_recvfrom_nt)(
+            fd, &(struct iovec){buf, 65536}, 1, MSG_PEEK | MSG_DONTWAIT, 0, 0);
+        free(buf);
+        errno = e;
+        *(int *)arg = n < 0 ? 0 : n;
+        return 0;
+      }
       if ((rc = __imp_ioctlsocket(handle, __ioctl2host(FIONREAD), arg)) != -1) {
         return rc;
       } else {
@@ -189,6 +273,15 @@ static int ioctl_fionread(int fd, uint32_t *arg) {
       return einval();
     } else if (GetFileType(handle) == kNtFileTypePipe) {
       uint32_t avail;
+      if ((__get_pib()->fds.p[fd].flags & O_ACCMODE) == O_WRONLY) {
+        // the write handle can't peek; linux counts the pipe's bytes
+        // from either end, which the quota left to this one says
+        *arg = _weaken(__pipe_fionread_nt)
+                   ? _weaken(__pipe_fionread_nt)(__get_pib()->fds.p + fd,
+                                                 handle)
+                   : 0;
+        return 0;
+      }
       if (PeekNamedPipe(handle, 0, 0, 0, &avail, 0)) {
         *arg = avail;
         return 0;
@@ -233,6 +326,45 @@ static textwindows struct HostAdapterInfoNode *findAdapterByName(
     node = node->next;
   }
   return NULL;
+}
+
+// the adapter's friendly name as an interface name: at most IFNAMSIZ-2
+// bytes of it, spaces as underscores, leaving room for the ":<n>" an
+// adapter's second and later addresses get and a clash letter. the
+// loopback adapter is "lo", the name programs look for
+textwindows void __nt_adapter_name(const struct NtIpAdapterAddresses *aa,
+                                   char name[IFNAMSIZ]) {
+  if (aa->IfType == kNtIfTypeSoftwareLoopback) {
+    strcpy(name, "lo");
+    return;
+  }
+  tprecode16to8(name, IFNAMSIZ - 1, aa->FriendlyName);
+  name[IFNAMSIZ - 2] = '\0';
+  for (int i = 0; i < IFNAMSIZ - 2; ++i) {
+    if (name[i] == ' ')
+      name[i] = '_';
+    if (!name[i])
+      break;
+  }
+}
+
+// IFF_UP and IFF_RUNNING from the operational status, IFF_POINTOPOINT
+// and IFF_LOOPBACK from the type, IFF_MULTICAST unless the adapter
+// opted out, IFF_BROADCAST when it has prefixes; promiscuity is not
+// reported
+textwindows short __nt_adapter_flags(const struct NtIpAdapterAddresses *aa) {
+  short flags = 0;
+  if (aa->OperStatus == kNtIfOperStatusUp)
+    flags |= IFF_UP | IFF_RUNNING;
+  if (aa->IfType == kNtIfTypePpp)
+    flags |= IFF_POINTOPOINT;
+  if (!(aa->Flags & kNtIpAdapterNoMulticast))
+    flags |= IFF_MULTICAST;
+  if (aa->IfType == kNtIfTypeSoftwareLoopback)
+    flags |= IFF_LOOPBACK;
+  if (aa->FirstPrefix)
+    flags |= IFF_BROADCAST;
+  return flags;
 }
 
 /* Creates a new HostAdapterInfoNode object, initializes it from
@@ -327,29 +459,7 @@ static textwindows struct HostAdapterInfoNode *appendHostInfo(
   /* Finally we got a unique short and friendly name */
   node->unicast = *((*ptrUA)->Address.lpSockaddr);
   if (*ptrUA == aa->FirstUnicastAddress) {
-    short flags;
-    /* This is the first unicast address of this interface
-     * calculate the flags for this adapter. Flags to consider:
-     * IFF_UP
-     * IFF_BROADCAST        ** TODO: We need to validate
-     * IFF_LOOPBACK
-     * IFF_POINTOPOINT
-     * IFF_MULTICAST
-     * IFF_RUNNING          ** Same as IFF_UP for now
-     * IFF_PROMISC          ** NOT SUPPORTED, unknown how to retrieve it
-     */
-    flags = 0;
-    if (aa->OperStatus == kNtIfOperStatusUp)
-      flags |= IFF_UP | IFF_RUNNING;
-    if (aa->IfType == kNtIfTypePpp)
-      flags |= IFF_POINTOPOINT;
-    if (!(aa->Flags & kNtIpAdapterNoMulticast))
-      flags |= IFF_MULTICAST;
-    if (aa->IfType == kNtIfTypeSoftwareLoopback)
-      flags |= IFF_LOOPBACK;
-    if (aa->FirstPrefix)
-      flags |= IFF_BROADCAST;
-    node->flags = flags;
+    node->flags = __nt_adapter_flags(aa);
   } else {
     /* Copy from previous node */
     if (parentInfoNode)
@@ -432,7 +542,7 @@ static textwindows int createHostInfo(
   struct NtIpAdapterPrefix *ap;
   struct HostAdapterInfoNode *node = NULL;
   char baseName[IFNAMSIZ];
-  int count, i;
+  int count;
   /* __hostInfo must be empty */
   unassert(__hostInfo == NULL);
   for (aa = firstAdapter; aa; aa = aa->Next) {
@@ -442,16 +552,7 @@ static textwindows int createHostInfo(
         aa->FirstUnicastAddress->Address.lpSockaddr->sa_family != AF_INET) {
       continue;
     }
-    /* Use max IFNAMSIZ-1 chars, leave the last char for eventual conflicts */
-    tprecode16to8(baseName, IFNAMSIZ - 1, aa->FriendlyName);
-    baseName[IFNAMSIZ - 2] = '\0';
-    /* Replace any space with a '_' */
-    for (i = 0; i < IFNAMSIZ - 2; ++i) {
-      if (baseName[i] == ' ')
-        baseName[i] = '_';
-      if (!baseName[i])
-        break;
-    }
+    __nt_adapter_name(aa, baseName);
     for (count = 0, ua = aa->FirstUnicastAddress, ap = aa->FirstPrefix;
          (ua != NULL) && (count < MAX_UNICAST_ADDR); ++count) {
       node = appendHostInfo(node, baseName, aa, &ua, &ap, count);
@@ -531,8 +632,18 @@ static textwindows int ioctl_siocgifconf_nt(int fd, struct ifconf *ifc) {
   if (readAdapterAddresses() == -1) {
     return -1;
   }
+  if (!ifc->ifc_buf) {
+    // a null buffer asks how long the list is
+    int n = 0;
+    for (node = __hostInfo; node; node = node->next)
+      ++n;
+    ifc->ifc_len = n * sizeof(struct ifreq);
+    return 0;
+  }
+  if (ifc->ifc_len < 0 || (ifc->ifc_len && kisdangerous(ifc->ifc_buf)))
+    return efault();
   for (ptr = ifc->ifc_req, node = __hostInfo;
-       (((char *)(ptr + 1) - ifc->ifc_buf) < ifc->ifc_len) && node;
+       (((char *)(ptr + 1) - ifc->ifc_buf) <= ifc->ifc_len) && node;
        ptr++, node = node->next) {
     memcpy(ptr->ifr_name, node->name, IFNAMSIZ);
     memcpy(&ptr->ifr_addr, &node->unicast, sizeof(struct sockaddr));
@@ -651,6 +762,9 @@ static int ioctl_siocgifconf_sysv(int fd, struct ifconf *ifc) {
   if (IsLinux()) {
     return sys_ioctl(fd, __ioctl2host(SIOCGIFCONF), ifc);
   }
+  if (ifc->ifc_len < 0 ||
+      (ifc->ifc_buf && ifc->ifc_len && kisdangerous(ifc->ifc_buf)))
+    return efault();
 #pragma GCC push_options
 #pragma GCC diagnostic ignored "-Walloca-larger-than="
 #pragma GCC diagnostic ignored "-Wanalyzer-out-of-bounds"
@@ -668,21 +782,35 @@ static int ioctl_siocgifconf_sysv(int fd, struct ifconf *ifc) {
      * sized record.
      */
     memcpy(&bufLen, b, 4);
+    // as on linux: no buffer asks how long one has to be, and a buffer
+    // takes as many whole records as fit
+    size_t room = ifc->ifc_buf ? ifc->ifc_len / sizeof(*req) : 0;
+    size_t want = 0;
     req = ifc->ifc_req;
     for (p = b, e = p + MIN(bufMax, READ32LE(ifcBsd)); p + 16 + 16 <= e;
          p += IsBsd() ? 16 + MAX(16, p[16] & 255) : 40) {
       fam = p[IsBsd() ? 17 : 16] & 255;
       if (fam != AF_INET)
         continue;
+      ++want;
+      if (!ifc->ifc_buf || want > room)
+        continue;
       ip = READ32BE(p + 20);
       bzero(req, sizeof(*req));
       memcpy(req->ifr_name, p, 16);
+      // xnu's loopback is lo0; it's listed as lo, the name programs
+      // look for, and a request naming lo is sent to lo0 again
+      if (IsXnu() && !strcmp(req->ifr_name, "lo0"))
+        strcpy(req->ifr_name, "lo");
       memcpy(&req->ifr_addr, p + 16, 16);
       req->ifr_addr.sa_family = fam;
       ((struct sockaddr_in *)&req->ifr_addr)->sin_addr.s_addr = htonl(ip);
       ++req;
     }
-    ifc->ifc_len = (char *)req - ifc->ifc_buf; /* Adjust len */
+    if (ifc->ifc_buf)
+      ifc->ifc_len = (char *)req - ifc->ifc_buf; /* Adjust len */
+    else
+      ifc->ifc_len = want * sizeof(*req);
   }
   return rc;
 }
@@ -700,8 +828,22 @@ static inline void ioctl_sockaddr2linux(void *saddr) {
  * Used for all the ioctl that returns sockaddr structure that
  * requires adjustment between Linux and XNU
  */
+// an ifreq request to the kernel, with linux's lo spelled lo0 for xnu
+static int ioctl_ifreq_sysv(int fd, uint64_t op, struct ifreq *ifr) {
+  bool lo = IsXnu() && !strcmp(ifr->ifr_name, "lo");
+  if (lo)
+    strcpy(ifr->ifr_name, "lo0");
+  int rc = sys_ioctl(fd, __ioctl2host(op), ifr);
+  if (lo) {
+    int e = errno;
+    strcpy(ifr->ifr_name, "lo");
+    errno = e;
+  }
+  return rc;
+}
+
 static int ioctl_siocgifaddr_sysv(int fd, uint64_t op, struct ifreq *ifr) {
-  if (sys_ioctl(fd, __ioctl2host(op), ifr) == -1)
+  if (ioctl_ifreq_sysv(fd, op, ifr) == -1)
     return -1;
   if (IsBsd())
     ioctl_sockaddr2linux(&ifr->ifr_addr);
@@ -757,7 +899,8 @@ static int ioctl_siocgifdstaddr(int fd, void *arg) {
 static int ioctl_siocgifflags(int fd, void *arg) {
   if (!IsWindows()) {
     /* Both XNU and Linux are for once compatible here... */
-    int rc = ioctl_default(fd, SIOCGIFFLAGS, arg);
+    int rc = IsXnu() ? ioctl_ifreq_sysv(fd, SIOCGIFFLAGS, arg)
+                     : ioctl_default(fd, SIOCGIFFLAGS, arg);
     if (rc != -1)
       ((struct ifreq *)arg)->ifr_flags =
           __iff2linux(((struct ifreq *)arg)->ifr_flags);
@@ -773,6 +916,8 @@ static int ioctl_siocgifflags(int fd, void *arg) {
 
 static int ioctl_tcgets(int fd, void *arg, bool two) {
   struct termios t;
+  if (kisdangerous(arg))
+    return efault();
   if (tcgetattr(fd, &t) == -1)
     return -1;
   memcpy(arg, &t, KERNEL_TERMIOS_SIZE);
@@ -792,6 +937,8 @@ static int ioctl_tcgets(int fd, void *arg, bool two) {
 }
 
 static int ioctl_tcsets(int fd, const void *arg, bool two, int opt) {
+  if (kisdangerous(arg))
+    return efault();
   struct termios t;
   bzero(&t, sizeof(t));
   memcpy(&t, arg, KERNEL_TERMIOS_SIZE);
@@ -818,6 +965,8 @@ static int ioctl_tiocgsid(int fd, void *arg) {
 
 static int ioctl_fionbio_nt(int fd, const void *arg) {
   int flags;
+  if (kisdangerous(arg))
+    return efault();
   if ((flags = fcntl(fd, F_GETFL)) == -1)
     return -1;
   int want = *(const int *)arg ? flags | O_NONBLOCK : flags & ~O_NONBLOCK;
@@ -830,6 +979,26 @@ static int ioctl_fioclex_nt(int fd, bool set) {
     return -1;
   int want = set ? flags | FD_CLOEXEC : flags & ~FD_CLOEXEC;
   return want == flags ? 0 : fcntl(fd, F_SETFD, want);
+}
+
+// the terminal is ours no more. a session leader letting go of it hangs
+// up the foreground process group, which then gets a SIGCONT too
+static int ioctl_tiocnotty_nt(int fd) {
+  if (!__isfdkind(fd, kFdConsole))
+    return enotty();
+  int ctty = _weaken(__ctty_get) ? _weaken(__ctty_get)() : 0;
+  if (ctty != 0)
+    return enotty();
+  struct CosmoPib *pib = __get_pib();
+  bool leader = !pib->sid || pib->sid == pib->pid;
+  if (_weaken(__ctty_set))
+    _weaken(__ctty_set)(-1);
+  if (leader && _weaken(kill)) {
+    int pgrp = __fgpgrp ? __fgpgrp : getpgrp();
+    _weaken(kill)(-pgrp, SIGHUP);
+    _weaken(kill)(-pgrp, SIGCONT);
+  }
+  return 0;
 }
 
 /**
@@ -853,12 +1022,12 @@ static int ioctl_fioclex_nt(int fd, bool set) {
  * - `TIOCSTI` takes a `const char *` and may be used to fake input to a
  *   tty. This API isn't available on OpenBSD. Only available on UNIX.
  *
- * - `TIOCNOTTY` takes an `int tty_fd` arg and makes it the controlling
- *   terminal of the calling process, which should have called setsid()
+ * - `TIOCSCTTY` makes the terminal behind `fd` the controlling terminal
+ *   of the calling process, which should have called setsid()
  *   beforehand.
  *
- * - `TIOCNOTTY` to give up the controlling terminal. Only available on
- *   UNIX.
+ * - `TIOCNOTTY` to give up the controlling terminal. A session leader
+ *   doing so sends SIGHUP and SIGCONT to the foreground process group.
  *
  * - `TIOCNXCL` to give up exclusive mode on terminal. Only available on
  *   UNIX.
@@ -902,6 +1071,34 @@ static int ioctl_fioclex_nt(int fd, bool set) {
  * @restartable
  * @vforksafe
  */
+bool __proc_reaped(int);
+
+// linux's PIDFD_GET_INFO, _IOWR(0xff, 11, struct pidfd_info) of any
+// size the caller's header has: the pid, which a pidfd here keeps
+static int ioctl_pidfd_info(int fd, unsigned long request, void *arg) {
+  size_t size = (request >> 16) & 0x3fff;
+  if (size < 64)
+    return einval();
+  if (kisdangerous(arg))
+    return efault();
+  uint32_t pid = __get_pib()->fds.p[fd].xnupidfd;
+  // a process already reaped is ESRCH, as before linux 6.15 kept exit
+  // codes for PIDFD_INFO_EXIT. on windows a reaped child is known as one
+  // until the worker thread lets go of its handles, and gone after that
+  int e = errno;
+  if ((IsWindows() && _weaken(__proc_reaped) && _weaken(__proc_reaped)(pid)) ||
+      (kill(pid, 0) == -1 && errno == ESRCH))
+    return esrch();
+  errno = e;
+  unsigned char *p = arg;
+  uint64_t mask = 1;  // PIDFD_INFO_PID
+  bzero(p + 8, size - 8);
+  memcpy(p, &mask, 8);
+  memcpy(p + 16, &pid, 4);  // pid
+  memcpy(p + 20, &pid, 4);  // tgid
+  return 0;
+}
+
 int ioctl(int fd, unsigned long request, ...) {
   // codes are 32 bits on every host, and a caller declaring the
   // parameter as int (musl does) hands the upper half over sign extended
@@ -912,12 +1109,42 @@ int ioctl(int fd, unsigned long request, ...) {
   va_start(va, request);
   arg = va_arg(va, void *);
   va_end(va);
-  if (request == FIONREAD) {
+  if ((IsWindows() && __isfdopen(fd) &&
+       (__get_pib()->fds.p[fd].flags & _O_PATH)) ||
+      (__opath_xnu(fd) & 1)) {
+    rc = ebadf();
+  } else if (IsWindows() && __isfdopen(fd) && __get_pib()->fds.p[fd].pty &&
+             (rc = __pty_ioctl_nt(fd, __get_pib()->fds.p + fd, request,
+                                  arg)) != -2) {
+    // the pty answered
+  } else if ((IsWindows() || IsXnu()) && (request & 0xc000ffff) == 0xc000ff0b &&
+             fd >= 0 && fd < __get_pib()->fds.n &&
+             __get_pib()->fds.p[fd].xnupidfd) {
+    rc = ioctl_pidfd_info(fd, request, arg);
+  } else if (request == FIONREAD) {
     rc = ioctl_fionread(fd, arg);
+  } else if (!IsLinux() && request == 0x80045200 /* RNDGETENTCNT */) {
+    // the other hosts' random devices never run short, so the pool reads
+    // as full, which is what linux says once it's seeded
+    if (kisdangerous(arg)) {
+      rc = efault();
+    } else {
+      *(int *)arg = 256;
+      rc = 0;
+    }
   } else if (IsLinux() && (request == TCGETS2 || request == TCSETS2 ||
                            request == TCSETSW2 || request == TCSETSF2)) {
     // the kernel's own termios2, which carries BOTHER speeds
     rc = sys_ioctl(fd, request, arg);
+  } else if (!IsLinux() && request == TCFLSH) {
+    rc = tcflush(fd, (int)(intptr_t)arg);
+  } else if (!IsLinux() && request == 0x5409 /* TCSBRK */) {
+    // a break means nothing on a pty master; a 0 sends one on a real
+    // line and anything else drains the output
+    if (IsXnu() && __pty_ismaster(fd))
+      rc = 0;
+    else
+      rc = arg ? tcdrain(fd) : tcsendbreak(fd, 0);
   } else if (request == TCGETS || request == TCGETS2) {
     rc = ioctl_tcgets(fd, arg, request == TCGETS2);
   } else if (request == TCSETS || request == TCSETSW || request == TCSETSF) {
@@ -932,18 +1159,127 @@ int ioctl(int fd, unsigned long request, ...) {
                          request == TIOCGPTPEER)) {
     rc = ioctl_pty_xnu(fd, request, arg);
   } else if (IsWindows() && request == TIOCSCTTY) {
-    rc = __isfdopen(fd) && (__get_pib()->fds.p[fd].pty ||
-                            __isfdkind(fd, kFdConsole))
-             ? 0
-             : enotty();
+    // the terminal behind fd becomes ours, so /dev/tty finds it again
+    if (__isfdkind(fd, kFdConsole)) {
+      if (_weaken(__ctty_set))
+        _weaken(__ctty_set)(0);
+      rc = 0;
+    } else {
+      rc = enotty();
+    }
+  } else if (IsWindows() && request == TIOCNOTTY) {
+    rc = ioctl_tiocnotty_nt(fd);
   } else if (request == TIOCGPGRP) {
     rc = ioctl_tiocgpgrp(fd, arg);
   } else if (request == TIOCSPGRP) {
     rc = tcsetpgrp(fd, *(const int32_t *)arg);
   } else if (request == TIOCGSID) {
     rc = ioctl_tiocgsid(fd, arg);
+  } else if (IsWindows() && (request == FIOSETOWN || request == FIOGETOWN) &&
+             __isfdkind(fd, kFdEvent) &&
+             (__get_pib()->fds.p[fd].evflags & __EFD_PIDFD)) {
+    // a pidfd has no owner to signal
+    rc = enotty();
+  } else if (IsWindows() && (request == FIOASYNC || request == FIOSETOWN ||
+                             request == FIOGETOWN || request == SIOCSPGRP ||
+                             request == SIOCGPGRP)) {
+    rc = __fasync_ioctl(fd, request, arg);
+  } else if (IsXnu() && request == FIOGETOWN) {
+    int owner = fcntl(fd, F_GETOWN);
+    if (owner == -1 && errno) {
+      rc = -1;
+    } else {
+      *(int *)arg = owner;
+      rc = 0;
+    }
+  } else if (IsXnu() && request == FIOSETOWN) {
+    rc = fcntl(fd, F_SETOWN, *(int *)arg);
+  } else if (IsXnu() && request == TIOCOUTQ && _weaken(__xnu_sock_outq) &&
+             _weaken(__xnu_sock_outq)(fd, (int *)arg) != -1) {
+    rc = 0;
+  } else if (IsXnu() && request == SIOCGIFMTU) {
+    rc = ioctl_ifreq_sysv(fd, SIOCGIFMTU, arg);
+  } else if (IsXnu() && request == SIOCGIFNAME && _weaken(if_indextoname)) {
+    // the name of an index, lo0 spelled lo like the rest of the list
+    struct ifreq *req = arg;
+    char name[16];
+    if (_weaken(if_indextoname)(req->ifr_ifindex, name)) {
+      if (!strcmp(name, "lo0"))
+        strcpy(name, "lo");
+      memcpy(req->ifr_name, name, 16);
+      rc = 0;
+    } else {
+      rc = enodev();
+    }
+  } else if (IsXnu() && request == SIOCGIFINDEX && _weaken(if_nametoindex)) {
+    struct ifreq *req = arg;
+    unsigned idx = _weaken(if_nametoindex)(req->ifr_name);
+    if (idx) {
+      req->ifr_ifindex = idx;
+      rc = 0;
+    } else {
+      rc = enodev();
+    }
+  } else if (IsWindows() && request == TIOCOUTQ) {
+    // a socket's unsent bytes, which winsock can't count: none
+    if (!__isfdopen(fd)) {
+      rc = ebadf();
+    } else if (__isfdkind(fd, kFdSocket) || __sockpair_nt(__get_pib()->fds.p + fd)) {
+      *(int *)arg = 0;
+      rc = 0;
+    } else {
+      rc = enotty();
+    }
+  } else if ((IsWindows() || IsXnu()) &&
+             (request == SIOCGSTAMP || request == SIOCGSTAMPNS)) {
+    // when the last datagram came, noted by the receive, see
+    // inetsock-nt.c and dualstack-xnu.c; ENOENT before any came
+    if (IsWindows() ? !__isfdopen(fd) : __xnu_sock_type(fd) == -1 && errno == EBADF) {
+      rc = ebadf();
+    } else if (IsWindows() ? !__isfdkind(fd, kFdSocket)
+                           : __xnu_sock_type(fd) == -1) {
+      rc = enotty();
+    } else if (fd >= __get_pib()->fds.n || !__get_pib()->fds.p[fd].stamp) {
+      // xnu stamps datagrams only when asked: from the first SIOCGSTAMP
+      // on, so later datagrams have a time (the kernel's stamps cost
+      // receive buffer room, so they're not on by default). the message
+      // reaches a caller only if it set SO_TIMESTAMP, see dualstack-xnu.c
+      if (IsXnu()) {
+        int one = 1;
+        sys_setsockopt(fd, 0xffff, 0x400 /* SO_TIMESTAMP */, &one, sizeof(one));
+      }
+      rc = enoent();
+    } else {
+      int64_t us = __get_pib()->fds.p[fd].stamp;
+      // -1 is a datagram that came unstamped, see dualstack-xnu.c
+      if (us == -1) {
+        struct timeval now = timeval_real();
+        us = __get_pib()->fds.p[fd].stamp = now.tv_sec * 1000000 + now.tv_usec;
+      }
+      if (request == SIOCGSTAMP) {
+        *(struct timeval *)arg =
+            (struct timeval){us / 1000000, us % 1000000};
+      } else {
+        *(struct timespec *)arg =
+            (struct timespec){us / 1000000, us % 1000000 * 1000};
+      }
+      rc = 0;
+    }
   } else if (IsWindows() && request == FIONBIO) {
     rc = ioctl_fionbio_nt(fd, arg);
+  } else if (request == FIONBIO && __kqfd_xnu(fd)) {
+    // a pidfd or signalfd on xnu keeps its flags in the table
+    if (kisdangerous(arg)) {
+      rc = efault();
+    } else {
+      struct Fd *kq = __kqfd_xnu(fd);
+      if (*(int *)arg) {
+        kq->flags |= O_NONBLOCK;
+      } else {
+        kq->flags &= ~O_NONBLOCK;
+      }
+      rc = 0;
+    }
   } else if (IsWindows() && (request == FIOCLEX || request == FIONCLEX)) {
     rc = ioctl_fioclex_nt(fd, request == FIOCLEX);
   } else if (request == TIOCGWINSZ) {

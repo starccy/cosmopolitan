@@ -71,12 +71,19 @@ textwindows int64_t sys_lseek_nt(int fd, int64_t offset, int whence) {
     return offset;
   } else if (__isfdkind(fd, kFdFile)) {
     struct Fd *f = __get_pib()->fds.p + fd;
-    switch (GetFileType(f->handle)) {
-      case kNtFileTypeChar:
-      case kNtFileTypePipe:
-        return espipe();
-      default:
-        break;
+    if (f->pty)
+      return espipe();
+    // a disk file is known as one after the first look
+    if (!f->disk)
+      f->disk = GetFileType(f->handle) == kNtFileTypeDisk ? 1 : 2;
+    if (f->disk != 1) {
+      switch (GetFileType(f->handle)) {
+        case kNtFileTypeChar:
+        case kNtFileTypePipe:
+          return espipe();
+        default:
+          break;
+      }
     }
     // no holes are known, so data runs to the end of the file; the
     // position moves there like a seek from the start

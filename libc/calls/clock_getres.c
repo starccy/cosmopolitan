@@ -77,9 +77,10 @@ static int sys_clock_getres_xnu(int clock, struct timespec *ts) {
  */
 int clock_getres(int clock, struct timespec *ts) {
   int rc;
-  if (!ts) {
-    rc = efault();
-  } else if (IsWindows()) {
+  struct timespec unused;
+  if (!ts)
+    ts = &unused;
+  if (IsWindows()) {
     rc = sys_clock_getres_nt(clock, ts);
   } else if (IsXnu()) {
     rc = sys_clock_getres_xnu(clock, ts);

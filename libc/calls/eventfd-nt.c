@@ -88,6 +88,9 @@ textwindows ssize_t sys_read_eventfd_nt(struct Fd *f, void *buf) {
       }
       memcpy(buf, &v, sizeof(v));
       rc = sizeof(v);
+      // room for a write again, which an edge triggered watch wants
+      if (_weaken(__epoll_rearm_out))
+        _weaken(__epoll_rearm_out)(f - __get_pib()->fds.p);
       break;
     }
     if (f->flags & O_NONBLOCK) {

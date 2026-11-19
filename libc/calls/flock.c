@@ -22,6 +22,13 @@
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/dce.h"
 #include "libc/intrin/strace.h"
+#include "libc/calls/fasync.internal.h"
+#include "libc/calls/internal.h"
+#include "libc/calls/struct/stat.h"
+#include "libc/errno.h"
+#include "libc/sysv/consts/lock.h"
+#include "libc/sysv/consts/s.h"
+#include "libc/sysv/errfuns.h"
 
 /**
  * Acquires lock on file.
@@ -38,7 +45,21 @@ int flock(int fd, int op) {
   int rc;
   BEGIN_CANCELATION_POINT;
 
-  if (!IsWindows()) {
+  if (IsXnu()) {
+    // linux checks the operation before the descriptor
+    struct stat st;
+    if ((op & LOCK_UN) ? (op & ~(LOCK_UN | LOCK_NB))
+                       : (op & ~(LOCK_SH | LOCK_EX | LOCK_NB)) ||
+                             !(op & LOCK_SH) == !(op & LOCK_EX)) {
+      rc = einval();
+    } else if ((__opath_xnu(fd) & 1)) {
+      rc = ebadf();
+    } else if ((rc = sys_flock(fd, op)) == -1 && errno == EOPNOTSUPP &&
+               !fstat(fd, &st) &&
+               (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) {
+      rc = __flockpipe_xnu(fd, &st, op);
+    }
+  } else if (!IsWindows()) {
     rc = sys_flock(fd, op);
   } else {
     rc = sys_flock_nt(fd, op);

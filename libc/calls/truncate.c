@@ -27,6 +27,9 @@
 #include "libc/intrin/weaken.h"
 #include "libc/runtime/zipos.internal.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/calls/internal.h"
+#include "libc/sysv/consts/in.h"
+#include "libc/sysv/consts/at.h"
 
 /**
  * Changes size of file.
@@ -76,10 +79,14 @@ int truncate(const char *path, int64_t length) {
     rc = erofs();
   } else if (!IsWindows()) {
     rc = sys_truncate(path, length, length);
+    if (!rc && __inotify_watching && _weaken(__ino_path))
+      _weaken(__ino_path)(AT_FDCWD, path, IN_MODIFY, false);
     if (IsNetbsd() && rc == -1 && errno == ENOSPC)
       errno = EFBIG;  // POSIX doesn't specify ENOSPC for truncate()
   } else {
     rc = sys_truncate_nt(path, length);
+    if (!rc && __inotify_watching && _weaken(__ino_path))
+      _weaken(__ino_path)(AT_FDCWD, path, IN_MODIFY, false);
   }
 
   END_CANCELATION_POINT;

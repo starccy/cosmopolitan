@@ -16,7 +16,10 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include "libc/calls/calls.h"
 #include "libc/calls/struct/rlimit.h"
+#include "libc/intrin/rlimit.h"
+#include "libc/intrin/weaken.h"
 #include "libc/calls/struct/rlimit.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/dce.h"
@@ -36,12 +39,23 @@ static int setrlimit_impl(int resource, const struct rlimit *rlim) {
     return einval();
   if (kisdangerous(rlim))
     return efault();
-  // the resources past RLIMIT_AS only exist on linux
-  if (IsBsd() && resource > RLIMIT_AS)
-    return einval();
   if (rlim->rlim_cur > rlim->rlim_max)
     return einval();
   if (rlim->rlim_cur > ~__get_pib()->rlimit[resource].rlim_max)
+    return eperm();
+
+  // a cpu limit of zero is one second, as linux takes it
+  struct rlimit fixed = *rlim;
+  if (resource == RLIMIT_CPU && !fixed.rlim_cur)
+    fixed.rlim_cur = 1;
+  rlim = &fixed;
+
+  // raising a hard limit takes privilege where the table is the kernel
+  if ((IsWindows() || IsMetal() ||
+       (IsXnu() && (resource == RLIMIT_AS || resource == RLIMIT_CPU ||
+                    resource == RLIMIT_DATA)) ||
+       (IsBsd() && resource > RLIMIT_AS)) &&
+      rlim->rlim_max > ~__get_pib()->rlimit[resource].rlim_max && geteuid())
     return eperm();
 
   // polyfill magic number differences
@@ -80,6 +94,19 @@ static int setrlimit_impl(int resource, const struct rlimit *rlim) {
   int rc;
   if (IsWindows() || IsMetal()) {
     rc = 0;
+  } else if (IsBsd() && resource > RLIMIT_AS) {
+    // linux's alone; kept in the table like windows keeps them all
+    rc = 0;
+  } else if (IsXnu() && resource == RLIMIT_CPU) {
+    // xnu sends one SIGXCPU at the soft limit and nothing more, where
+    // linux sends one a second and SIGKILL at the hard limit; a thread
+    // keeps the limit, see thread/rlimitcpu-xnu.c, the kernel's is left
+    rc = 0;
+  } else if (IsXnu() && resource == RLIMIT_DATA) {
+    // xnu refuses a data limit under what's in use (EINVAL for 0),
+    // where linux takes any and has brk() fail from then on; brk.c
+    // checks the table, so the kernel's limit is left alone
+    rc = 0;
   } else if (IsXnu() && resource == RLIMIT_AS) {
     // Apple lazily defines RLIMIT_AS as RLIMIT_RSS in their header, but
     // the feature doesn't work the way we expect. For example if we set
@@ -97,6 +124,10 @@ static int setrlimit_impl(int resource, const struct rlimit *rlim) {
   if (!rc) {
     __get_pib()->rlimit[resource].rlim_cur = ~rlim->rlim_cur;
     __get_pib()->rlimit[resource].rlim_max = ~rlim->rlim_max;
+    if (IsWindows() && resource == RLIMIT_CPU && _weaken(__rlimit_cpu_exceeded))
+      _weaken(__rlimit_cpu_exceeded)();
+    if (IsXnu() && resource == RLIMIT_CPU)
+      __rlimit_cpu_launch_xnu();
   }
 
   return rc;

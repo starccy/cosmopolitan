@@ -20,13 +20,17 @@
 #include "libc/calls/struct/rlimit.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/dce.h"
+#include "libc/errno.h"
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/strace.h"
 #include "libc/limits.h"
+#include "libc/macros.h"
 #include "libc/runtime/syslib.internal.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
+
+int sys_sysctl(int *, unsigned, void *, size_t *, void *, size_t) libcesque;
 
 static int getrlimit_impl(int resource, struct rlimit *rlim) {
 
@@ -35,12 +39,11 @@ static int getrlimit_impl(int resource, struct rlimit *rlim) {
     return einval();
   if (kisdangerous(rlim))
     return efault();
-  // the resources past RLIMIT_AS only exist on linux
-  if (IsBsd() && resource > RLIMIT_AS)
-    return einval();
-
-  // if it's not unix or not working then we're done
-  if (IsWindows() || IsMetal() || (IsXnu() && resource == RLIMIT_AS)) {
+  // if it's not unix or not working then we're done. the resources past
+  // RLIMIT_AS only exist on linux; elsewhere they're ours to keep
+  if (IsWindows() || IsMetal() ||
+      (IsXnu() && (resource == RLIMIT_AS || resource == RLIMIT_CPU)) ||
+      (IsBsd() && resource > RLIMIT_AS)) {
     rlim->rlim_cur = ~__get_pib()->rlimit[resource].rlim_cur;
     rlim->rlim_max = ~__get_pib()->rlimit[resource].rlim_max;
     return 0;
@@ -90,6 +93,24 @@ static int getrlimit_impl(int resource, struct rlimit *rlim) {
       rlim->rlim_cur = RLIM_INFINITY;
     if (rlim->rlim_max >= LONG_MAX)
       rlim->rlim_max = RLIM_INFINITY;
+  }
+
+  // xnu's limit on open files can be infinite, which on linux it never
+  // is, and programs count up to it. kern.maxfilesperproc is what the
+  // kernel holds a process to then
+  if (IsXnu() && resource == RLIMIT_NOFILE &&
+      (rlim->rlim_cur == RLIM_INFINITY || rlim->rlim_max == RLIM_INFINITY)) {
+    int mib[2] = {1 /* CTL_KERN */, 29 /* KERN_MAXFILESPERPROC */};
+    int most = 0;
+    size_t n = sizeof(most);
+    int e = errno;
+    if (sys_sysctl(mib, 2, &most, &n, 0, 0) == -1 || most <= 0)
+      most = 10240;
+    errno = e;
+    if (rlim->rlim_cur == RLIM_INFINITY)
+      rlim->rlim_cur = most;
+    if (rlim->rlim_max == RLIM_INFINITY)
+      rlim->rlim_max = MAX(most, rlim->rlim_cur);
   }
 
   return 0;

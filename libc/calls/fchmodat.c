@@ -18,6 +18,8 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/blockcancel.internal.h"
 #include "libc/calls/calls.h"
+#include "libc/sysv/consts/s.h"
+#include "libc/calls/struct/stat.h"
 #include "libc/calls/syscall-nt.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/dce.h"
@@ -26,9 +28,14 @@
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/strace.h"
 #include "libc/intrin/weaken.h"
+#include "libc/procfs/procfs.internal.h"
+#include "libc/str/str.h"
 #include "libc/runtime/zipos.internal.h"
 #include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/calls/internal.h"
+#include "libc/sysv/consts/in.h"
+#include "libc/sysv/consts/at.h"
 
 int sys_fchmodat_linux(int, const char *, unsigned, int);
 int sys_fchmodat2(int, const char *, unsigned, int);
@@ -68,6 +75,9 @@ int sys_fchmodat2(int, const char *, unsigned, int);
  */
 int fchmodat(int dirfd, const char *path, uint32_t mode, int flags) {
   int rc, hflags;
+  struct stat pst;
+  struct stat st;
+  int e = errno;
   if (kisdangerous(path)) {
     rc = efault();
   } else if ((hflags = __at2host(flags)) == -1) {
@@ -75,7 +85,30 @@ int fchmodat(int dirfd, const char *path, uint32_t mode, int flags) {
   } else if (_weaken(__zipos_notat) &&
              (rc = __zipos_notat(dirfd, path)) == -1) {
     rc = erofs();
+  } else if (_weaken(__procfs_stat) && !strncmp(path, "/proc", 5) &&
+             (!path[5] || path[5] == '/') &&
+             (rc = _weaken(__procfs_stat)(AT_FDCWD, path, &pst, 0)) != -2) {
+    // the tree's entries are the kernel's, not the caller's to change
+    char target[PATH_MAX];
+    if (rc) {
+    } else if ((flags & AT_SYMLINK_NOFOLLOW) &&
+               !_weaken(__procfs_stat)(AT_FDCWD, path, &pst,
+                                       AT_SYMLINK_NOFOLLOW) &&
+               S_ISLNK(pst.st_mode)) {
+      rc = eopnotsupp();
+    } else if (!(flags & AT_SYMLINK_NOFOLLOW) &&
+               _weaken(__procfs_target)(path, target, sizeof(target))) {
+      rc = fchmodat(AT_FDCWD, target, mode, flags);
+    } else {
+      rc = eperm();
+    }
+  } else if (!IsLinux() && (flags & AT_SYMLINK_NOFOLLOW) &&
+             !fstatat(dirfd, path, &st, AT_SYMLINK_NOFOLLOW) &&
+             S_ISLNK(st.st_mode)) {
+    // the other systems can change a link's own mode, linux refuses
+    rc = eopnotsupp();
   } else if (!IsWindows()) {
+    errno = e;
     if (IsLinux() && flags) {
       int serrno = errno;
       rc = sys_fchmodat2(dirfd, path, mode, flags);
@@ -87,9 +120,16 @@ int fchmodat(int dirfd, const char *path, uint32_t mode, int flags) {
       }
     } else {
       rc = sys_fchmodat(__dirfd2host(dirfd), path, mode, hflags);
+      if (!rc && __inotify_watching && _weaken(__ino_path))
+        _weaken(__ino_path)(dirfd, path, IN_ATTRIB,
+                            !!(flags & AT_SYMLINK_NOFOLLOW));
     }
   } else {
+    errno = e;
     rc = sys_fchmodat_nt(dirfd, path, mode, flags);
+    if (!rc && __inotify_watching && _weaken(__ino_path))
+      _weaken(__ino_path)(dirfd, path, IN_ATTRIB,
+                          !!(flags & AT_SYMLINK_NOFOLLOW));
   }
   STRACE("fchmodat(%s, %#s, %#o, %d) → %d% m", DescribeDirfd(dirfd), path, mode,
          flags, rc);

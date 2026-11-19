@@ -31,7 +31,8 @@
  */
 uint32_t major(uint64_t dev) {
   if (IsWindows()) {
-    return dev >> 32;
+    // st_dev is made in linux's layout there (fstat-nt.c)
+    return ((dev >> 32) & 0xfffff000) | ((dev >> 8) & 0x00000fff);
   } else if (IsXnu()) {
     return (dev >> 24) & 0xff;
   } else if (IsNetbsd()) {

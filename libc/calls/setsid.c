@@ -51,6 +51,10 @@ int setsid(void) {
       _weaken(__pgrp_self_set)(rc);
     if (_weaken(__sid_self_set))
       _weaken(__sid_self_set)(rc);
+    // a new session starts without a controlling terminal, which is what
+    // makes open("/dev/tty") fail until one is acquired
+    if (_weaken(__ctty_set))
+      _weaken(__ctty_set)(-1);
   }
   STRACE("setsid() → %d% m", rc);
   return rc;

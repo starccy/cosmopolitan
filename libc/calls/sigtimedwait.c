@@ -28,7 +28,11 @@
 #include "libc/dce.h"
 #include "libc/intrin/strace.h"
 #include "libc/str/str.h"
+#include "libc/calls/calls.h"
+#include "libc/calls/sig.internal.h"
 #include "libc/sysv/consts/clock.h"
+#include "libc/sysv/consts/sicode.h"
+#include "libc/sysv/consts/sig.h"
 #include "libc/sysv/errfuns.h"
 
 int sys_sigtimedwait_nt(const sigset_t *, siginfo_t *, const struct timespec *);
@@ -37,7 +41,15 @@ int sys_sigwait(const uint32_t *, int *);
 static int sys_sigtimedwait_xnu(const sigset_t *set, siginfo_t *opt_info,
                                 const struct timespec *opt_timeout) {
   int sig;
-  uint32_t set2 = __linux2mask(*set);
+  // linux drops SIGKILL and SIGSTOP from the set, xnu's sigwait() says
+  // EINVAL for them, and for an empty set
+  sigset_t want = *set & ~(1ull << (SIGKILL - 1)) & ~(1ull << (SIGSTOP - 1));
+  uint32_t set2 = __linux2mask(want);
+  if (!set2 && !opt_timeout) {
+    sigset_t cur;
+    sigprocmask(SIG_SETMASK, 0, &cur);
+    return sigsuspend(&cur);
+  }
   if (opt_timeout) {
     long nap = 1000000;
     struct timespec deadline = timespec_add(timespec_mono(), *opt_timeout);
@@ -62,8 +74,16 @@ static int sys_sigtimedwait_xnu(const sigset_t *set, siginfo_t *opt_info,
   if (sys_sigwait(&set2, &sig) == -1)
     return -1;
   if (opt_info) {
+    // sigwait() says nothing about the sender, so the signal is
+    // reported as SI_USER from this process
     bzero(opt_info, sizeof(*opt_info));
     opt_info->si_signo = __sig2linux(sig);
+    opt_info->si_code = SI_USER;
+    opt_info->si_pid = getpid();
+    opt_info->si_uid = getuid();
+    // a timer or sigqueue() of ours left what the kernel can't carry
+    if (__sig_value_queued(opt_info->si_signo))
+      __sig_take_value(opt_info->si_signo, opt_info);
   }
   return sig;
 }
@@ -101,7 +121,8 @@ int sigtimedwait(const sigset_t *set, siginfo_t *opt_info,
   // validate timeout
   if (!set) {
     rc = efault();
-  } else if (opt_timeout && opt_timeout->tv_nsec >= 1000000000ull) {
+  } else if (opt_timeout && (opt_timeout->tv_sec < 0 || opt_timeout->tv_nsec < 0 ||
+                             opt_timeout->tv_nsec >= 1000000000)) {
     rc = einval();
   } else if (IsLinux() || IsFreebsd() || IsNetbsd()) {
     sigset_t set2 = __linux2mask(*set);
@@ -117,6 +138,8 @@ int sigtimedwait(const sigset_t *set, siginfo_t *opt_info,
       __siginfo2cosmo(opt_info, &si);
   } else if (IsWindows()) {
     rc = sys_sigtimedwait_nt(set, opt_info, opt_timeout);
+  } else if (IsXnuSilicon() && (*set >> 32)) {
+    rc = __rtsig_timedwait_xnu(set, opt_info, opt_timeout);
   } else if (IsXnu()) {
     rc = sys_sigtimedwait_xnu(set, opt_info, opt_timeout);
   } else {

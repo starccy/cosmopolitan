@@ -66,8 +66,9 @@
  */
 int dup2(int oldfd, int newfd) {
   int rc;
-  // helps guarantee stderr log gets duplicated before user closes
-  if (_weaken(kloghandle))
+  // helps guarantee stderr log gets duplicated before user replaces it;
+  // only then, since the copy takes a descriptor a program may count on
+  if (newfd == 2 && _weaken(kloghandle))
     _weaken(kloghandle)();
 #ifdef __aarch64__
   if (oldfd == newfd) {
@@ -111,6 +112,14 @@ int dup2(int oldfd, int newfd) {
       !__isfdkind(oldfd, kFdZip) && !__isfdkind(oldfd, kFdProc) &&
       _weaken(__zipos_postdup))
     rc = _weaken(__zipos_postdup)(oldfd, newfd);
+  if (rc != -1 && _weaken(__eventfd_postdup))
+    _weaken(__eventfd_postdup)(oldfd, newfd);
+  if (rc != -1 && _weaken(__ptmx_postdup_xnu))
+    _weaken(__ptmx_postdup_xnu)(oldfd, newfd);
+  if (rc != -1 && _weaken(__rdonly_dup_xnu))
+    _weaken(__rdonly_dup_xnu)(oldfd, newfd);
+  if (rc != -1 && _weaken(__ino_dup))
+    _weaken(__ino_dup)(oldfd, newfd);
   STRACE("dup2(%d, %d) → %d% m", oldfd, newfd, rc);
   return rc;
 }

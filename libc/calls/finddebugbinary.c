@@ -129,7 +129,11 @@ const char *FindDebugBinary(void) {
   return g_comdbg.res;
 }
 
-// pay startup cost to make this signal safe from the user's perspective
+// pay startup cost to make this signal safe from the user's perspective;
+// not on windows, where the crash reporter calls FindDebugBinary()
+// itself
 __attribute__((__constructor__(10))) static void FindDebugBinaryCtor(void) {
+  if (IsWindows())
+    return;
   cosmo_once(&g_comdbg.once, FindDebugBinaryInit);
 }

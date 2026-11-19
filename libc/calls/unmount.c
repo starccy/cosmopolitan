@@ -23,22 +23,10 @@
 /**
  * Unmounts file system.
  *
- * The following flags may be specified:
- *
- * - `MNT_FORCE`
- *
- * The following flags may also be used, but could be set to zero at
- * runtime if the underlying kernel doesn't support them.
- *
- * - `MNT_DETACH`: lazily unmount; Linux-only
- * - `MNT_EXPIRE`
- * - `UMOUNT_NOFOLLOW`
- * - `MNT_BYFSID`
- *
+ * This is umount2() under its bsd name, and takes the same flags.
  */
+int umount2(const char *, int);
+
 int unmount(const char *target, int flags) {
-  int rc;
-  rc = sys_unmount(target, flags);
-  STRACE("unmount(%#s, %#x) → %d% m", target, flags, rc);
-  return rc;
+  return umount2(target, flags);
 }

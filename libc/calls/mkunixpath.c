@@ -115,5 +115,5 @@ textwindows int __mkunixpath_raw(const char16_t *path,
     }
   }
 
-  return n;
+  return __ntname_unmap(p, n);
 }
