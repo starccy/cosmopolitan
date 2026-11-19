@@ -17,6 +17,10 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/dce.h"
+#include "libc/str/str.h"
+#include "libc/errno.h"
+#include "libc/calls/syscall-sysv.internal.h"
+#include "libc/calls/calls.h"
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/strace.h"
 #include "libc/sock/internal.h"
@@ -25,6 +29,30 @@
 #include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/consts/sock.h"
 #include "libc/sysv/errfuns.h"
+
+/**
+ * Makes the socket file mknod() asks for on xnu, where mknod() itself
+ * wants root: a unix socket bound to the path leaves one.
+ */
+int __mknod_socket_xnu(const char *path, uint32_t mode) {
+  struct {
+    uint8_t len, family;
+    char path[104];
+  } sun = {sizeof(sun), 1};
+  if (strlen(path) >= sizeof(sun.path))
+    return enametoolong();
+  strcpy(sun.path, path);
+  int s = sys_socket(1, 2, 0);
+  if (s == -1)
+    return -1;
+  int rc = __sys_bind(s, &sun, sizeof(sun));
+  int e = errno;
+  sys_close(s);
+  if (!rc)
+    chmod(path, mode & 07777);
+  errno = e;
+  return rc;
+}
 
 /**
  * Creates new system resource for network communication, e.g.
@@ -47,22 +75,49 @@ int socket(int family, int type, int protocol) {
     family = AF_INET;
   // windows has no packet sockets of its own; packet-nt.c builds one
   int hfam = IsWindows() && family == AF_PACKET ? family : __af2host(family);
+  int truetype = type & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
   if (hfam == -1) {
     rc = eafnosupport();
+  } else if (IsXnu() && (family == AF_INET || family == AF_INET6) &&
+             truetype != SOCK_STREAM && truetype != SOCK_DGRAM &&
+             truetype != SOCK_RAW) {
+    // linux has no ip socket of another type, xnu says EPROTONOSUPPORT
+    rc = esocktnosupport();
   } else if (!IsWindows()) {
-    int truetype = type & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+    // linux takes PF_UNIX as the protocol of a unix socket, the bsds
+    // only 0
+    if (!IsLinux() && family == AF_UNIX && protocol == 1)
+      protocol = 0;
+    // linux makes an AF_UNIX SOCK_RAW socket a datagram one
+    if (!IsLinux() && family == AF_UNIX && truetype == SOCK_RAW) {
+      type = (type & (SOCK_CLOEXEC | SOCK_NONBLOCK)) | SOCK_DGRAM;
+      truetype = SOCK_DGRAM;
+    }
     // xnu has no SOCK_SEQPACKET for AF_UNIX: one is a stream socket
     // whose every message goes out as a frame, see unixpair-xnu.c
     bool seq = IsXnu() && family == AF_UNIX && truetype == SOCK_SEQPACKET;
+    if (IsXnu())
+      __xnu_tcp_reap();
     rc = sys_socket(hfam, seq ? (type & ~SOCK_SEQPACKET) | SOCK_STREAM : type,
                     protocol);
     __tcphint_reset(rc);
+    if (rc != -1 && IsXnu())
+      __xnu_sock_setup(rc);
     if (rc != -1 && seq)
       __xnu_unix_seq_setup(rc);
     else if (rc != -1 && IsXnu() && family == AF_UNIX &&
              truetype == SOCK_DGRAM)
       __xnu_unix_setup(rc, false, false);
+    else if (rc != -1 && IsXnu() && family == AF_UNIX &&
+             truetype == SOCK_STREAM)
+      __xnu_unix_stream_setup(rc);
+    else if (rc != -1 && IsXnu() && (family == AF_INET || family == AF_INET6) &&
+             truetype == SOCK_DGRAM)
+      __xnu_inet_dgram_setup(rc, family, protocol);
   } else {
+    // PF_UNIX as the protocol of a unix socket, see above
+    if (family == AF_UNIX && protocol == 1)
+      protocol = 0;
     rc = sys_socket_nt(family, type, protocol);
   }
   STRACE("socket(%s, %s, %s) → %d% lm", DescribeSocketFamily(family),

@@ -14,6 +14,7 @@
 #include "libc/sysv/consts/iov.h"
 #include "libc/sysv/consts/msg.h"
 #include "libc/sysv/consts/poll.h"
+#include "libc/sysv/errfuns.h"
 
 /**
  * Receives multiple messages from a socket.
@@ -41,6 +42,13 @@ int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags,
     return rc;
   }
   int e = errno;
+  if (timeout && (timeout->tv_sec < 0 || timeout->tv_nsec < 0 ||
+                  timeout->tv_nsec >= 1000000000)) {
+    rc = einval();
+    STRACE("recvmmsg(%d, %p, %u, %#x, %s) → %d% m", fd, msgvec, vlen, flags,
+           DescribeTimespec(0, timeout), rc);
+    return rc;
+  }
   if (timeout)
     deadline = timespec_add(timespec_real(), *timeout);
   if (vlen > IOV_MAX)

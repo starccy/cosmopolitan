@@ -19,16 +19,26 @@
 #include "libc/calls/cp.internal.h"
 #include "libc/calls/internal.h"
 #include "libc/dce.h"
+#include "libc/sysv/consts/host.internal.h"
+#include "libc/sysv/consts/af.h"
+#include "libc/calls/syscall-sysv.internal.h"
+#include "libc/intrin/weaken.h"
 #include "libc/intrin/fds.h"
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/strace.h"
+#include "libc/errno.h"
 #include "libc/sock/internal.h"
 #include "libc/sock/sock.h"
 #include "libc/sock/struct/sockaddr.h"
+#include "libc/sock/struct/sockaddr6.h"
 #include "libc/sock/struct/sockaddr.internal.h"
 #include "libc/sock/syscall_fd.internal.h"
+#include "libc/sysv/consts/sock.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
+#include "libc/intrin/atomic.h"
+
+extern atomic_uint __tcp_snmp_xnu[5];
 
 /**
  * Connects socket to remote end.
@@ -63,7 +73,12 @@ int connect(int fd, const struct sockaddr *addr, uint32_t addrsize) {
   int rc;
   BEGIN_CANCELATION_POINT;
 
-  if (addrsize < sizeof(addr->sa_family)) {
+  struct sockaddr_in6 v4on6;
+  if (IsXnu() && addrsize >= sizeof(struct sockaddr_in) &&
+      !kisdangerous(addr) &&
+      !(addr = __xnu_v4on6(fd, addr, &addrsize, &v4on6, EAFNOSUPPORT))) {
+    rc = -1;
+  } else if (addrsize < sizeof(addr->sa_family)) {
     rc = einval();
   } else if (kisdangerous(addr)) {
     rc = efault();
@@ -72,7 +87,95 @@ int connect(int fd, const struct sockaddr *addr, uint32_t addrsize) {
   } else if (__isfdkind(fd, kFdZip)) {
     rc = enotsock();
   } else if (!IsWindows()) {
-    rc = sys_connect(fd, addr, addrsize);
+    struct sockaddr_in6 lo;
+    const char *name;
+    size_t namelen;
+    // the connects of this process on unix sockets go one at a time,
+    // in the order a listener of ours will accept them, see
+    // unixpeer-xnu.c
+    bool unix_xnu = IsXnu() && addr->sa_family == AF_UNIX;
+    if (unix_xnu)
+      __xnu_unix_connect_lock();
+    // linux takes a datagram connect to port 0 as a disconnect, which
+    // leaves the socket bound and getpeername() ENOTCONN; xnu says
+    // EADDRNOTAVAIL
+    struct sockaddr unspec = {AF_UNSPEC};
+    int mismatch;
+    if (unix_xnu && (mismatch = __xnu_unix_type_mismatch(fd, addr, addrsize))) {
+      errno = mismatch;
+      rc = -1;
+    } else if (IsXnu() && (mismatch = __xnu_af_mismatch(fd, addr, addrsize))) {
+      errno = mismatch;
+      rc = -1;
+    } else if (IsXnu() && addrsize >= 4 &&
+        (addr->sa_family == AF_INET || addr->sa_family == AF_INET6) &&
+        !((const struct sockaddr_in *)addr)->sin_port &&
+        __xnu_sock_type(fd) == SOCK_DGRAM) {
+      int e = errno;
+      if (__xnu_udp(fd))
+        __xnu_udp_connect0(fd, addr, addrsize);
+      sys_connect(fd, &unspec, sizeof(unspec));
+      if (__xnu_udp(fd))
+        __xnu_udp_disconnected(fd, 2);
+      errno = e;
+      rc = 0;
+    } else if (IsXnu() && addrsize >= 4 &&
+               (addr->sa_family == AF_INET || addr->sa_family == AF_INET6) &&
+               !((const struct sockaddr_in *)addr)->sin_port &&
+               __xnu_sock_type(fd) == SOCK_STREAM) {
+      // nothing listens on port 0, which linux refuses as it would any
+      // port; xnu says EADDRNOTAVAIL
+      rc = econnrefused();
+    } else {
+      if (IsXnu())
+        __xnu_tcp_reap();
+      const void *to = __xnu_loopback(addr, addrsize, &lo);
+      struct sockaddr_in6 lo2;
+      if (IsXnu() && __xnu_sock_type(fd) == SOCK_STREAM)
+        to = __xnu_tcp_refused(to, addrsize, &lo2);
+      if (IsXnu() && __xnu_udp(fd))
+        __xnu_udp_mcast_if(fd, to, addrsize);
+      rc = sys_connect(fd, to, addrsize);
+      if (IsXnu())
+        rc = __xnu_tcp_connected(fd, rc, to, addrsize);
+      if (IsXnu() && __xnu_sock_type(fd) == SOCK_STREAM &&
+          _weaken(__tcp_snmp_xnu)) {
+        atomic_fetch_add_explicit(&(*_weaken(__tcp_snmp_xnu))[0], 1,
+                                  memory_order_relaxed);
+        if (rc == -1 && errno == ECONNREFUSED) {
+          atomic_fetch_add_explicit(&(*_weaken(__tcp_snmp_xnu))[2], 1,
+                                    memory_order_relaxed);
+          atomic_fetch_add_explicit(&(*_weaken(__tcp_snmp_xnu))[4], 1,
+                                    memory_order_relaxed);
+        }
+      }
+      if (rc != -1 && IsXnu() && __xnu_udp(fd)) {
+        if (addr->sa_family == AF_UNSPEC)
+          __xnu_udp_disconnected(fd, 1);
+        else
+          __xnu_udp_connected(fd);
+      }
+      if (rc == -1 && IsXnu())
+        __xnu_tcp_connect_error(fd);
+    }
+    if (unix_xnu) {
+      if (rc != -1) {
+        __xnu_unix_note_peer(fd);
+        if (__xnu_sock_type(fd) == SOCK_STREAM)
+          __xnu_unix_connected(fd);
+      }
+      __xnu_unix_connect_unlock();
+    }
+    if (rc == -1 && IsXnu() && addr->sa_family == AF_UNIX) {
+      // a missing abstract name, a plain file, and a listener's own
+      // address: ECONNREFUSED, ECONNREFUSED and EINVAL on linux
+      if (errno == ENOENT && __abstract_name(addr, addrsize, &name, &namelen))
+        errno = ECONNREFUSED;
+      else if (errno == ENOTSOCK)
+        errno = ECONNREFUSED;
+      else if (errno == EOPNOTSUPP)
+        errno = EINVAL;
+    }
   } else if (!__isfdopen(fd)) {
     rc = ebadf();
   } else if (__isfdkind(fd, kFdSocket)) {

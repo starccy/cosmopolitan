@@ -18,6 +18,7 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/internal.h"
 #include "libc/dce.h"
+#include "libc/errno.h"
 #include "libc/intrin/fds.h"
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/strace.h"
@@ -28,6 +29,7 @@
 #include "libc/sock/sock.h"
 #include "libc/sock/struct/sockaddr.h"
 #include "libc/sock/struct/sockaddr.internal.h"
+#include "libc/sock/struct/sockaddr6.h"
 #include "libc/sock/syscall_fd.internal.h"
 #include "libc/sysv/consts/af.h"
 #include "libc/sysv/consts/host.internal.h"
@@ -76,13 +78,43 @@ static int __getsockpeername(int fd, struct sockaddr *out_addr,
   if (kisdangerous(out_addr) || kisdangerous(inout_addrsize)) {
     rc = efault();
   } else if (IsWindows()) {
-    if (__isfdopen(fd) && __sockpair_nt(__get_pib()->fds.p + fd)) {
+    if (__isfdkind(fd, kFdSocket) &&
+        __unix_page_name_nt(__get_pib()->fds.p + fd,
+                            impl_win32 == getpeername_nt, &ss, &size)) {
+      // a name bound after the connect, see bind-nt.c
+      rc = 0;
+    } else if (__isfdopen(fd) && __sockpair_nt(__get_pib()->fds.p + fd)) {
+      // unnamed, which linux says with the family alone
       ss.ss_family = AF_UNIX;
+      size = sizeof(ss.ss_family);
       rc = 0;
     } else if (__isfdkind(fd, kFdSocket) &&
                __udg_nt(__get_pib()->fds.p + fd)) {
       rc = __udg_getname_nt(__get_pib()->fds.p + fd,
                             impl_win32 == getpeername_nt, &ss, &size);
+    } else if (__isfdkind(fd, kFdSocket) && impl_win32 == getpeername_nt &&
+               __icmp_nt(__get_pib()->fds.p + fd)) {
+      // a ping socket's peer is kept by connect-nt.c, see icmp-nt.c
+      rc = __icmp_peer_nt(__get_pib()->fds.p + fd, &ss, &size) ? 0
+                                                               : enotconn();
+    } else if (__isfdkind(fd, kFdSocket) &&
+               __get_pib()->fds.p[fd].unnamed &&
+               impl_win32 == getsockname_nt) {
+      // a datagram socket linux unbound when it was disconnected, see
+      // connect-nt.c: the family alone
+      ss.ss_family = __get_pib()->fds.p[fd].family;
+      size = ss.ss_family == AF_INET6 ? sizeof(struct sockaddr_in6)
+                                      : sizeof(struct sockaddr_in);
+      rc = 0;
+    } else if (__isfdkind(fd, kFdSocket) &&
+               impl_win32 == getpeername_nt &&
+               __inet_stream_nt(__get_pib()->fds.p + fd) &&
+               (__get_pib()->fds.p[fd].connecting != kSockConnected ||
+                __tcp_was_reset_nt(__get_pib()->fds.p + fd))) {
+      // winsock would say so of a socket whose connect failed too,
+      // but one still has the old peer until a new socket replaces it.
+      // a reset connection has no peer either
+      rc = enotconn();
     } else if (__isfdkind(fd, kFdSocket)) {
       if ((rc = impl_win32(__get_pib()->fds.p[fd].handle, &ss, &size))) {
         if (impl_win32 == getsockname_nt && WSAGetLastError() == WSAEINVAL) {
@@ -96,23 +128,42 @@ static int __getsockpeername(int fd, struct sockaddr *out_addr,
         }
       } else {
         ss.ss_family = __af2linux(ss.ss_family);
+        if (impl_win32 == getsockname_nt && __get_pib()->fds.p[fd].mcbind &&
+            ss.ss_family == AF_INET && size >= sizeof(struct sockaddr_in))
+          ((struct sockaddr_in *)&ss)->sin_addr.s_addr =
+              __get_pib()->fds.p[fd].mcbind;
+        // a datagram socket connected to port 0 has no peer on linux
+        if (impl_win32 == getpeername_nt &&
+            __inet_dgram_nt(__get_pib()->fds.p + fd) &&
+            size >= sizeof(struct sockaddr_in) &&
+            !((struct sockaddr_in *)&ss)->sin_port)
+          rc = enotconn();
       }
     } else {
       rc = ebadf();
     }
   } else {
     rc = impl_sysv(fd, &ss, &size);
+    // a disconnected inet datagram socket as linux names it
+    if (!rc && IsXnu() && impl_sysv == __sys_getsockname && __xnu_udp(fd))
+      __xnu_udp_sockname(fd, (union sockaddr_storage_bsd *)&ss, size);
+    // xnu says EINVAL for the peer of a connection that's gone
+    if (rc == -1 && IsXnu() && errno == EINVAL && impl_sysv == __sys_getpeername)
+      errno = ENOTCONN;
   }
 
   if (!rc) {
     if (IsBsd())
       __convert_bsd_to_sockaddr(&ss);
-    __write_sockaddr(&ss,
-                     IsWindows() && !(__isfdkind(fd, kFdSocket) &&
-                                      __udg_nt(__get_pib()->fds.p + fd))
-                         ? 0
-                         : size,
-                     out_addr, inout_addrsize);
+    // a windows path is measured as a string, as linux measures one; an
+    // abstract name (a nul first) is as long as it was given
+    bool measured = IsWindows() && !(__isfdkind(fd, kFdSocket) &&
+                                     __udg_nt(__get_pib()->fds.p + fd));
+    if (measured && ss.ss_family == AF_UNIX &&
+        size > offsetof(struct sockaddr_un, sun_path) &&
+        !((struct sockaddr_un *)&ss)->sun_path[0])
+      measured = false;
+    __write_sockaddr(&ss, measured ? 0 : size, out_addr, inout_addrsize);
   }
 
   STRACE("%s(%d, [%s]) -> %d% lm", name, fd,

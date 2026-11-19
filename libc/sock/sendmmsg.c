@@ -4,6 +4,7 @@
 #include "libc/intrin/strace.h"
 #include "libc/sock/internal.h"
 #include "libc/sock/struct/msghdr.h"
+#include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/consts/iov.h"
 
 /**
@@ -19,7 +20,14 @@
 int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags) {
   int rc;
   unsigned int i;
-  if (IsLinux()) {
+  // a control buffer written through musl's cmsghdr goes one message at
+  // a time, where sendmsg() rewrites the lengths
+  bool musl = false;
+  for (i = 0; i < vlen && !musl; ++i)
+    musl = msgvec[i].msg_hdr.msg_control && msgvec[i].msg_hdr.msg_controllen &&
+           __cmsg_musl_lengths(msgvec[i].msg_hdr.msg_control,
+                               msgvec[i].msg_hdr.msg_controllen, false);
+  if (IsLinux() && !musl) {
     BEGIN_CANCELATION_POINT;
     rc = sys_sendmmsg(fd, msgvec, vlen, flags);
     END_CANCELATION_POINT;

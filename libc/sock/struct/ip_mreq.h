@@ -15,5 +15,11 @@ struct ip_mreq_source {
   struct in_addr imr_sourceaddr;
 };
 
+struct ip_mreqn {
+  struct in_addr imr_multiaddr;
+  struct in_addr imr_address;
+  int imr_ifindex;
+};
+
 COSMOPOLITAN_C_END_
 #endif /* COSMOPOLITAN_LIBC_SOCK_STRUCT_IP_MREQ_H_ */

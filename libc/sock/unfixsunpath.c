@@ -16,7 +16,9 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include "libc/intrin/atomic.h"
 #include "libc/calls/syscall_support-nt.internal.h"
+#include "libc/dce.h"
 #include "libc/errno.h"
 #include "libc/limits.h"
 #include "libc/sock/internal.h"
@@ -25,6 +27,55 @@
 #include "libc/str/str.h"
 #include "libc/sysv/consts/af.h"
 #include "libc/sysv/errfuns.h"
+
+// the names this process bound its unix sockets to, as given and as
+// afunix has them, newest first: what getsockname() and the like hand
+// back is the name a socket was bound by, whichever way the temp
+// directory was spelled in it
+#define NAMES 32
+static struct {
+  atomic_int lock;
+  int next;
+  struct {
+    char host[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    char given[sizeof(((struct sockaddr_un *)0)->sun_path)];
+  } e[NAMES];
+} g_unixnames;
+
+static void NamesLock(void) {
+  while (atomic_exchange_explicit(&g_unixnames.lock, 1, memory_order_acquire))
+    ;
+}
+
+static void NamesUnlock(void) {
+  atomic_store_explicit(&g_unixnames.lock, 0, memory_order_release);
+}
+
+textwindows void __unix_name_note_nt(const char *host, const char *given) {
+  if (strlen(host) >= sizeof(g_unixnames.e[0].host) ||
+      strlen(given) >= sizeof(g_unixnames.e[0].given))
+    return;
+  NamesLock();
+  int i = g_unixnames.next++ % NAMES;
+  strcpy(g_unixnames.e[i].host, host);
+  strcpy(g_unixnames.e[i].given, given);
+  NamesUnlock();
+}
+
+static textwindows bool NameGiven(const char *host, char *out) {
+  bool found = false;
+  NamesLock();
+  for (int k = 0; k < NAMES && !found; ++k) {
+    int i = ((g_unixnames.next - 1 - k) % NAMES + NAMES) % NAMES;
+    if (g_unixnames.e[i].host[0] && !strcasecmp(g_unixnames.e[i].host, host)) {
+      strcpy(out, g_unixnames.e[i].given);
+      found = true;
+    }
+  }
+  NamesUnlock();
+  return found;
+}
+
 
 // performs inverse of __fixsunpath()
 textwindows void __unfixsunpath(void *addr, uint32_t *addrsize,
@@ -58,8 +109,16 @@ textwindows void __unfixsunpath(void *addr, uint32_t *addrsize,
   tprecode8to16(path16, PATH_MAX, sun_path);
   int len;
   int e = errno;
+  // an abstract name's file stands for the name, which is kept beside it
+  if (IsWindows() &&
+      __unix_abstract_name_nt(path16, addr, addrsize, addrcapacity)) {
+    errno = e;
+    return;
+  }
   char path8[PATH_MAX];
-  if ((len = __mkunixpath(path16, path8)) == -1) {
+  if (IsWindows() && NameGiven(sun_path, path8)) {
+    len = strlen(path8);
+  } else if ((len = __mkunixpath(path16, path8)) == -1) {
     errno = e;
     return;
   }

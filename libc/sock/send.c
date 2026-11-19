@@ -17,6 +17,8 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/cp.internal.h"
+#include "libc/calls/fasync.internal.h"
+#include "libc/intrin/weaken.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/struct/iovec.h"
 #include "libc/calls/struct/iovec.internal.h"
@@ -66,8 +68,13 @@ ssize_t send(int fd, const void *buf, size_t size, int flags) {
     rc = enotsock();
   } else if (!IsWindows()) {
     int hflags = __msg2host(flags);
-    if (IsXnu()) {
+    if (IsXnu() && __xnu_udp(fd) &&
+        __xnu_udp_presend(fd, 0, 0, size) == -1) {
+      rc = -1;
+    } else if (IsXnu()) {
       rc = __xnu_unix_sendto(fd, buf, size, flags, 0, 0);
+      if (__xnu_udp(fd))
+        __xnu_udp_sent(fd, rc, &(struct iovec){(void *)buf, size}, 1, 0, 0);
     } else if (hflags != -1) {
       rc = sys_sendto(fd, buf, size, hflags, 0, 0);
     } else {
@@ -95,6 +102,8 @@ ssize_t send(int fd, const void *buf, size_t size, int flags) {
     rc = ebadf();
   }
 
+  if (IsWindows() && rc > 0 && _weaken(__fasync_wrote))
+    _weaken(__fasync_wrote)(fd);
   END_CANCELATION_POINT;
   DATATRACE("send(%d, %#.*hhs%s, %'zu, %s) → %'ld% lm", fd, MAX(0, MIN(40, rc)),
             buf, rc > 40 ? "..." : "", size, DescribeMsg(flags), rc);

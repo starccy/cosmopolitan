@@ -21,6 +21,7 @@
 #include "libc/cosmotime.h"
 #include "libc/dce.h"
 #include "libc/errno.h"
+#include "libc/nt/errors.h"
 #include "libc/nt/struct/linger.h"
 #include "libc/nt/thunk/msabi.h"
 #include "libc/nt/winsock.h"
@@ -28,14 +29,17 @@
 #include "libc/sock/sock.h"
 #include "libc/sock/struct/linger.h"
 #include "libc/sock/syscall_fd.internal.h"
+#include "libc/macros.h"
 #include "libc/str/str.h"
 #include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/consts/so.h"
 #include "libc/sysv/consts/af.h"
 #include "libc/sysv/consts/ipproto.h"
+#include "libc/sysv/consts/ip.h"
 #include "libc/sysv/consts/ipv6.h"
 #include "libc/sysv/consts/sock.h"
 #include "libc/sysv/consts/sol.h"
+#include "libc/sysv/consts/tcp.h"
 #include "libc/sysv/consts/udp.h"
 #include "libc/sysv/errfuns.h"
 
@@ -43,10 +47,47 @@
 #include "libc/sysv/errno.h"
 #if SupportsWindows()
 
+// winsock's own SOL_SOCKET options that the translation table doesn't
+// name, since linux's SO_REUSEADDR goes to SO_EXCLUSIVEADDRUSE there
+#define kNtSoReuseaddr        0x0004
+#define kNtSoExclusiveaddruse (~0x0004)
+
 __msabi extern typeof(__sys_getsockopt_nt) *const __imp_getsockopt;
 
 __HOSTCONST(int, SOL_SOCKET);
 __HOSTCONST(int, SO_ERROR);
+
+// the options whose value is one int, which linux lets a short buffer
+// take part of
+textwindows static bool getsockopt_nt_integer(int level, int optname) {
+  if (level == SOL_TCP)
+    switch (optname) {
+      case TCP_INFO:
+      case TCP_CONGESTION:
+      case TCP_MD5SIG:
+      case TCP_REPAIR_OPTIONS:
+      case TCP_CC_INFO:
+      case TCP_SAVED_SYN:
+      case TCP_ULP:
+        return false;
+      default:
+        return true;
+    }
+  if (level == SOL_SOCKET)
+    switch (optname) {
+      case SO_LINGER:
+      case SO_RCVTIMEO:
+      case SO_SNDTIMEO:
+      case SO_PEERCRED:
+      case SO_BINDTODEVICE:
+      case SO_ATTACH_FILTER:
+      case SO_DETACH_FILTER:
+        return false;
+      default:
+        return true;
+    }
+  return false;
+}
 
 textwindows int sys_getsockopt_nt(struct Fd *fd, int level, int optname,
                                   void *out_opt_optval,
@@ -55,16 +96,84 @@ textwindows int sys_getsockopt_nt(struct Fd *fd, int level, int optname,
   uint32_t in_optlen;
   struct linger_nt linger;
 
+  // linux's ip_getsockopt() says so of an ipv6 option on ipv4
+  if (level == SOL_IPV6 && fd->family == AF_INET)
+    return eopnotsupp();
+
+  // linux's keepalive defaults, where winsock's are 1 second and 10
+  if (level == SOL_TCP && __inet_stream_nt(fd) &&
+      ((optname == TCP_KEEPCNT && !fd->keepcntset) ||
+       (optname == TCP_KEEPINTVL && !fd->keepintvlset))) {
+    if (!out_opt_optval || !inout_optlen)
+      return efault();
+    int v = optname == TCP_KEEPCNT ? 9 : 75;
+    uint32_t n = MIN(*inout_optlen, sizeof(v));
+    memcpy(out_opt_optval, &v, n);
+    *inout_optlen = n;
+    return 0;
+  }
+
   if (out_opt_optval && inout_optlen) {
     in_optlen = *inout_optlen;
   } else {
     in_optlen = 0;
   }
 
+  // linux copies as much of an integer option as the buffer holds and
+  // says so, where winsock wants the whole of it
+  if (in_optlen && in_optlen < sizeof(int) &&
+      getsockopt_nt_integer(level, optname)) {
+    int v;
+    uint32_t len = sizeof(v);
+    if (sys_getsockopt_nt(fd, level, optname, &v, &len) == -1)
+      return -1;
+    memcpy(out_opt_optval, &v, in_optlen);
+    *inout_optlen = in_optlen;
+    return 0;
+  }
+
+  // a unix socket's generic options live in the descriptor, and so do
+  // the ones of an inet socket that linux has and winsock doesn't
+  if (fd->family == AF_UNIX || fd->family == AF_INET ||
+      fd->family == AF_INET6) {
+    int rc = __unix_getsockopt_nt(fd, level, optname, out_opt_optval,
+                                  inout_optlen);
+    if (rc != -2)
+      return rc;
+    rc = __inet_sockopt_get_nt(fd, level, optname, out_opt_optval,
+                               inout_optlen);
+    if (rc != -2)
+      return rc;
+  }
+
   int parked;
   if (in_optlen >= sizeof(int) &&
       __sockopt_lookup(fd->handle, level, optname, &parked)) {
     *(int *)out_opt_optval = parked;
+    *inout_optlen = sizeof(int);
+    return 0;
+  }
+
+  // linux's multicast ttl and loop defaults, which a tcp socket has
+  // too, where winsock refuses them
+  if (level == SOL_IP &&
+      (optname == IP_MULTICAST_TTL || optname == IP_MULTICAST_LOOP) &&
+      in_optlen >= sizeof(int)) {
+    *(int *)out_opt_optval = 1;
+    *inout_optlen = sizeof(int);
+    return 0;
+  }
+
+  // the options kept only for getsockopt(), see setsockopt-nt.c, off
+  if (((level == SOL_IP &&
+        (optname == IP_RECVORIGDSTADDR || optname == IP_RECVERR)) ||
+       (level == SOL_IPV6 &&
+        (optname == IPV6_RECVORIGDSTADDR || optname == IPV6_RECVERR))) &&
+      in_optlen >= sizeof(int)) {
+    // an ipv4 socket has no ipv6 options on linux
+    if (level == SOL_IPV6 && fd->family != AF_INET6)
+      return eopnotsupp();
+    *(int *)out_opt_optval = 0;
     *inout_optlen = sizeof(int);
     return 0;
   }
@@ -84,14 +193,21 @@ textwindows int sys_getsockopt_nt(struct Fd *fd, int level, int optname,
     return 0;
   }
 
-  if ((level == SOL_SOCKET && optname == SO_REUSEPORT) ||
-      (level == SOL_IPV6 && optname == IPV6_TCLASS)) {
-    if (level == SOL_IPV6 && fd->family != AF_INET6)
-      return enoprotoopt();
+  // a datagram socket's SO_REUSEADDR as set, where winsock's own one
+  // stands for SO_REUSEPORT as well, see setsockopt-nt.c
+  if (level == SOL_SOCKET && optname == SO_REUSEADDR &&
+      fd->type == SOCK_DGRAM) {
     if (in_optlen < sizeof(int))
       return einval();
-    *(int *)out_opt_optval =
-        optname == SO_REUSEPORT ? fd->reuseport : fd->tclass;
+    *(int *)out_opt_optval = fd->reuseaddr;
+    *inout_optlen = sizeof(int);
+    return 0;
+  }
+
+  if (level == SOL_SOCKET && optname == SO_REUSEPORT) {
+    if (in_optlen < sizeof(int))
+      return einval();
+    *(int *)out_opt_optval = fd->reuseport;
     *inout_optlen = sizeof(int);
     return 0;
   }
@@ -124,10 +240,30 @@ textwindows int sys_getsockopt_nt(struct Fd *fd, int level, int optname,
       return einval();
     int err;
     uint32_t len = sizeof(err);
+    // an inet socket's error is reported once, as on linux, and a
+    // failed connect's stays with winsock for good: see inetsock-nt.c
+    if (__inet_nt(fd)) {
+      if (fd->connecting == kSockConnecting)
+        __connect_failed_nt(fd);
+      if (fd->type == SOCK_DGRAM)
+        __udp_pending_error_nt(fd);
+      __tcp_reset_check_nt(fd);
+      if (fd->soerror ||
+          (fd->type == SOCK_STREAM && fd->connecting != kSockConnected)) {
+        *(int *)out_opt_optval = __sock_take_error_nt(fd);
+        *inout_optlen = sizeof(int);
+        return 0;
+      }
+    }
     if (__imp_getsockopt(fd->handle, __host_SOL_SOCKET, __host_SO_ERROR, &err,
                          &len) == -1)
       return __winsockerr();
-    *(int *)out_opt_optval = __errno_windows2linux(err);
+    err = __errno_windows2linux(err);
+    // a unix stream reset under a listener that closed, which winsock
+    // tells a receive only
+    if (!err && __scm_stream_nt(fd))
+      err = __scm_pending_error_nt(fd);
+    *(int *)out_opt_optval = err;
     *inout_optlen = sizeof(int);
     return 0;
   }
@@ -152,8 +288,18 @@ textwindows int sys_getsockopt_nt(struct Fd *fd, int level, int optname,
 
   // TODO(jart): Use WSAIoctl?
   if (__imp_getsockopt(fd->handle, __sol2host(level), hopt, out_opt_optval,
-                       inout_optlen) == -1)
+                       inout_optlen) == -1) {
+    // an ipv6 socket bound to an ipv4-mapped address has no ipv6
+    // options in winsock; linux answers them unset
+    if (WSAGetLastError() == WSAEINVAL && level == SOL_IPV6 &&
+        fd->family == AF_INET6 && in_optlen >= sizeof(int) &&
+        __sock_v4mapped_nt(fd)) {
+      *(int *)out_opt_optval = 0;
+      *inout_optlen = sizeof(int);
+      return 0;
+    }
     return __winsockerr();
+  }
 
   if (__is_pmtudisc(level, optname) && *inout_optlen >= sizeof(int))
     *(int *)out_opt_optval = __pmtudisc2linux_nt(*(int *)out_opt_optval);

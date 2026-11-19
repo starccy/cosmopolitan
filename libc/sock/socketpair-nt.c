@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/calls.h"
+#include "libc/calls/fasync.internal.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/state.internal.h"
 #include "libc/calls/struct/sigset.internal.h"
@@ -24,6 +25,7 @@
 #include "libc/dce.h"
 #include "libc/errno.h"
 #include "libc/intrin/kprintf.h"
+#include "libc/intrin/peer.internal.h"
 #include "libc/nt/createfile.h"
 #include "libc/nt/enum/accessmask.h"
 #include "libc/nt/enum/creationdisposition.h"
@@ -104,9 +106,20 @@ textwindows static int SocketPairStream(int oflags, int sv[2]) {
   __fds_lock();
   __get_pib()->fds.p[cli].mode = kSockPairStreamMode;
   __get_pib()->fds.p[acc].mode = kSockPairStreamMode;
+  int pipeid = __fd_newpipeid();
+  __get_pib()->fds.p[cli].pipeid = pipeid;
+  __get_pib()->fds.p[cli].pipeend = 0;
+  __get_pib()->fds.p[acc].pipeid = pipeid;
+  __get_pib()->fds.p[acc].pipeend = 1;
   if (oflags & O_NONBLOCK) {
     __get_pib()->fds.p[cli].flags |= O_NONBLOCK;
     __get_pib()->fds.p[acc].flags |= O_NONBLOCK;
+  }
+  struct Peer *peer;
+  if ((peer = __peer_new_nt(0))) {
+    __peer_attach_nt(__get_pib()->fds.p + cli, peer, 0);
+    __peer_attach_nt(__get_pib()->fds.p + acc, peer, 1);
+    __peer_ref_nt(__get_pib()->fds.p + acc);
   }
   __fds_unlock();
   sv[0] = cli;
@@ -143,6 +156,8 @@ textwindows static int sys_socketpair_nt_impl(int family, int type, int proto,
   if (type & SOCK_NONBLOCK)
     oflags |= O_NONBLOCK;
   type &= ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+  if (type == SOCK_RAW)
+    type = SOCK_DGRAM;  // as linux has it
 
   if (type == SOCK_STREAM) {
     return SocketPairStream(oflags, sv);
@@ -164,9 +179,13 @@ textwindows static int sys_socketpair_nt_impl(int family, int type, int proto,
       __releasefd(writer);
     return -1;
   }
+  // linux's default socket buffer, plus room for the head a message
+  // carrying descriptors gets, so a message linux would take whole
+  // doesn't wait on the reader here
+  uint32_t bufsize = 212992 + __scm_frame_max_nt();
   if ((hpipe = CreateNamedPipe(
            pipename, kNtPipeAccessDuplex | kNtFileFlagOverlapped, mode, 1,
-           212992, 212992, 0, &kNtIsInheritable)) == -1) {
+           bufsize, bufsize, 0, &kNtIsInheritable)) == -1) {
     __releasefd(writer);
     __releasefd(reader);
     return -1;
@@ -195,6 +214,10 @@ textwindows static int sys_socketpair_nt_impl(int family, int type, int proto,
     __get_pib()->fds.p[reader].handle = hpipe;
     __get_pib()->fds.p[reader].credpid = __get_pib()->pid;
     __get_pib()->fds.p[reader].was_created_during_vfork = __vforked;
+    __get_pib()->fds.p[reader].pipeid = __fd_newpipeid();
+    __get_pib()->fds.p[reader].pipeend = 0;
+    __get_pib()->fds.p[writer].pipeid = __get_pib()->fds.p[reader].pipeid;
+    __get_pib()->fds.p[writer].pipeend = 1;
 
     __get_pib()->fds.p[writer].kind = kFdFile;
     __get_pib()->fds.p[writer].flags = O_RDWR | oflags;
@@ -204,6 +227,14 @@ textwindows static int sys_socketpair_nt_impl(int family, int type, int proto,
     __get_pib()->fds.p[writer].handle = h1;
     __get_pib()->fds.p[writer].credpid = __get_pib()->pid;
     __get_pib()->fds.p[writer].was_created_during_vfork = __vforked;
+
+    // the page where each end tells the other it has shut down
+    struct Peer *peer;
+    if ((peer = __peer_new_nt(0))) {
+      __peer_attach_nt(__get_pib()->fds.p + reader, peer, 0);
+      __peer_attach_nt(__get_pib()->fds.p + writer, peer, 1);
+      __peer_ref_nt(__get_pib()->fds.p + writer);
+    }
 
     sv[0] = reader;
     sv[1] = writer;

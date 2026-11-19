@@ -27,6 +27,14 @@
 #include "libc/errno.h"
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/strace.h"
+#include "libc/nt/struct/iostatusblock.h"
+#include "libc/nt/runtime.h"
+#include "libc/nt/nt/file.h"
+#include "libc/nt/enum/filesharemode.h"
+#include "libc/nt/enum/filemovemethod.h"
+#include "libc/nt/enum/fileinformationclass.h"
+#include "libc/nt/enum/fileflagandattributes.h"
+#include "libc/nt/enum/accessmask.h"
 #include "libc/nt/enum/wsaid.h"
 #include "libc/nt/errors.h"
 #include "libc/nt/events.h"
@@ -37,12 +45,23 @@
 #include "libc/nt/thunk/msabi.h"
 #include "libc/nt/winsock.h"
 #include "libc/sock/internal.h"
+#include "libc/sock/sock.h"
+#include "libc/sock/struct/sockaddr.h"
+#include "libc/sysv/consts/af.h"
+#include "libc/sysv/consts/msg.h"
+#include "libc/sysv/consts/so.h"
+#include "libc/sysv/consts/sock.h"
+#include "libc/sysv/consts/sol.h"
 #include "libc/sock/sendfile.internal.h"
 #include "libc/sock/syscall_fd.internal.h"
 #include "libc/sock/wsaid.internal.h"
 #include "libc/stdio/sysparam.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
+#include "libc/calls/struct/stat.h"
+#include "libc/sysv/consts/s.h"
+#include "libc/sysv/consts/o.h"
+#include "libc/sysv/consts/f.h"
 
 static struct {
   atomic_uint once;
@@ -91,6 +110,26 @@ textwindows dontinline static ssize_t sys_sendfile_nt(
       __cursor_unlock(__get_pib()->fds.p[infd].cursor);
     return ebadf();
   }
+  // TransmitFile() reads a synchronous handle from win32's own file
+  // position, whatever the overlapped offset says, and files on local
+  // drives are opened that way. such a file is read through an
+  // overlapped handle of its own; one that can't be opened again, an
+  // unlinked file, has its position set instead
+  int64_t twin = -1;
+  uint32_t fmode = 0;
+  struct NtIoStatusBlock io;
+  if (!NtQueryInformationFile(ih, &io, &fmode, sizeof(fmode),
+                              kNtFileModeInformation) &&
+      (fmode & 0x30)) {
+    twin = ReOpenFile(ih, kNtFileGenericRead,
+                      kNtFileShareRead | kNtFileShareWrite |
+                          kNtFileShareDelete,
+                      kNtFileFlagOverlapped);
+    if (twin != -1)
+      ih = twin;
+    else
+      SetFilePointerEx(ih, offset, 0, kNtFileBegin);
+  }
   struct NtOverlapped ov = {.hEvent = WSACreateEvent(), .Pointer = offset};
   cosmo_once(&g_transmitfile.once, transmitfile_init);
   if (ov.hEvent &&
@@ -113,6 +152,8 @@ textwindows dontinline static ssize_t sys_sendfile_nt(
   if (locked)
     __cursor_unlock(__get_pib()->fds.p[infd].cursor);
   WSACloseEvent(ov.hEvent);
+  if (twin != -1)
+    CloseHandle(twin);
   return rc;
 }
 
@@ -147,6 +188,33 @@ static ssize_t sys_sendfile_bsd(int outfd, int infd,
   } else {
     return -1;
   }
+}
+
+static bool DatagramSocket(int fd) {
+  int type = 0;
+  uint32_t n = sizeof(type);
+  int e = errno;
+  bool r = !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &n) &&
+           type != SOCK_STREAM;
+  errno = e;
+  return r;
+}
+
+// linux's refusals, in its order: an output that can't be written,
+// then one opened for appending, then an input that isn't a file
+static int SendErr(int outfd, int infd) {
+  struct stat st;
+  int e = errno;
+  int fl = fcntl(outfd, F_GETFL);
+  int err = 0;
+  if (fl != -1 && (fl & O_ACCMODE) == O_RDONLY)
+    err = EBADF;
+  else if (fl != -1 && (fl & O_APPEND))
+    err = EINVAL;
+  else if (!fstat(infd, &st) && S_ISDIR(st.st_mode))
+    err = EINVAL;
+  errno = e;
+  return err;
 }
 
 /**
@@ -192,12 +260,40 @@ ssize_t sendfile(int outfd, int infd, int64_t *opt_in_out_inoffset,
   // We must reduce this due to the uint32_t type conversion on Windows
   // which has a maximum of 0x7ffffffe. It also makes sendfile(..., -1)
   // less error prone, since Linux may EINVAL if greater than INT64_MAX
+  if ((ssize_t)uptobytes < 0)
+    return einval();
   uptobytes = MIN(uptobytes, 0x7ffff000);
 
   if (IsLinux()) {
     rc = sys_sendfile(outfd, infd, opt_in_out_inoffset, uptobytes);
+  } else if (IsXnu() && opt_in_out_inoffset && *opt_in_out_inoffset < 0) {
+    rc = einval();
+  } else if (IsXnu() && (rc = SendErr(outfd, infd))) {
+    errno = rc;
+    rc = -1;
+  } else if (IsXnu() && DatagramSocket(outfd)) {
+    // xnu's sendfile takes stream sockets alone; linux sends datagrams
+    rc = __copy_fd_range(infd, opt_in_out_inoffset, outfd, 0, uptobytes);
   } else if (IsFreebsd() || IsXnu()) {
     rc = sys_sendfile_bsd(outfd, infd, opt_in_out_inoffset, uptobytes);
+    // a stream whose peer is gone is ENOTCONN to xnu's sendfile, where
+    // linux says what a write would: EPIPE, or ECONNRESET. a peek tells
+    // one apart from a socket never connected, which is ENOTCONN to
+    // both: the gone peer reads as end of file or a reset
+    if (rc == -1 && errno == ENOTCONN && IsXnu()) {
+      int type = 0;
+      uint32_t n = sizeof(type);
+      if (!getsockopt(outfd, SOL_SOCKET, SO_TYPE, &type, &n) &&
+          type == SOCK_STREAM) {
+        char c;
+        errno = 0;
+        ssize_t r = recv(outfd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (r == 0 || (r == -1 && errno == ECONNRESET))
+          errno = r ? ECONNRESET : EPIPE;
+        else
+          errno = ENOTCONN;
+      }
+    }
   } else if (IsWindows() && __isfdkind(outfd, kFdSocket)) {
     BLOCK_SIGNALS;
     rc = sys_sendfile_nt(outfd, infd, opt_in_out_inoffset, uptobytes);

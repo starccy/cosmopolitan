@@ -19,14 +19,23 @@
 #include "libc/calls/cp.internal.h"
 #include "libc/calls/internal.h"
 #include "libc/dce.h"
+#include "libc/errno.h"
 #include "libc/intrin/strace.h"
+#include "libc/calls/state.internal.h"
+#include "libc/intrin/fds.h"
 #include "libc/sock/internal.h"
+#include "libc/sock/tcpinfo.internal.h"
 #include "libc/sock/sock.h"
 #include "libc/sock/struct/sockaddr.h"
 #include "libc/sock/struct/sockaddr.internal.h"
 #include "libc/sock/syscall_fd.internal.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
+#include "libc/intrin/atomic.h"
+#include "libc/intrin/weaken.h"
+#include "libc/sysv/consts/sock.h"
+
+extern atomic_uint __tcp_snmp_xnu[5];
 
 /**
  * Creates client socket file descriptor for incoming connection.
@@ -62,13 +71,61 @@ int accept4(int fd, struct sockaddr *opt_out_addr, uint32_t *opt_inout_addrsize,
   memset(&ss, 0, sizeof(ss));
   if (__isfdkind(fd, kFdZip)) {
     rc = enotsock();
+  } else if (opt_out_addr && opt_inout_addrsize &&
+             (int32_t)*opt_inout_addrsize < 0) {
+    rc = einval();
   } else if (!IsWindows()) {
     // the kernel only asks the peer's name when a buffer is given,
     // and AF_ALG has no name to give (ECONNABORTED)
     rc = sys_accept4(fd, opt_out_addr ? &ss : 0, &size, flags);
+    // xnu wakes an accept() whose listener went with ECONNABORTED; on
+    // linux that's a shutdown(), which leaves a socket that isn't
+    // listening, see tcp-xnu.c
+    if (rc == -1 && IsXnu() && errno == ECONNABORTED) {
+      int e = errno;
+      int state = __tcp_state_xnu(fd);
+      errno = state != -1 && state != TCPI_LISTEN ? EINVAL : e;
+    }
     __tcphint_reset(rc);
+    if (rc != -1 && IsXnu()) {
+      __xnu_sock_setup(rc);
+      if (_weaken(__tcp_snmp_xnu) && __xnu_sock_type(fd) == SOCK_STREAM)
+        atomic_fetch_add_explicit(&(*_weaken(__tcp_snmp_xnu))[1], 1,
+                                  memory_order_relaxed);
+      // the tcp options linux's accepted socket takes from its listener
+      __fds_lock();
+      if (fd < __get_pib()->fds.n && __ensurefds_unlocked(rc) != -1) {
+        struct Fd *l = __get_pib()->fds.p + fd, *a = __get_pib()->fds.p + rc;
+        a->usertimeout = l->usertimeout;
+        a->linger2 = l->linger2;
+        a->linger2set = l->linger2set;
+        a->windowclamp = l->windowclamp;
+        a->tcpcc = l->tcpcc;
+        a->syncnt = l->syncnt;
+        a->maxseg = l->maxseg;
+        a->noquickack = l->noquickack;
+        a->keepcntset = l->keepcntset;
+      }
+      __fds_unlock();
+    }
     if (rc != -1 && IsXnu() && __xnu_unix_seq(fd))
       __xnu_unix_seq_setup(rc);
+    else if (rc != -1 && IsXnu())
+      __xnu_unix_stream_setup(rc);
+    // the peer's pid, and the connect() of ours it may be, see
+    // unixpeer-xnu.c
+    if (rc != -1 && IsXnu() && __xnu_unix_family(rc)) {
+      __xnu_unix_note_peer(rc);
+      __xnu_unix_accepted(fd, rc);
+    }
+    // the socket accepted inherits SO_PASSCRED on linux, see passcred.c
+    if (rc != -1 && IsXnu() && fd < __get_pib()->fds.n &&
+        __get_pib()->fds.p[fd].passcred) {
+      __fds_lock();
+      if (__ensurefds_unlocked(rc) != -1)
+        __get_pib()->fds.p[rc].passcred = true;
+      __fds_unlock();
+    }
   } else if (!__isfdopen(fd)) {
     rc = ebadf();
   } else if (__isfdkind(fd, kFdSocket)) {
@@ -80,6 +137,17 @@ int accept4(int fd, struct sockaddr *opt_out_addr, uint32_t *opt_inout_addrsize,
   if (rc != -1) {
     if (IsBsd()) {
       __convert_bsd_to_sockaddr(&ss);
+    }
+    // xnu names no peer for a connection reset before it was accepted,
+    // linux still does; the listener's family with nothing in it is the
+    // nearest this gets
+    if (IsXnu() && opt_out_addr && !ss.ss_family) {
+      struct sockaddr_storage me;
+      uint32_t melen = sizeof(me);
+      int e = errno;
+      if (!getsockname(fd, (struct sockaddr *)&me, &melen))
+        ss.ss_family = me.ss_family;
+      errno = e;
     }
     __write_sockaddr(&ss, size, opt_out_addr, opt_inout_addrsize);
   }

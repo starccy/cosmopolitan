@@ -19,6 +19,7 @@
 #include "libc/sock/struct/sockaddr.h"
 #include "libc/dce.h"
 #include "libc/macros.h"
+#include "libc/sock/internal.h"
 #include "libc/sock/sock.h"
 #include "libc/sock/struct/sockaddr.h"
 #include "libc/sock/struct/sockaddr.internal.h"
@@ -84,8 +85,24 @@ void __write_sockaddr(const struct sockaddr_storage *addr, uint32_t len,
   if (insize)
     bzero(out_addr, insize);
   uint32_t outsize = __get_sockaddr_len(addr);
+  struct sockaddr_un abs;
+  size_t namelen;
+  if (IsXnu() && addr->ss_family == AF_UNIX &&
+      __abstract_unpath(((const struct sockaddr_un *)addr)->sun_path,
+                        strnlen(((const struct sockaddr_un *)addr)->sun_path,
+                                sizeof(abs.sun_path)),
+                        abs.sun_path + 1, &namelen)) {
+    // a path standing for an abstract name, see abstract-xnu.c
+    abs.sun_family = AF_UNIX;
+    abs.sun_path[0] = 0;
+    addr = (const struct sockaddr_storage *)&abs;
+    outsize = sizeof(abs.sun_family) + 1 + namelen;
+    len = 0;
+  }
   if (len && addr->ss_family == AF_UNIX)
     outsize = MIN(len, sizeof(struct sockaddr_un));
+  else if (len && outsize == sizeof(struct sockaddr_storage))
+    outsize = MIN(len, sizeof(struct sockaddr_storage));
   uint32_t copysize = MIN(insize, outsize);
   if (copysize)
     memcpy(out_addr, addr, copysize);

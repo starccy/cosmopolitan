@@ -19,6 +19,7 @@
 #include "libc/calls/internal.h"
 #include "libc/dce.h"
 #include "libc/intrin/describeflags.h"
+#include "libc/errno.h"
 #include "libc/intrin/fds.h"
 #include "libc/intrin/strace.h"
 #include "libc/sock/internal.h"
@@ -29,6 +30,7 @@
 #include "libc/sock/syscall_fd.internal.h"
 #include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/consts/ip.h"
+#include "libc/sysv/consts/ipv6.h"
 #include "libc/sysv/consts/ipproto.h"
 #include "libc/sysv/consts/so.h"
 #include "libc/sysv/consts/sock.h"
@@ -114,6 +116,8 @@ int getsockopt(int fd, int level, int optname, void *out_opt_optval,
     rc = enoprotoopt();  // see libc/sysv/consts.sh
   } else if (__isfdkind(fd, kFdZip)) {
     rc = enotsock();
+  } else if (__xnu_tcpopt(fd, level, optname)) {
+    rc = __xnu_tcpopt_get(fd, level, optname, out_opt_optval, out_optlen);
   } else if (__tcphint(level, optname)) {
     rc = __tcphint_get(fd, optname, out_opt_optval, out_optlen);
   } else if (__usertimeout(level, optname)) {
@@ -126,22 +130,56 @@ int getsockopt(int fd, int level, int optname, void *out_opt_optval,
     rc = __bindif_name_get(fd, out_opt_optval, out_optlen);
   } else if (__tcpinfo(level, optname)) {
     rc = __tcpinfo_get(fd, out_opt_optval, out_optlen);
+  } else if (__dsopt(fd, level, optname)) {
+    rc = __dsopt_get(fd, level, optname, out_opt_optval, out_optlen);
+  } else if (IsXnu() && __iptos_opt(level, optname)) {
+    rc = __iptos_get(fd, optname, out_opt_optval, out_optlen);
+  } else if (IsXnu() && !out_opt_optval && out_optlen && *out_optlen) {
+    // linux writes to the buffer and finds it missing
+    rc = efault();
   } else if (IsXnu() && __is_pmtudisc(level, optname)) {
     int df;
     uint32_t len = sizeof(df);
     if (!out_opt_optval || !out_optlen || *out_optlen < sizeof(int)) {
       rc = einval();
-    } else if ((rc = sys_getsockopt(fd, level, level == SOL_IP ? 28 : 62, &df,
-                                    &len)) != -1) {
+    } else {
+      // linux starts at IP_PMTUDISC_WANT, and keeps the ipv4 mode of an
+      // ipv6 socket, where xnu hasn't got the ipv4 bit
       int mode = fd < __get_pib()->fds.n ? __get_pib()->fds.p[fd].pmtudisc : 0;
-      *(int *)out_opt_optval =
-          mode ? mode - 1 : df ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT;
-      *out_optlen = sizeof(int);
+      int e = errno;
+      if ((rc = sys_getsockopt(fd, level, level == SOL_IP ? 28 : 62, &df,
+                               &len)) == -1 &&
+          level == SOL_IP && __xnu_sock_type(fd) != -1) {
+        errno = e;
+        df = 0;
+        rc = 0;
+      }
+      if (rc != -1) {
+        *(int *)out_opt_optval =
+            mode ? mode - 1 : df ? IP_PMTUDISC_DO : IP_PMTUDISC_WANT;
+        *out_optlen = sizeof(int);
+      }
     }
   } else if (IsXnu() && level == SOL_SOCKET &&
              (optname == SO_DOMAIN || optname == SO_PROTOCOL ||
               optname == SO_ACCEPTCONN)) {
     rc = getsockopt_xnu_derived(fd, optname, out_opt_optval, out_optlen);
+  } else if (IsXnu() && level == SOL_SOCKET && optname == SO_NO_CHECK) {
+    if (__xnu_sock_type(fd) == -1) {
+      rc = enotsock();
+    } else if (!out_opt_optval || !out_optlen || *out_optlen < sizeof(int)) {
+      rc = einval();
+    } else {
+      *(int *)out_opt_optval =
+          fd < __get_pib()->fds.n && __get_pib()->fds.p[fd].nocheck;
+      *out_optlen = sizeof(int);
+      rc = 0;
+    }
+  } else if (IsXnu() && level == SOL_IP && optname == IP_MULTICAST_LOOP &&
+             out_opt_optval && out_optlen && *out_optlen >= sizeof(int) &&
+             __xnu_udp_mcast_loop_get(fd, out_opt_optval)) {
+    *out_optlen = sizeof(int);
+    rc = 0;
   } else if (__sockopt_xnu_v4mcast_on_v6(fd, level, optname, &hopt6)) {
     int v = 0;
     uint32_t len = sizeof(v);
@@ -164,6 +202,14 @@ int getsockopt(int fd, int level, int optname, void *out_opt_optval,
     } else {
       rc = enoprotoopt();
     }
+    // an AF_UNIX socket has no options outside SOL_SOCKET on linux
+    if (rc == -1 && IsXnu() && level != SOL_SOCKET && __xnu_unix_family(fd))
+      errno = EOPNOTSUPP;
+    // xnu reads a hop limit nobody set as -1; linux says the default
+    if (!rc && IsXnu() && level == SOL_IPV6 && optname == IPV6_UNICAST_HOPS &&
+        out_opt_optval && out_optlen && *out_optlen >= sizeof(int) &&
+        *(int *)out_opt_optval == -1)
+      *(int *)out_opt_optval = 64;
     if (!rc && IsXnu() && level == SOL_SOCKET && optname == SO_TYPE &&
         out_opt_optval && *out_optlen >= sizeof(int) &&
         ((*(int *)out_opt_optval == SOCK_DGRAM && __xnu_seqpacket(fd)) ||
@@ -173,6 +219,12 @@ int getsockopt(int fd, int level, int optname, void *out_opt_optval,
         out_opt_optval && out_optlen && *out_optlen >= sizeof(int) &&
         *(int *)out_opt_optval)
       *(int *)out_opt_optval = __errno_host2linux(*(int *)out_opt_optval);
+    // an inet datagram socket's error poll() took, see udp-xnu.c
+    if (!rc && IsXnu() && level == SOL_SOCKET && optname == SO_ERROR &&
+        out_opt_optval && out_optlen && *out_optlen >= sizeof(int) &&
+        __xnu_udp(fd))
+      *(int *)out_opt_optval =
+          __xnu_udp_take_error(fd, *(int *)out_opt_optval);
     // the bsds answer a boolean option with their own flag bit (xnu
     // reads TCP_NODELAY back as 4 and SO_KEEPALIVE as 8)
     if (!rc && IsBsd() && out_opt_optval && out_optlen &&
@@ -190,7 +242,18 @@ int getsockopt(int fd, int level, int optname, void *out_opt_optval,
     rc = enotsock();
   }
 
-  if (!rc && !IsLinux() && level == SOL_SOCKET &&
+  // a unix socket's SO_SNDBUF as set, where the host's figure moves with
+  // what's in flight, see unixpair-xnu.c
+  if (!rc && IsXnu() && level == SOL_SOCKET && optname == SO_SNDBUF &&
+      out_opt_optval && out_optlen && *out_optlen == sizeof(int) && fd >= 0 &&
+      fd < __get_pib()->fds.n && __get_pib()->fds.p[fd].xnusndbuf)
+    *(int *)out_opt_optval = __get_pib()->fds.p[fd].xnusndbuf;
+  // an inet datagram socket's figure as linux reports it, see udp-xnu.c
+  bool udpbuf = !rc && IsXnu() && level == SOL_SOCKET &&
+                (optname == SO_SNDBUF || optname == SO_RCVBUF) &&
+                out_opt_optval && out_optlen && *out_optlen == sizeof(int) &&
+                __xnu_udp(fd) && __xnu_udp_bufget(fd, optname, out_opt_optval);
+  if (!udpbuf && !rc && !IsLinux() && level == SOL_SOCKET &&
       (optname == SO_SNDBUF || optname == SO_RCVBUF) && out_opt_optval &&
       out_optlen && *out_optlen == sizeof(int) && __sockbuf_set_p(fd, optname))
     *(int *)out_opt_optval *= 2;

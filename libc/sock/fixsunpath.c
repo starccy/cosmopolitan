@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/syscall_support-nt.internal.h"
+#include "libc/nt/files.h"
 #include "libc/intrin/kprintf.h"
 #include "libc/limits.h"
 #include "libc/sock/internal.h"
@@ -25,6 +26,8 @@
 #include "libc/str/str.h"
 #include "libc/sysv/consts/af.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/nt/runtime.h"
+#include "libc/nt/systeminfo.h"
 
 // normalize filename when using unix domain sockets. windows, like
 // unix, gives us 108 bytes of utf-8 to work with here. however, on
@@ -52,9 +55,40 @@ textwindows int __fixsunpath(struct sockaddr_un *sun, const void **addr,
   memcpy(sun_path, sunp->sun_path, bytes);
   sun_path[bytes] = 0;
 
-  // once again, ignore empty string case
-  if (!sun_path[0])
-    return 0;
+  // an abstract name (leading nul) has no file of its own on linux;
+  // afunix wants one, so it gets one named by a hash of its bytes under
+  // the temp directory, where bind() clears whatever an earlier owner
+  // left. a name of nothing but zeroes is an unnamed socket
+  bool abstract = false;
+  if (!sun_path[0]) {
+    uint64_t h = 0xcbf29ce484222325;
+    for (uint32_t i = 1; i < bytes; ++i) {
+      if (sun_path[i])
+        abstract = true;
+      h = (h ^ (sun_path[i] & 255)) * 0x100000001b3;
+    }
+    if (!abstract)
+      return 0;
+    char16_t path16[PATH_MAX];
+    uint32_t n = GetTempPath(PATH_MAX, path16);
+    if (!n || n + 48 >= PATH_MAX)
+      return enametoolong();
+    static const char16_t dir[] = u"cosmo-unix-abstract";
+    memcpy(path16 + n, dir, sizeof(dir));
+    n += sizeof(dir) / sizeof(dir[0]) - 1;
+    CreateDirectory(path16, 0);
+    path16[n++] = '\\';
+    for (int i = 60; i >= 0; i -= 4)
+      path16[n++] = "0123456789abcdef"[(h >> i) & 15];
+    path16[n] = 0;
+    int wrote = tprecode16to8(sun->sun_path, sizeof(sun->sun_path), path16).ax;
+    if (wrote >= sizeof(sun->sun_path) - 1)
+      return enametoolong();
+    sun->sun_family = AF_UNIX;
+    *addrsize = sizeof(*sun);
+    *addr = sun;
+    return 1;
+  }
 
   // convert unix utf-8 sun_path into absolute windows utf-8 sun_path
   int len;

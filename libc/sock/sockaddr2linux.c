@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/macros.h"
+#include "libc/dce.h"
 #include "libc/sock/internal.h"
 #include "libc/sock/struct/sockaddr.internal.h"
 #include "libc/sock/struct/sockaddr6-bsd.internal.h"
@@ -67,11 +68,22 @@ void sockaddr2linux(const union sockaddr_storage_bsd *addr, uint32_t addrsize,
                                         sizeof(addr->sun.sun_family)),
                             size - sizeof(out_addr->sun.sun_family)));
           out_addr->sun.sun_family = AF_UNIX;
-          if (len)
-            memcpy(out_addr->sun.sun_path, addr->sun.sun_path, len);
-          // an unnamed socket is just the family
-          *inout_addrsize =
-              sizeof(out_addr->sun.sun_family) + (len ? len + 1 : 0);
+          size_t namelen;
+          char name[107];
+          if (IsXnu() && len &&
+              __abstract_unpath(addr->sun.sun_path, len, name, &namelen) &&
+              size >= sizeof(out_addr->sun.sun_family) + 1 + namelen) {
+            // a name of ours, see abstract-xnu.c
+            out_addr->sun.sun_path[0] = 0;
+            memcpy(out_addr->sun.sun_path + 1, name, namelen);
+            *inout_addrsize = sizeof(out_addr->sun.sun_family) + 1 + namelen;
+          } else {
+            if (len)
+              memcpy(out_addr->sun.sun_path, addr->sun.sun_path, len);
+            // an unnamed socket is just the family
+            *inout_addrsize =
+                sizeof(out_addr->sun.sun_family) + (len ? len + 1 : 0);
+          }
         }
       }
     }

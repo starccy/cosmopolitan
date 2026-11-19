@@ -40,6 +40,9 @@ int __usertimeout_set(int fd, const void *optval, uint32_t optlen) {
     return einval();
   if (__tcphint_check(fd) == -1)
     return -1;
+  // linux reads it signed and refuses a negative count
+  if (*(const int *)optval < 0)
+    return einval();
   unsigned ms = *(const unsigned *)optval;
   if (IsWindows()) {
     if (__usertimeout_nt(__get_pib()->fds.p + fd, ms) == -1)

@@ -18,6 +18,8 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/assert.h"
 #include "libc/calls/cp.internal.h"
+#include "libc/calls/fasync.internal.h"
+#include "libc/intrin/weaken.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/struct/iovec.h"
 #include "libc/calls/struct/iovec.internal.h"
@@ -31,9 +33,11 @@
 #include "libc/sock/sock.h"
 #include "libc/sock/struct/msghdr.h"
 #include "libc/sock/struct/sockaddr.h"
+#include "libc/sock/struct/sockaddr6.h"
 #include "libc/sock/struct/sockaddr.internal.h"
 #include "libc/str/str.h"
 #include "libc/sysv/consts/host.internal.h"
+#include "libc/sysv/consts/sock.h"
 #include "libc/sysv/errfuns.h"
 
 /**
@@ -67,7 +71,13 @@ ssize_t sendto(int fd, const void *buf, size_t size, int flags,
     flags &= __MSG_NAMED;
   BEGIN_CANCELATION_POINT;
 
-  if (addrsize && addrsize < sizeof(opt_addr->sa_family)) {
+  struct sockaddr_in6 v4on6;
+  if (IsXnu() && addrsize >= sizeof(struct sockaddr_in) && opt_addr &&
+      !kisdangerous(opt_addr) &&
+      !(opt_addr =
+            __xnu_v4on6(fd, opt_addr, &addrsize, &v4on6, EHOSTUNREACH))) {
+    rc = -1;
+  } else if (addrsize && addrsize < sizeof(opt_addr->sa_family)) {
     rc = einval();
   } else if (addrsize && kisdangerous(opt_addr)) {
     rc = efault();
@@ -77,8 +87,30 @@ ssize_t sendto(int fd, const void *buf, size_t size, int flags,
     rc = enotsock();
   } else if (!IsWindows()) {
     int hflags = __msg2host(flags);
+    int ustream, mismatch;
+    struct sockaddr_in6 lo;
+    opt_addr = __xnu_loopback(opt_addr, addrsize, &lo);
     if (hflags == -1) {
       rc = einval();
+    } else if (IsXnu() && opt_addr && addrsize &&
+               opt_addr->sa_family == AF_UNIX &&
+               (ustream = __xnu_unix_stream_state(fd))) {
+      // linux won't take a destination on a unix stream: EISCONN on a
+      // connected one, EOPNOTSUPP otherwise. xnu sends, or says ENOTCONN
+      rc = ustream == 2 ? eisconn() : eopnotsupp();
+    } else if (IsXnu() && opt_addr && addrsize >= 4 &&
+               (opt_addr->sa_family == AF_INET ||
+                opt_addr->sa_family == AF_INET6) &&
+               !((const struct sockaddr_in *)opt_addr)->sin_port &&
+               __xnu_sock_type(fd) == SOCK_DGRAM && !__xnu_icmp(fd)) {
+      // linux refuses a datagram to port 0; xnu says EADDRNOTAVAIL
+      rc = einval();
+    } else if (IsXnu() && (mismatch = __xnu_af_mismatch(fd, opt_addr, addrsize))) {
+      errno = mismatch;
+      rc = -1;
+    } else if (IsXnu() && __xnu_udp(fd) &&
+               __xnu_udp_presend(fd, opt_addr, addrsize, size) == -1) {
+      rc = -1;
     } else if (IsXnu() && (!opt_addr || !addrsize)) {
       rc = __xnu_unix_sendto(fd, buf, size, flags, 0, 0);
     } else if (!IsBsd() || !opt_addr || !addrsize) {
@@ -100,6 +132,9 @@ ssize_t sendto(int fd, const void *buf, size_t size, int flags,
           errno = EISCONN;
       }
     }
+    if (IsXnu() && __xnu_udp(fd))
+      __xnu_udp_sent(fd, rc, &(struct iovec){(void *)buf, size}, 1, opt_addr,
+                     addrsize);
   } else if (__isfdopen(fd)) {
     if (__isfdkind(fd, kFdSocket)) {
       rc = sys_sendto_nt(fd, (struct iovec[]){{(void *)buf, size}}, 1, flags,
@@ -127,6 +162,8 @@ ssize_t sendto(int fd, const void *buf, size_t size, int flags,
     rc = ebadf();
   }
 
+  if (IsWindows() && rc > 0 && _weaken(__fasync_wrote))
+    _weaken(__fasync_wrote)(fd);
   END_CANCELATION_POINT;
   DATATRACE("sendto(%d, %#.*hhs%s, %'zu, %s, %s) → %'ld% lm", fd,
             MAX(0, MIN(40, rc)), buf, rc > 40 ? "..." : "", size,

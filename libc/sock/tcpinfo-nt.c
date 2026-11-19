@@ -63,6 +63,8 @@ textwindows int __tcpinfo_nt(struct Fd *fd, struct tcp_info_linux *li) {
   li->tcpi_snd_mss = ti.Mss;
   li->tcpi_rcv_mss = ti.Mss;
   li->tcpi_rtt = ti.RttUs;
+  // linux's floor of 200 ms over the round trip
+  li->tcpi_rto = 200000 + ti.RttUs;
   li->tcpi_min_rtt = ti.MinRttUs;
   li->tcpi_unacked = Segs(ti.BytesInFlight, ti.Mss);
   li->tcpi_snd_cwnd = Segs(ti.Cwnd, ti.Mss);
