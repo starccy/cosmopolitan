@@ -51,7 +51,7 @@ const char *_DescribeSigset(char buf[N], int rc, const sigset_t *ss) {
   if (sigcountset(ss) > 16) {
     append("~");
     sigemptyset(&sigset);
-    for (sig = 1; sig <= _NSIG; ++sig)
+    for (sig = 1; sig <= (IsXnuSilicon() ? 64 : _NSIG); ++sig)
       if (!sigismember(ss, sig))
         sigaddset(&sigset, sig);
   } else {
@@ -60,7 +60,7 @@ const char *_DescribeSigset(char buf[N], int rc, const sigset_t *ss) {
 
   append("{");
   gotsome = false;
-  for (sig = 1; sig <= _NSIG; ++sig) {
+  for (sig = 1; sig <= (IsXnuSilicon() ? 64 : _NSIG); ++sig) {
     if (sigismember(&sigset, sig) > 0) {
       if (gotsome) {
         append(",");

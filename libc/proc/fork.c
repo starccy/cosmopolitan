@@ -34,6 +34,8 @@
 #include "libc/intrin/cxaatexit.h"
 #include "libc/intrin/dll.h"
 #include "libc/intrin/fds.h"
+#include "libc/intrin/futexnt.internal.h"
+#include "libc/intrin/peer.internal.h"
 #include "libc/intrin/hostlibc.h"
 #include "libc/intrin/maps.h"
 #include "libc/intrin/rlimit.h"
@@ -74,6 +76,9 @@ void __rand64_wipe(void);
 
 void __arc4random_fork_prepare(void);
 void __arc4random_fork_parent(void);
+void __mlock_wipe(void);
+void __shm_forked_xnu(void);
+void __xnu_tcp_forked(void);
 void __arc4random_fork_child(void);
 
 void __dlopen_lock(void);
@@ -126,8 +131,18 @@ static void fork_child_stdio(void) {
   pthread_mutex_wipe_np(&__stdio.lock);
 }
 
+void nsync_waiter_fork_lock_(void);
+void nsync_waiter_fork_unlock_(void);
+
 static void fork_prepare(void) {
   pthread_mutex_lock(&supreme_lock);
+  if (IsWindows()) {
+    // no handle is closed from here until the child has its table
+    pthread_mutex_lock(&__fds_gate_obj);
+    atomic_store_explicit(&__fds_forking, gettid(), memory_order_release);
+    while (atomic_load_explicit(&__fds_closing, memory_order_acquire))
+      pthread_yield_np();
+  }
   if (_weaken(_pthread_onfork_prepare))
     _weaken(_pthread_onfork_prepare)();
   if (_weaken(__tls_adopt_onfork_prepare))
@@ -158,10 +173,14 @@ static void fork_prepare(void) {
   if (_weaken(__rand64_lock))
     _weaken(__rand64_lock)();
   __maps_lock();
+  if (_weaken(nsync_waiter_fork_lock_))
+    _weaken(nsync_waiter_fork_lock_)();
   LOCKTRACE("READY TO LOCK AND ROLL");
 }
 
 static void fork_parent(void) {
+  if (_weaken(nsync_waiter_fork_unlock_))
+    _weaken(nsync_waiter_fork_unlock_)();
   if (!IsLinux() && _weaken(__procfs_spawned))
     _weaken(__procfs_spawned)();
   __maps_unlock();
@@ -186,6 +205,8 @@ static void fork_parent(void) {
     _weaken(dlmalloc_post_fork_parent)();
   if (_weaken(__epoll_kq_fork_parent))
     _weaken(__epoll_kq_fork_parent)();
+  if (IsXnu() && _weaken(__xnu_tcp_forked))
+    _weaken(__xnu_tcp_forked)();
   _pthread_unlock();
   __cxa_unlock();
   if (_weaken(cosmo_stack_unlock))
@@ -204,21 +225,32 @@ static void fork_parent(void) {
     _weaken(_pthread_onfork_parent)();
   if (_weaken(__tls_adopt_onfork_parent))
     _weaken(__tls_adopt_onfork_parent)();
+  if (IsWindows()) {
+    atomic_store_explicit(&__fds_forking, 0, memory_order_release);
+    pthread_mutex_unlock(&__fds_gate_obj);
+  }
   pthread_mutex_unlock(&supreme_lock);
 }
 
 static void fork_child(int ppid_win32, int ppid_cosmo) {
+  if (IsWindows())
+    __futex_wipe_nt();
   __maps_wipe();
   if (_weaken(__rand64_wipe))
     _weaken(__rand64_wipe)();
   if (_weaken(__arc4random_fork_child))
     _weaken(__arc4random_fork_child)();
   pthread_mutex_wipe_np(&__fds_lock_obj);
+  pthread_mutex_wipe_np(&__fds_gate_obj);
+  atomic_store_explicit(&__fds_forking, 0, memory_order_release);
+  atomic_store_explicit(&__fds_closing, 0, memory_order_release);
   if (_weaken(__epoll_nt_fork_child))
     _weaken(__epoll_nt_fork_child)();
   dlmalloc_post_fork_child();
   if (_weaken(__epoll_kq_fork_child))
     _weaken(__epoll_kq_fork_child)();
+  if (IsXnu() && _weaken(__xnu_tcp_forked))
+    _weaken(__xnu_tcp_forked)();
   fork_child_stdio();
   pthread_mutex_wipe_np(&__pthread_lock_obj);
   pthread_mutex_wipe_np(&__cxa_lock_obj);
@@ -236,7 +268,7 @@ static void fork_child(int ppid_win32, int ppid_cosmo) {
     __sig_generate_wipe();
     __sig_worker_wipe();
     __itimer_wipe_and_reset();
-    __rlimit_launch();
+    __rlimit_fork();
     if (_weaken(__sig_init))
       _weaken(__sig_init)();
     // what _exit() encodes the status for hinges on these
@@ -249,6 +281,9 @@ static void fork_child(int ppid_win32, int ppid_cosmo) {
     _weaken(__tls_adopt_onfork_child)();
   if (IsWindows() && _weaken(__fifo_fork_child_nt))
     _weaken(__fifo_fork_child_nt)();
+  // a child starts with no signals pending
+  if (IsXnuSilicon())
+    __sig_rt_flush(0);
   pthread_mutex_wipe_np(&supreme_lock);
 }
 
@@ -261,11 +296,23 @@ static void fork_child_fixup(int ppid_win32, int ppid_cosmo) {
   // get new process id
   if (!IsWindows())
     pib->pid = sys_getpid().ax;
+  // the thread keeping RLIMIT_CPU died with the fork; a child under a
+  // limit starts its own, under its own pid
+  if (IsXnu()) {
+    __rlimit_cpu_launch_xnu();
+    __kids_wipe_xnu();
+  }
+  // a fork child starts with nothing locked, see calls/mlock.c
+  if ((IsXnu() || IsWindows()) && _weaken(__mlock_wipe))
+    _weaken(__mlock_wipe)();
+  // the sysv segments a fork child inherited count it as attached
+  if ((IsXnu() || IsWindows()) && _weaken(__shm_forked_xnu))
+    _weaken(__shm_forked_xnu)();
 
   // get new thread id
   struct CosmoTib *tib = __get_tls();
   struct PosixThread *me = (struct PosixThread *)tib->tib_pthread;
-  tid = IsLinux() || IsXnuSilicon() ? pib->pid : sys_gettid();
+  tid = IsLinux() || IsXnuSilicon() || IsWindows() ? pib->pid : sys_gettid();
   atomic_init(&tib->tib_ctid, tid);
   atomic_init(&tib->tib_ptid, tid);
 
@@ -329,6 +376,11 @@ static void fork_child_fixup(int ppid_win32, int ppid_cosmo) {
   // run user fork callbacks
   fork_child(ppid_win32, ppid_cosmo);
 
+  // the ranges madvise(MADV_DONTFORK) named, now that the map lock is
+  // the child's
+  if ((IsXnu() || IsWindows()) && _weaken(__dontfork_forked_xnu))
+    _weaken(__dontfork_forked_xnu)();
+
   // free threads
   if (_weaken(_pthread_free)) {
     while ((e = dll_first(old_threads))) {
@@ -386,7 +438,10 @@ int fork(void) {
     if (!IsWindows()) {
       ax = sys_fork();
     } else {
+      __peer_fork_nt(1);
       ax = sys_fork_nt();
+      if (ax == -1)
+        __peer_fork_nt(-1);
     }
     if (!ax) {
       fork_child_fixup(ppid_win32, ppid_cosmo);
@@ -397,6 +452,8 @@ int fork(void) {
   if (!ax) {
     STRACE("fork() → 0 (child of %d)", ppid_cosmo);
   } else {
+    if (ax > 0 && IsXnu())
+      __kids_born_xnu(ax);
     STRACE("fork() → %d% m", ax);
   }
   ALLOW_SIGNALS;

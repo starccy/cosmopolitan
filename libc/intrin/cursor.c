@@ -19,8 +19,10 @@
 #include "libc/assert.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/state.internal.h"
+#include "libc/dce.h"
 #include "libc/intrin/atomic.h"
 #include "libc/intrin/fds.h"
+#include "libc/nt/runtime.h"
 #include "libc/runtime/runtime.h"
 #include "libc/sysv/pib.h"
 #include "libc/thread/posixthread.internal.h"
@@ -29,7 +31,18 @@
 // shared by multiple file descriptors across multiple processes? it's
 // very expensive to support this, but we're going to do our very best
 
+// the synchronous handle execve() made for this file, which outlives the
+// children it was handed to, but not the last descriptor on it
+static void __cursor_unsync(struct Cursor *c) {
+  if (IsWindows() && c->synchandle) {
+    CloseHandle(c->synchandle);
+    c->synchandle = 0;
+    c->syncpos = 0;
+  }
+}
+
 void __cursor_destroy(struct Cursor *c) {
+  __cursor_unsync(c);
   munmap(c->shared, sizeof(struct CursorShared));
   munmap(c, sizeof(struct Cursor));
 }
@@ -41,6 +54,7 @@ struct Cursor *__cursor_new(void) {
     __get_pib()->fds.freed_cursors = c->next_free_cursor;
     atomic_init(&c->refs, 0);
     c->shared->pointer = 0;
+    c->shared->cursorio = 0;
     return c;
   }
   if ((c = _mapanon(sizeof(struct Cursor)))) {
@@ -67,6 +81,7 @@ void __cursor_unref(struct Cursor *c) {
   // exists that's using this cursor. however while the cursor was being
   // used, fork() or execve() could have enabled it to spread elsewhere!
   __fds_lock();
+  __cursor_unsync(c);
   if (!c->is_multiprocess) {
     c->next_free_cursor = __get_pib()->fds.freed_cursors;
     __get_pib()->fds.freed_cursors = c;

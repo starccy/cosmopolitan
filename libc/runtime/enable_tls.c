@@ -155,9 +155,12 @@ textstartup void __enable_tls(void) {
 
 #ifdef __x86_64__
 
+  // _tls_size is a multiple of _tls_align, so the tib lands on that
+  // alignment whenever mem does; mmap() gives a page, enough for any
+  // alignment the linker script lets through
   char *mem;
   size_t siz = ROUNDUP(I(_tls_size) + sizeof(struct CosmoTib), TLS_ALIGNMENT);
-  if (siz <= sizeof(__static_tls)) {
+  if (I(_tls_align) <= TLS_ALIGNMENT && siz <= sizeof(__static_tls)) {
     // if tls requirement is small then use the static tls block
     // which helps avoid a system call for apes with little tls.
     // this is crucial to keeping life.com 16 kilobytes in size!
@@ -255,9 +258,12 @@ textstartup void __enable_tls(void) {
     sys_rseq(rseq, 32, 0, RSEQ_SIG);  // Linux 4.18+ (c. 2018)
 
   int tid;
-  if (IsLinux() || IsXnuSilicon()) {
+  if (IsLinux() || IsXnuSilicon() || IsWindows()) {
     // gnu/systemd guarantees pid==tid for the main thread so we can
-    // avoid issuing a superfluous system call at startup in program
+    // avoid issuing a superfluous system call at startup in program.
+    // windows numbers threads and processes out of one pool, so the
+    // pid can stand in for the win32 thread id the main thread would
+    // otherwise get, and nothing here turns a tid back into a thread
     tid = __get_pib()->pid;
   } else {
     tid = sys_gettid();
@@ -277,6 +283,7 @@ textstartup void __enable_tls(void) {
       igns &= ~(1ull << (sig - 1));
       __get_pib()->sighandrvas[sig - 1] = (intptr_t)SIG_IGN;
     }
+    __get_pib()->nice = ParseMask(__getenv(environ, "_COSMO_NICE").s);
   }
 
   // initialize posix threads

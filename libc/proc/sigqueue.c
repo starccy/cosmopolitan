@@ -56,14 +56,41 @@ int __sigqueue(int pid, int sig, const union sigval value, int code) {
       return sys_rt_sigqueueinfo(pid, info.si_signo, &info);
     return sys_sigqueueinfo(pid, &info);
   }
-  if (pid != getpid())
-    return enosys();
   if (sig < 1 || sig > 64)
     return einval();
-  // only a handler ever looks at the value
+  if (IsXnuSilicon() && sig >= 33)
+    return __rtsig_send_xnu(pid, 0, sig, code, getpid(), getuid(), value);
+  if (pid != getpid())
+    return enosys();
+  // a handler, sigtimedwait() or a signalfd may look at the value
   int32_t rva = __get_pib()->sighandrvas[sig - 1];
-  if (rva != (int32_t)(intptr_t)SIG_DFL && rva != (int32_t)(intptr_t)SIG_IGN &&
+  if (rva != (int32_t)(intptr_t)SIG_IGN &&
       !__sig_queue_value(sig, value, code, pid, geteuid()))
+    return eagain();
+  return kill(pid, sig);
+}
+
+/**
+ * rt_sigqueueinfo() on windows: a siginfo of the caller's choosing for
+ * this process. Another process may only be sent a negative si_code
+ * other than SI_TKILL, and can't be sent a value at all, see above.
+ */
+int __rt_sigqueueinfo_nt(int pid, int sig, const siginfo_t *info) {
+  if (sig < 1 || sig > 64)
+    return einval();
+  if (pid <= 0)
+    return esrch();
+  if (pid != getpid()) {
+    if (kill(pid, 0) == -1)
+      return -1;
+    if (info->si_code >= 0 || info->si_code == SI_TKILL)
+      return eperm();
+    return enosys();
+  }
+  int32_t rva = __get_pib()->sighandrvas[sig - 1];
+  if (rva != (int32_t)(intptr_t)SIG_IGN &&
+      !__sig_queue_err(sig, 0, info->si_value, info->si_code, info->si_pid,
+                       info->si_uid, info->si_errno, 0))
     return eagain();
   return kill(pid, sig);
 }

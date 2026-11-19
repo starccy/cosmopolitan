@@ -25,6 +25,7 @@
 #include "libc/intrin/weaken.h"
 #include "libc/intrin/strace.h"
 #include "libc/proc/proc.h"
+#include "libc/sysv/consts/w.h"
 #include "libc/sysv/errfuns.h"
 
 /**
@@ -45,7 +46,16 @@ int wait4(int pid, int *opt_out_wstatus, int options,
           struct rusage *opt_out_rusage) {
   int rc, ws = 0;
   BEGIN_CANCELATION_POINT;
-  if (!IsWindows()) {
+  if (IsBsd() && !IsXnu() && (options & __WCLONE) && !(options & __WALL)) {
+    // every child here is a plain one that sends SIGCHLD, so a wait for
+    // the clone kind alone has nobody to wait for; windows keeps each
+    // child's exit signal and picks by it in sys_wait4_nt()
+    rc = echild();
+  } else if (IsXnu() && __kids_filter_xnu(options)) {
+    rc = __wait4_kids_xnu(pid, &ws, options, opt_out_rusage);
+  } else if (!IsWindows()) {
+    if (!IsLinux())
+      options &= ~(__WALL | __WCLONE | __WNOTHREAD);
     rc = sys_wait4(pid, &ws, options, opt_out_rusage);
   } else {
     rc = sys_wait4_nt(pid, &ws, options, opt_out_rusage);
@@ -55,6 +65,11 @@ int wait4(int pid, int *opt_out_wstatus, int options,
   END_CANCELATION_POINT;
   if (rc > 0 && !IsLinux() && _weaken(__procfs_reaped))
     _weaken(__procfs_reaped)(rc);
+  if (rc > 0 && IsXnu() && (ws & 0xff) != 0x7f && ws != 0xffff)
+    __kids_reaped_xnu(rc);
+  // the pending SIGCHLD xnu cleared as it reaped
+  if (rc > 0 && IsXnu() && (ws & 0xff) != 0x7f && ws != 0xffff)
+    __sigchld_restore_xnu();
   STRACE("wait4(%d, [%#x], %d, %p) → %d% m", pid, ws, options, opt_out_rusage,
          rc);
   return rc;

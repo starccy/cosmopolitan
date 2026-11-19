@@ -24,6 +24,7 @@
 #include "libc/thread/tls.h"
 
 __msabi extern typeof(GetCurrentThreadId) *const __imp_GetCurrentThreadId;
+extern void *(*const __tmspace_shared)(void) __attribute__((__weak__));
 
 /**
  * Initializes bare minimum TLS for Windows thread.
@@ -38,6 +39,9 @@ textwindows dontinstrument void __bootstrap_tls(struct CosmoTib *tib,
   tib->tib_ftrace = -100;
   tib->tib_sigstack_size = 57344;
   tib->tib_sigstack_addr = bp - 57344;
+  // malloc asks tib_malloc for a heap
+  if (&__tmspace_shared)
+    tib->tib_malloc = __tmspace_shared;
   int tid = __imp_GetCurrentThreadId();
   atomic_init(&tib->tib_ptid, tid);
   atomic_init(&tib->tib_ctid, tid);

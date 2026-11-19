@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/calls.h"
+#include "libc/calls/internal.h"
 #include "libc/calls/sig.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/calls/syscall_support-sysv.internal.h"
@@ -25,6 +26,7 @@
 #include "libc/intrin/atomic.h"
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/strace.h"
+#include "libc/intrin/weaken.h"
 #include "libc/runtime/internal.h"
 #include "libc/runtime/syslib.internal.h"
 #include "libc/sysv/consts/sicode.h"
@@ -52,10 +54,16 @@ errno_t pthread_kill(pthread_t thread, int sig) {
     // avoid crashing on easily predictable npe
     // chances are you need a barrier to synchronize startup
     err = EFAULT;
-  } else if (!(1 <= sig && sig <= 64)) {
+  } else if (!(0 <= sig && sig <= 64)) {
     // cosmo only supports this many signals
     // some platforms have more but we're not sure what they do
     err = EINVAL;
+  } else if (!sig) {
+    // only the thread is checked for
+    err = atomic_load_explicit(&pt->pt_status, memory_order_acquire) >=
+                  kPosixThreadTerminated
+              ? ESRCH
+              : 0;
   } else if (thread == __get_tls()->tib_pthread) {
     err = raise(sig);  // XNU will EDEADLK it otherwise
   } else if (atomic_load_explicit(&pt->pt_status, memory_order_acquire) >=
@@ -63,9 +71,17 @@ errno_t pthread_kill(pthread_t thread, int sig) {
     err = ESRCH;
   } else if (IsWindows()) {
     err = __sig_kill(pt, sig, SI_TKILL);
+  } else if (IsXnuSilicon() && sig >= 33) {
+    int e = errno;
+    if (__rtsig_send_xnu(getpid(), _pthread_tid(pt), sig, SI_TKILL, getpid(),
+                         getuid(), (union sigval){0}) == -1)
+      err = errno;
+    errno = e;
   } else {
     if (IsXnuSilicon()) {
       err = __syslib->__pthread_kill(_pthread_syshand(pt), __linux2sig(sig));
+      if (!err && _weaken(__signalfd_kick_xnu))
+        _weaken(__signalfd_kick_xnu)(sig);
     } else {
       int r = 0;
       int e = errno;

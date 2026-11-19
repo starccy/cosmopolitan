@@ -17,12 +17,33 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/calls.h"
+#include "libc/calls/sig.internal.h"
+#include "libc/calls/struct/sigval.h"
+#include "libc/sysv/consts/sicode.h"
 #include "libc/calls/syscall-nt.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/calls/syscall_support-sysv.internal.h"
 #include "libc/dce.h"
+#include "libc/calls/struct/sigaction.h"
+#include "libc/sysv/pib.h"
 #include "libc/intrin/strace.h"
 #include "libc/str/str.h"
+#include "libc/intrin/dll.h"
+#include "libc/thread/posixthread.internal.h"
+#include "libc/errno.h"
+
+static bool IsOurThread(int tid) {
+  bool r = false;
+  _pthread_lock();
+  for (struct Dll *e = dll_first(_pthread_list); e;
+       e = dll_next(_pthread_list, e))
+    if (_pthread_tid(POSIXTHREAD_CONTAINER(e)) == tid) {
+      r = true;
+      break;
+    }
+  _pthread_unlock();
+  return r;
+}
 
 /**
  * Sends signal to process.
@@ -60,8 +81,20 @@
  */
 int kill(int pid, int sig) {
   int rc;
-  if (!IsWindows()) {
+  if (IsXnuSilicon() && sig >= 33 && sig <= 64) {
+    rc = __rtsig_send_xnu(pid, 0, sig, SI_USER, getpid(), getuid(),
+                          (union sigval){0});
+  } else if (!IsWindows()) {
+    // xnu's siginfo says nothing of who sent a signal to its own
+    // process, nor can sigtimedwait() see it; a value goes along, see
+    // sigvalue.c, unless the signal is ignored and would go nowhere
+    if (IsXnu() && pid == getpid() && sig > 0 && sig < 32 &&
+        __get_pib()->sighandrvas[sig - 1] != (int32_t)(intptr_t)SIG_IGN)
+      __sig_queue_value(sig, (union sigval){0}, SI_USER, pid, getuid());
     rc = sys_kill(pid, __linux2sig(sig), 1);
+    // linux takes any thread's id for its process
+    if (rc == -1 && errno == ESRCH && IsXnu() && pid > 0 && IsOurThread(pid))
+      rc = sys_kill(getpid(), __linux2sig(sig), 1);
   } else {
     rc = sys_kill_nt(pid, sig);
   }

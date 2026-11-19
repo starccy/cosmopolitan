@@ -1,5 +1,6 @@
 #ifndef COSMOPOLITAN_LIBC_THREAD_LOCK_H_
 #define COSMOPOLITAN_LIBC_THREAD_LOCK_H_
+#include "libc/thread/thread.h"
 COSMOPOLITAN_C_START_
 
 //
@@ -29,6 +30,8 @@ COSMOPOLITAN_C_START_
 #define MUTEX_TYPE(word)    ((word) & 3)
 #define MUTEX_PSHARED(word) (((word) >> 2) & 1)
 #define MUTEX_ROBUST(word)  (((word) >> 11) & 1)
+#define MUTEX_INCONSISTENT(word)   (((word) >> 12) & 1)
+#define MUTEX_NOTRECOVERABLE(word) (((word) >> 13) & 1)
 #define MUTEX_LOCKED(word)  ((word) & 8)
 #define MUTEX_WAITED(word)  ((word) & 16)
 #define MUTEX_DEPTH(word)   ((word) & MUTEX_DEPTH_MAX)
@@ -45,6 +48,17 @@ COSMOPOLITAN_C_START_
 #define MUTEX_INC_DEPTH(word)            ((word) + MUTEX_DEPTH_MIN)
 #define MUTEX_DEC_DEPTH(word)            ((word) - MUTEX_DEPTH_MIN)
 #define MUTEX_SET_OWNER(word, tid)       ((uint64_t)(tid) << 32 | (uint32_t)(word))
+#define MUTEX_SET_INCONSISTENT(word)     ((word) | (1ull << 12))
+#define MUTEX_CLEAR_INCONSISTENT(word)   ((word) & ~(1ull << 12))
+#define MUTEX_SET_NOTRECOVERABLE(word)   ((word) | (1ull << 13))
+
+struct timespec;
+errno_t __mutex_lock_robust(pthread_mutex_t *, uint64_t, int,
+                            const struct timespec *, bool);
+errno_t __mutex_unlock_robust(pthread_mutex_t *, uint64_t);
+errno_t __mutex_consistent_robust(pthread_mutex_t *, uint64_t);
+void __mutex_robust_exit(void);
+void __mutex_robust_onfork_child(void);
 
 COSMOPOLITAN_C_END_
 #endif /* COSMOPOLITAN_LIBC_THREAD_LOCK_H_ */

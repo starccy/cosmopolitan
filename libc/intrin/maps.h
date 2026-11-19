@@ -59,6 +59,8 @@ struct Map {
   bool readonlyfile; /* windows nt only */
   unsigned visited;  /* checks and fork */
   intptr_t hand;     /* windows nt only */
+  intptr_t file;     /* windows nt only: file behind a short view */
+  uint64_t shmid;    /* windows nt only: names a shared map to others */
   union {
     struct Tree tree;
     struct Map *freed;
@@ -117,7 +119,11 @@ void __maps_check(void);
 void __maps_unlock(void);
 bool __maps_lock_unless_mine(void);
 bool __nt_commit_on_fault(void *, int);
+bool __nt_grow_view(void *);
+bool __nt_tail_fault(void *);
+int __nt_truncate_views(int64_t, uint64_t);
 bool __nt_commit_range(void *, size_t);
+size_t __nt_accessible_range(const void *, size_t, bool);
 void *__maps_randaddr(void);
 int __prot2ntview(int, int, int);
 int __ntview2prot(int);

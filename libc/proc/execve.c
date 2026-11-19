@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/calls.h"
+#include "libc/calls/internal.h"
 #include "libc/calls/pledge.h"
 #include "libc/calls/pledge.internal.h"
 #include "libc/calls/state.internal.h"
@@ -32,10 +33,34 @@
 #include "libc/log/libfatal.internal.h"
 #include "libc/runtime/runtime.h"
 #include "libc/runtime/zipos.internal.h"
+#include "libc/sysv/consts/at.h"
 #include "libc/sysv/consts/o.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/limits.h"
+#include "libc/errno.h"
+#include "libc/calls/exesuffix.internal.h"
+#include "libc/limits.h"
+#include "libc/str/str.h"
 #include "libc/proc/posix_spawn.internal.h"
+#include "libc/sysv/consts/pr.h"
+#include "libc/sysv/consts/map.h"
+#include "libc/sysv/consts/prot.h"
+
+// the environment with $_NNP=1 added, which __strip_cosmo_env() takes
+// out again in the child
+static size_t EnvCount(char *const envp[]) {
+  size_t n = 0;
+  while (envp[n])
+    ++n;
+  return n;
+}
+
+static void AddNnp(char *const envp[], char **out, size_t n) {
+  for (size_t i = 0; i < n; ++i)
+    out[i] = envp[i];
+  out[n] = "_NNP=1";
+  out[n + 1] = 0;
+}
 
 /**
  * Replaces current process with program.
@@ -135,6 +160,16 @@ int execve(const char *prog, char *const argv[], char *const envp[]) {
   STRACE("execve(%#s, %s, %s)", prog, DescribeStringList(argv),
          DescribeStringList(envp));
   rc = 0;
+  // the kernel takes a null argv or envp as an empty list
+  static char *const empty[] = {0};
+  if (!argv)
+    argv = empty;
+  if (!envp)
+    envp = empty;
+  // the kernel's /proc/self/exe is the ape loader, and the other systems
+  // have no such file
+  if (prog && prog[0] == '/' && prog[1] == 'p' && __is_own_exe_link(prog))
+    prog = GetProgramExecutableName();
   if (IsLinux() && __execpromises && _weaken(sys_pledge_linux))
     rc = _weaken(sys_pledge_linux)(__execpromises, __pledge_mode);
   if (!rc) {
@@ -144,6 +179,14 @@ int execve(const char *prog, char *const argv[], char *const envp[]) {
     if (!__vforked && _weaken(__host_execmap) && prog && prog[0] == '/' &&
         _weaken(__host_execmap)(prog, mapped, sizeof(mapped)))
       prog = mapped;
+    // linux keeps true and false in /bin, xnu in /usr/bin alone
+    if (IsXnu() && prog && !strncmp(prog, "/bin/", 5) &&
+        (!strcmp(prog + 5, "true") || !strcmp(prog + 5, "false")) &&
+        sys_faccessat(AT_FDCWD, prog, 0, 0) == -1) {
+      strcpy(mapped, "/usr");
+      strcat(mapped, prog);
+      prog = mapped;
+    }
     if (_weaken(__zipos_parseuri) &&
         (_weaken(__zipos_parseuri)(prog, &uri) != -1)) {
       if (IsTiny() || __vforked) {
@@ -159,9 +202,34 @@ int execve(const char *prog, char *const argv[], char *const envp[]) {
         }
       }
     } else if (!IsWindows()) {
+      char **nnp = 0;
+      size_t nnpsize = 0;
+      if (IsXnu() && _weaken(prctl) &&
+          _weaken(prctl)(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) > 0) {
+        size_t n = EnvCount(envp);
+        nnpsize = (n + 2) * sizeof(char *);
+        nnp = mmap(0, nnpsize, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (nnp != MAP_FAILED) {
+          AddNnp(envp, nnp, n);
+          envp = nnp;
+        } else {
+          nnp = 0;
+        }
+      }
       rc = sys_execve(prog, argv, envp);
+      if (nnp) {
+        int e = errno;
+        munmap(nnp, nnpsize);
+        errno = e;
+      }
     } else {
       rc = sys_execve_nt(prog, argv, envp);
+      if (rc == -1 && errno == ENOENT) {
+        char buf[PATH_MAX];
+        if (__exe_suffix_nt(AT_FDCWD, prog, buf, kExeDirUnknown))
+          rc = sys_execve_nt(buf, argv, envp);
+      }
     }
   }
   STRACE("execve(%#s) failed %d% m", prog, rc);

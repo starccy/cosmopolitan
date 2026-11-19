@@ -742,13 +742,13 @@ TEST(mmap, sharedFileMapFork) {
 ////////////////////////////////////////////////////////////////////////////////
 // MAP_FIXED_NOREPLACE
 
-TEST(MAP_FIXED_NOREPLACE, nullPage_notAllowed) {
+TEST(mmap_fixed_noreplace, nullPage_notAllowed) {
   ASSERT_SYS(EPERM, MAP_FAILED,
              mmap(0, 1, PROT_READ | PROT_WRITE,
                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0));
 }
 
-TEST(MAP_FIXED_NOREPLACE, alreadyExists_raisesEexist) {
+TEST(mmap_fixed_noreplace, alreadyExists_raisesEexist) {
   char *p;
   ASSERT_NE(MAP_FAILED, (p = mmap(0, 1, PROT_READ | PROT_WRITE,
                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)));
@@ -758,7 +758,7 @@ TEST(MAP_FIXED_NOREPLACE, alreadyExists_raisesEexist) {
   ASSERT_SYS(0, 0, munmap(p, 1));
 }
 
-TEST(MAP_FIXED_NOREPLACE, doesntExist_getsCreated) {
+TEST(mmap_fixed_noreplace, doesntExist_getsCreated) {
   char *p;
   ASSERT_NE(MAP_FAILED, (p = mmap(0, 1, PROT_READ | PROT_WRITE,
                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)));
@@ -790,7 +790,7 @@ void FreeSecretPage(char *p) {
   }
 }
 
-TEST(MAP_FIXED_NOREPLACE, secretlyExists_raisesEexist) {
+TEST(mmap_fixed_noreplace, secretlyExists_raisesEexist) {
   char *p = CreateSecretPage();
   ASSERT_SYS(EEXIST, MAP_FAILED,
              mmap(p, 1, PROT_READ | PROT_WRITE,

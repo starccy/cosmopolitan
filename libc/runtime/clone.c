@@ -29,7 +29,12 @@
 #include "libc/intrin/ulock.h"
 #include "libc/limits.h"
 #include "libc/mem/alloca.h"
+#include "libc/nt/enum/memflags.h"
 #include "libc/nt/enum/processcreationflags.h"
+#include "libc/nt/enum/pageflags.h"
+#include "libc/nt/memory.h"
+#include "libc/nt/struct/groupaffinity.h"
+#include "libc/nt/struct/memorybasicinformation.h"
 #include "libc/nt/runtime.h"
 #include "libc/nt/synchronization.h"
 #include "libc/nt/thread.h"
@@ -71,10 +76,16 @@ struct CloneArgs {
   int (*func)(void *);
   void *arg;
   char *stk;
+  uintptr_t lim;
+  uint64_t affinity;
 };
 
 int sys_set_tls(uintptr_t, void *);
 int __stack_call(void *, int, long, long, int (*)(void *), long);
+
+// set once a thread has been pinned, so that new threads start with
+// the mask of the one that made them like linux has it
+bool __affinity_pinned_nt;
 
 #ifdef __x86_64__
 
@@ -84,6 +95,10 @@ int __stack_call(void *, int, long, long, int (*)(void *), long);
 __msabi extern typeof(ExitThread) *const __imp_ExitThread;
 __msabi extern typeof(GetCurrentThreadId) *const __imp_GetCurrentThreadId;
 __msabi extern typeof(WakeByAddressAll) *const __imp_WakeByAddressAll;
+__msabi extern typeof(SetThreadAffinityMask) *const __imp_SetThreadAffinityMask;
+__msabi extern typeof(GetCurrentThread) *const __imp_GetCurrentThread;
+
+#include "libc/intrin/futexnt.internal.h"
 
 textwindows dontinstrument wontreturn static void  //
 WinThreadEntry(int rdi,                            // rcx
@@ -91,20 +106,28 @@ WinThreadEntry(int rdi,                            // rcx
                int rdx,                            // r8
                struct CloneArgs *wt) {             // r9
   __set_tls_win32(wt->tls);
+  if (wt->affinity)
+    __imp_SetThreadAffinityMask(__imp_GetCurrentThread(), wt->affinity);
   int tid = __imp_GetCurrentThreadId();
   atomic_int *ctid = wt->ctid;
   atomic_init(ctid, tid);
   atomic_init(wt->ptid, tid);
   struct CosmoTib *tib = (struct CosmoTib *)wt->tls;
   __get_stack_win32(tib->tib_ntstack);
-  uintptr_t stack[3] = {(uintptr_t)wt->stk, wt->sp, (uintptr_t)wt->stk};
+  uintptr_t stack[3] = {wt->lim, wt->sp, (uintptr_t)wt->stk};
   __set_stack_win32(stack);
-  int rc = __stack_call(wt->arg, tid, 0, 0, wt->func, wt->sp);
+  // the thread starts a little under the top windows was told of: an
+  // exception's search for a handler stops at the top, and it has to
+  // get as far as __stack_call()'s frame, see ntunwind.c
+  int rc = __stack_call(wt->arg, tid, 0, 0, wt->func, wt->sp - 64);
   __set_stack_win32(tib->tib_ntstack);
   // we can now clear ctid directly since we're no longer using our own
   // stack memory, which can now be safely free'd by the parent thread.
   atomic_store_explicit(ctid, 0, memory_order_release);
-  __imp_WakeByAddressAll(ctid);
+  // a joiner waits in the futex queue, which is where the wake has to
+  // go; the address itself is watched only by whoever the queue was
+  // too full for
+  __futex_wake_nt(ctid, INT_MAX, false, -1u);
   // since we didn't indirect this function through NT2SYSV() it's not
   // safe to simply return, and as such, we need ExitThread().
   __imp_ExitThread(rc);
@@ -130,6 +153,30 @@ textwindows static errno_t CloneWindows(int (*func)(void *), char *stk,
   wt->tls = tls;
   wt->sp = tip & -16;
   wt->stk = stk;
+  wt->affinity = 0;
+  if (__affinity_pinned_nt) {
+    struct NtGroupAffinity ga;
+    if (GetThreadGroupAffinity(GetCurrentThread(), &ga))
+      wt->affinity = ga.Mask;
+  }
+  // the kernel grows the stack from where the teb says its committed
+  // part ends: under the top of a stack pthread_create() laid out
+  // lazily (see stack.c), the bottom of one committed whole. the top
+  // page can answer as a region of its own, so the committed run is
+  // walked down to the guard page under it. host code's __chkstk
+  // takes everything under that limit for uncommitted and writes a
+  // byte into each page it means to use, so the limit has to be true
+  struct NtMemoryBasicInformation mbi;
+  wt->lim = (uintptr_t)stk;
+  for (char *p = (char *)wt->sp; p > stk;) {
+    if (VirtualQuery(p - 1, &mbi, sizeof(mbi)) != sizeof(mbi) ||
+        mbi.State != kNtMemCommit || mbi.Protect != kNtPageReadwrite)
+      break;
+    p = mbi.BaseAddress;
+    if (p < stk)
+      p = stk;
+    wt->lim = (uintptr_t)p;
+  }
   if ((h = CreateThread(0, 65536, (void *)WinThreadEntry, wt,
                         kNtStackSizeParamIsAReservation, &utid))) {
     atomic_init(ptid, utid);

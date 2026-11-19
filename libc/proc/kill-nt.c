@@ -29,16 +29,19 @@
 #include "libc/intrin/strace.h"
 #include "libc/macros.h"
 #include "libc/mem/alloca.h"
+#include "libc/nt/accounting.h"
 #include "libc/nt/console.h"
 #include "libc/nt/enum/creationdisposition.h"
 #include "libc/nt/enum/ctrlevent.h"
 #include "libc/nt/enum/processaccess.h"
+#include "libc/nt/enum/status.h"
 #include "libc/nt/errors.h"
 #include "libc/nt/files.h"
 #include "libc/nt/memory.h"
 #include "libc/nt/process.h"
 #include "libc/nt/nt/process.h"
 #include "libc/nt/runtime.h"
+#include "libc/nt/synchronization.h"
 #include "libc/proc/proc.h"
 #include "libc/sysv/consts/sig.h"
 #include "libc/sysv/errfuns.h"
@@ -63,6 +66,16 @@ textwindows static bool sys_kill_nt_post(int pid, int sig) {
   return owned;
 }
 
+// SIGKILL for a cosmo program goes through its signal file first: it
+// terminates itself, which lets it close its sockets so their peers
+// read end of file rather than a reset. Returns true once it's gone; a
+// process that hasn't left in time is the caller's to terminate
+textwindows static bool sys_kill_nt_ask(int pid, int64_t handle) {
+  if (!sys_kill_nt_post(pid, SIGKILL))
+    return false;
+  return !WaitForSingleObject(handle, 50);
+}
+
 // a group member that isn't our child, which is a cosmo program taking
 // the signal through its file, or a host program, stopped and continued
 // by suspending it, or terminated
@@ -74,14 +87,15 @@ textwindows static void sys_kill_nt_member(struct PgrpMember *m, int sig) {
   bool stop = sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN ||
               sig == SIGTTOU;
   int64_t h;
-  if (!(h = OpenProcess(kNtProcessTerminate | kNtProcessSuspendResume, false,
-                        m->winpid)))
+  if (!(h = OpenProcess(kNtProcessTerminate | kNtProcessSuspendResume |
+                            kNtProcessSynchronize,
+                        false, m->winpid)))
     return;
   if (stop)
     NtSuspendProcess(h);
   else if (sig == SIGCONT)
     NtResumeProcess(h);
-  else
+  else if (!(m->cosmo && sig == SIGKILL && sys_kill_nt_ask(m->pid, h)))
     TerminateProcess(h, sig);
   CloseHandle(h);
 }
@@ -109,7 +123,7 @@ textwindows int sys_kill_nt(int pid, int sig) {
     for (int i = 0; i < m; ++i)
       if (mem[i].pid == getpid())
         self = true;
-    if (!n && !m && !self)
+    if (!n && !m && !self && !__proc_zombie(pgid, true))
       return esrch();
     if (!sig)
       return 0;  // ability check passes
@@ -142,9 +156,8 @@ textwindows int sys_kill_nt(int pid, int sig) {
       blocked = !!(_SigMask & bit);
       if (blocked) {
         __sig_lock();
-        if (!__sig_ignored(sig))
-          atomic_fetch_or_explicit(__get_pib()->sigpending, bit,
-                                   memory_order_release);
+        atomic_fetch_or_explicit(__get_pib()->sigpending, bit,
+                                 memory_order_release);
         __sig_unlock();
         __sig_wake_process(pid);
       }
@@ -153,6 +166,28 @@ textwindows int sys_kill_nt(int pid, int sig) {
         return 0;
     }
     return raise(sig);
+  }
+
+  // a child wait4() already reaped is gone, though its process object
+  // lives until the worker thread closes our handles of it
+  if (pid > 0 && __proc_reaped(pid))
+    return esrch();
+
+  // the null signal asks whether the process is there: a child of ours
+  // is until it's reaped, anything else while it hasn't exited, which
+  // its process object and signal file outlive for a moment
+  if (pid > 0 && !sig) {
+    if (__proc_handle(pid))
+      return 0;
+    int64_t h = OpenProcess(kNtProcessQueryLimitedInformation, false, pid);
+    if (!h && GetLastError() == kNtErrorAccessDenied)
+      return eperm();
+    if (!h)
+      return __proc_zombie(pid, false) ? 0 : esrch();
+    uint32_t code = 0;
+    bool exited = GetExitCodeProcess(h, &code) && code != kNtStillActive;
+    CloseHandle(h);
+    return exited ? esrch() : 0;
   }
 
   // find existing handle we own for process
@@ -166,16 +201,25 @@ textwindows int sys_kill_nt(int pid, int sig) {
   // a file some process owns means a cosmo process that can be trusted
   // to deliver its signal, unless it's a nine exterminations
   if (pid > 0 && sig != 9 && sys_kill_nt_post(pid, sig)) {
-    if (sig == SIGCONT && handle)
+    if (sig == SIGCONT && handle) {
+      if (__proc_take_suspended(pid))
+        NtResumeProcess(handle);
       __proc_continued(pid);
+    }
     return 0;
   }
 
   if (!handle) {
-    if (!(handle = OpenProcess(kNtProcessTerminate | kNtProcessSuspendResume,
+    if (!(handle = OpenProcess(kNtProcessTerminate | kNtProcessSuspendResume |
+                                   kNtProcessSynchronize,
                                false, pid)) &&
-        !(handle = OpenProcess(kNtProcessTerminate, false, pid)))
+        !(handle = OpenProcess(kNtProcessTerminate, false, pid))) {
+      // an unreaped child that already exited is still a pid on linux,
+      // whether or not win32 still has a process to open
+      if (__proc_zombie(pid, false))
+        return 0;
       return esrch();
+    }
     closeme = handle;
   }
 
@@ -186,9 +230,12 @@ textwindows int sys_kill_nt(int pid, int sig) {
               sig == SIGTTOU;
   if (stop || sig == SIGCONT) {
     int rc = 0;
-    if (closeme || __proc_native_stop(pid, stop ? sig : 0))
+    if (closeme || __proc_native_stop(pid, stop ? sig : 0)) {
       if ((stop ? NtSuspendProcess(handle) : NtResumeProcess(handle)))
         rc = eperm();
+      else if (!closeme)
+        __proc_set_suspended(pid, stop);
+    }
     if (closeme)
       CloseHandle(closeme);
     return rc;
@@ -208,10 +255,20 @@ textwindows int sys_kill_nt(int pid, int sig) {
     STRACE("warning: kill() sending %G via terminate", sig);
   if (!closeme)
     __proc_killed(pid, sig);
-  bool32 ok = TerminateProcess(handle, sig);
+  bool32 ok = (sig == SIGKILL && sys_kill_nt_ask(pid, handle)) ||
+              TerminateProcess(handle, sig);
+  // a child of ours that already exited, whose exit the process table
+  // hasn't harvested yet, has a handle here that terminate won't take
+  uint32_t code = 0;
+  bool exited = !ok && !closeme && GetExitCodeProcess(handle, &code) &&
+                code != kNtStillActive;
   if (closeme)
     CloseHandle(closeme);
   if (ok)
+    return 0;
+  // the signal found an unreaped child that already exited, which linux
+  // throws away rather than failing
+  if (exited || __proc_zombie(pid, false))
     return 0;
   return esrch();
 }

@@ -37,7 +37,8 @@ __funline char *MemChr(const char *s, unsigned char c, unsigned long n) {
   return 0;
 }
 
-static abi axdx_t Recode16to8(char *dst, size_t dstsize, const char16_t *src) {
+static abi axdx_t Recode16to8(char *dst, size_t dstsize, const char16_t *src,
+                              bool upper) {
   bool v;
   axdx_t r;
   uint64_t w;
@@ -52,7 +53,7 @@ static abi axdx_t Recode16to8(char *dst, size_t dstsize, const char16_t *src) {
     if (!v) {
       if (x == '=') {
         v = true;
-      } else {
+      } else if (upper) {
         x = ToUpper(x);
       }
     }
@@ -129,9 +130,11 @@ static abi void FixPath(char *path, char drive) {
 // @param envp stores NULL-terminated string pointer list (optional)
 // @param max is the pointer count capacity of envp
 // @param drive is the cosmos drive letter, dropped from paths
+// @param upper folds variable names to upper case; a cosmo parent
+//     passes names as they were
 // @return number of variables decoded, excluding NULL-terminator
 abi int GetDosEnviron(const char16_t *env, char *buf, size_t size, char **envp,
-                      size_t max, char drive) {
+                      size_t max, char drive, bool upper) {
   int i;
   char *p;
   axdx_t r;
@@ -147,7 +150,7 @@ abi int GetDosEnviron(const char16_t *env, char *buf, size_t size, char **envp,
     }
     if (i + 1 < max)
       envp[i++] = buf;
-    r = Recode16to8(buf, size, env);
+    r = Recode16to8(buf, size, env, upper);
     if ((p = MemChr(buf, '=', r.ax)) && IsAlpha(p[1]) && p[2] == ':' &&
         (p[3] == '\\' || p[3] == '/')) {
       FixPath(p + 1, drive);

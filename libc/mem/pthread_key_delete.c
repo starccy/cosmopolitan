@@ -18,8 +18,10 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/errno.h"
 #include "libc/intrin/atomic.h"
+#include "libc/intrin/dll.h"
 #include "libc/thread/posixthread.internal.h"
 #include "libc/thread/thread.h"
+#include "libc/thread/tls.h"
 
 /**
  * Deletes TLS slot.
@@ -38,6 +40,21 @@ int pthread_key_delete(pthread_key_t k) {
     return EINVAL;  // corrupt key identifier
   if (!atomic_exchange(&_pthread_key_dtor[k], 0))
     return EINVAL;  // delete called twice
+  // the next pthread_key_create() hands out this slot again, and a
+  // value a thread set under the old key must not come back under it
+  _pthread_lock();
+  for (struct Dll *e = dll_first(_pthread_list); e;
+       e = dll_next(_pthread_list, e)) {
+    struct CosmoTib *tib = POSIXTHREAD_CONTAINER(e)->tib;
+    if (!tib)
+      continue;
+    if (k < PTHREAD_KEYS_FAST) {
+      tib->tib_keys_static[k] = 0;
+    } else if (tib->tib_keys_dynamic) {
+      tib->tib_keys_dynamic[k - PTHREAD_KEYS_FAST] = 0;
+    }
+  }
+  _pthread_unlock();
   return 0;
 }
 

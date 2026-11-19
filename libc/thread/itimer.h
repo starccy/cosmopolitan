@@ -19,6 +19,7 @@ void __itimer_lock(void);
 void __itimer_unlock(void);
 void __itimer_wipe_and_reset(void);
 intptr_t __itimer_worker_handle(void);
+bool __itimer_export(char *);
 
 COSMOPOLITAN_C_END_
 #endif /* COSMOPOLITAN_LIBC_ITIMER_H_ */

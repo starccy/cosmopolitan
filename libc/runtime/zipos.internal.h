@@ -74,6 +74,7 @@ extern bool __zipos_incwd;        // the working directory is in the zip
 int __zipos_chdir(const char **, char *, size_t);
 int __zipos_fchdir(int);
 int __zipos_getcwd(char *, size_t);
+int __zipos_setcwd(const char *);
 const char *__zipos_cwdjoin(const char *, char *, size_t);
 
 // resolves a path for openat() and friends; see __zipos_resolve_slow().

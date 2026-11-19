@@ -43,7 +43,8 @@
 int sem_destroy(sem_t *sem) {
   int rc, waiters;
   npassert(sem->sem_magic != SEM_MAGIC_NAMED);
-  if (sem->sem_magic != SEM_MAGIC_UNNAMED) {
+  if (sem->sem_magic != SEM_MAGIC_UNNAMED &&
+      sem->sem_magic != SEM_MAGIC_SHARED) {
     rc = einval();
   } else {
     waiters = atomic_load_explicit(&sem->sem_waiters, memory_order_relaxed);

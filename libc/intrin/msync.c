@@ -26,6 +26,9 @@
 #include "libc/dce.h"
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/strace.h"
+#include "libc/intrin/weaken.h"
+#include "libc/runtime/runtime.h"
+#include "libc/calls/syscall_support-sysv.internal.h"
 #include "libc/macros.h"
 #include "libc/sysv/errfuns.h"
 
@@ -75,6 +78,20 @@ int msync(void *addr, size_t size, int flags) {
   if (IsFreebsd())
     if (sysflags == (MS_ASYNC | MS_INVALIDATE))
       sysflags = MS_INVALIDATE;
+
+  // nothing to sync is fine with linux, wherever it is
+  if (IsXnu() && !size && !((uintptr_t)addr & (__pagesize - 1))) {
+    rc = 0;
+    goto Finished;
+  }
+
+  // linux won't invalidate locked pages, see mlock.c
+  if ((IsXnu() || IsWindows()) && (flags & MS_INVALIDATE) &&
+      _weaken(__mlock_overlaps) &&
+      _weaken(__mlock_overlaps)(addr, size)) {
+    rc = ebusy();
+    goto Finished;
+  }
 
   BEGIN_CANCELATION_POINT;
   if (!IsWindows()) {

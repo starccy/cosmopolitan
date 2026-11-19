@@ -18,6 +18,8 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/state.internal.h"
 #include "libc/thread/posixthread.internal.h"
+#include "libc/calls/calls.h"
+#include "libc/intrin/atomic.h"
 #include "libc/thread/thread.h"
 
 void __fds_lock(void) {
@@ -27,3 +29,21 @@ void __fds_lock(void) {
 void __fds_unlock(void) {
   pthread_mutex_unlock(&__fds_lock_obj);
 }
+
+/**
+ * Enters a close() on windows, waiting out a fork() another thread is
+ * in the middle of. `__fds_closing` is given back when the close is
+ * done.
+ */
+void __fds_close_enter(void) {
+  for (;;) {
+    atomic_fetch_add_explicit(&__fds_closing, 1, memory_order_acq_rel);
+    int tid = atomic_load_explicit(&__fds_forking, memory_order_acquire);
+    if (!tid || tid == gettid())
+      return;
+    atomic_fetch_sub_explicit(&__fds_closing, 1, memory_order_release);
+    pthread_mutex_lock(&__fds_gate_obj);
+    pthread_mutex_unlock(&__fds_gate_obj);
+  }
+}
+

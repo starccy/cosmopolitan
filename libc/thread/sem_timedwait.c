@@ -70,7 +70,8 @@ int sem_timedwait(sem_t *sem, const struct timespec *abstime) {
 
   do {
     if (!(v = atomic_load_explicit(&sem->sem_value, memory_order_relaxed))) {
-      rc = cosmo_futex_wait(&sem->sem_value, v, sem->sem_pshared,
+      rc = cosmo_futex_wait(&sem->sem_value, v,
+                            sem->sem_magic != SEM_MAGIC_UNNAMED,
                             CLOCK_REALTIME, abstime);
       if (rc == -EINTR || rc == -ECANCELED) {
         errno = -rc;

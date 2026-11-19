@@ -17,7 +17,16 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/state.internal.h"
+#include "libc/intrin/atomic.h"
 #include "libc/thread/thread.h"
 
 alignas(64)
     pthread_mutex_t __fds_lock_obj = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+
+// windows: close() doesn't take the lock above. a fork keeps the
+// closes of other threads out for as long as it runs, see
+// __fds_close_enter()
+pthread_mutex_t __fds_gate_obj = PTHREAD_MUTEX_INITIALIZER;
+atomic_int __fds_forking;
+atomic_int __fds_closing;
+

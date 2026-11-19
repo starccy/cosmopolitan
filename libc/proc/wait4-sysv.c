@@ -20,7 +20,10 @@
 #include "libc/calls/struct/rusage.h"
 #include "libc/calls/struct/rusage.internal.h"
 #include "libc/calls/syscall_support-sysv.internal.h"
+#include "libc/calls/sig.internal.h"
 #include "libc/dce.h"
+#include "libc/intrin/weaken.h"
+#include "libc/sysv/consts/sig.h"
 #include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/errfuns.h"
 
@@ -50,6 +53,12 @@ int sys_wait4(int pid, int *opt_out_wstatus, int options,
       __rusage2linux(opt_out_rusage);
     if (opt_out_wstatus)
       *opt_out_wstatus = sys_wait4_wstatus2linux(*opt_out_wstatus);
+    // xnu has a death by a realtime signal of ours as SIGKILL
+    int r;
+    if (IsXnuSilicon() && rc > 0 && opt_out_wstatus &&
+        (*opt_out_wstatus & 0x7f) == SIGKILL && _weaken(__rtsig_deathsig_xnu) &&
+        (r = _weaken(__rtsig_deathsig_xnu)(rc, false)))
+      *opt_out_wstatus = (*opt_out_wstatus & ~0x7f) | r;
   }
   return rc;
 }

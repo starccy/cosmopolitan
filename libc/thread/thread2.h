@@ -2,6 +2,7 @@
 #define COSMOPOLITAN_LIBC_INTRIN_PTHREAD2_H_
 #include "libc/calls/struct/cpuset.h"
 #include "libc/calls/struct/sched_param.h"
+#include "libc/calls/weirdtypes.h"
 #include "libc/calls/struct/sigset.h"
 #include "libc/calls/struct/timespec.h"
 #include "libc/runtime/stack.h"
@@ -18,6 +19,7 @@ int pthread_mutex_clocklock(pthread_mutex_t *, int, const struct timespec *) don
 int pthread_mutex_timedlock(pthread_mutex_t *, const struct timespec *) dontthrow paramsnonnull((1));
 int pthread_getaffinity_np(pthread_t, size_t, cpu_set_t *) libcesque paramsnonnull();
 int pthread_getschedparam(pthread_t, int *, struct sched_param *) libcesque paramsnonnull();
+errno_t pthread_getcpuclockid(pthread_t, clockid_t *) libcesque paramsnonnull();
 int pthread_setaffinity_np(pthread_t, size_t, const cpu_set_t *) libcesque paramsnonnull();
 int pthread_setschedparam(pthread_t, int, const struct sched_param *) libcesque paramsnonnull();
 int pthread_timedjoin_np(pthread_t, void **, struct timespec *) dontthrow;

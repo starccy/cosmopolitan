@@ -1,6 +1,8 @@
 #include "libc/calls/calls.h"
+#include "libc/calls/sig.internal.h"
 #include "libc/calls/struct/itimerspec.h"
 #include "libc/calls/struct/sigevent.h"
+#include "libc/calls/struct/sigset.h"
 #include "libc/calls/struct/sigval.internal.h"
 #include "libc/sysv/consts/sicode.h"
 #include "libc/calls/struct/timespec.h"
@@ -13,8 +15,13 @@
 #include "libc/sysv/consts/sig.h"
 #include "libc/sysv/consts/timer.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/intrin/atomic.h"
+#include "libc/intrin/dll.h"
+#include "libc/sysv/pib.h"
+#include "libc/thread/posixthread.internal.h"
 #include "libc/thread/thread.h"
 #include "libc/thread/thread2.h"
+#include "libc/thread/timer.internal.h"
 
 // POSIX interval timers. Linux keeps them in the kernel for the signal
 // notifications, which is what the kernel supports. A SIGEV_THREAD timer
@@ -32,23 +39,103 @@ int sys_timer_getoverrun(int);
 
 struct PosixTimer {
   int kid;  // linux kernel timer, or -1
+  int sysid;  // syscall(SYS_timer_create)'s table index, or 0
   int clock;
   int overrun;
+  int skipped;  // expirations not signaled while one was pending
   bool armed;
   bool dead;
   struct sigevent sev;
   struct itimerspec it;  // it_value is absolute on clock
   pthread_t thread;
+  int pid;  // the process whose worker thread it is
   pthread_mutex_t lock;
   pthread_cond_t cond;
 };
 
-static void Notify(const struct sigevent *sev) {
+// whether the timer's signal is still pending for the thread it is
+// sent to, or for the process; linux then counts the expiration as an
+// overrun instead of queueing a second instance
+static bool SignalPending(int sig, int tid) {
+  uint64_t bit = 1ull << (sig - 1);
+  if (__sig_value_queued(sig))
+    return true;
+  if (IsWindows()) {
+    uint64_t pending = atomic_load(__get_pib()->sigpending);
+    if (tid) {
+      _pthread_lock();
+      for (struct Dll *e = dll_first(_pthread_list); e;
+           e = dll_next(_pthread_list, e)) {
+        struct PosixThread *p = POSIXTHREAD_CONTAINER(e);
+        if (_pthread_tid(p) == tid) {
+          pending |= atomic_load(&p->tib->tib_sigpending);
+          break;
+        }
+      }
+      _pthread_unlock();
+    }
+    return !!(pending & bit);
+  }
+  // this thread blocks everything, so the process's pending set shows
+  sigset_t pending;
+  return !sigpending(&pending) && !!(pending & bit);
+}
+
+static bool OwnThread(int tid) {
+  bool found = false;
+  if (tid <= 0)
+    return false;
+  _pthread_lock();
+  for (struct Dll *e = dll_first(_pthread_list); e;
+       e = dll_next(_pthread_list, e))
+    if (_pthread_tid(POSIXTHREAD_CONTAINER(e)) == tid) {
+      found = true;
+      break;
+    }
+  _pthread_unlock();
+  return found;
+}
+
+static void Notify(struct PosixTimer *t, const struct sigevent *sev) {
+  int tid = sev->sigev_notify == SIGEV_THREAD_ID ? sev->sigev_notify_thread_id
+                                                 : 0;
   switch (sev->sigev_notify) {
     case SIGEV_SIGNAL:
-      if (__sigqueue(getpid(), sev->sigev_signo, sev->sigev_value,
-                     SI_TIMER) == -1)
+    case SIGEV_THREAD_ID:
+      if (sev->sigev_signo < 32 ? SignalPending(sev->sigev_signo, tid) ||
+                                      __sig_value_queued(sev->sigev_signo)
+                                : __sig_timer_queued(sev->sigev_signo,
+                                                     t->sysid)) {
+        pthread_mutex_lock(&t->lock);
+        t->skipped += t->overrun + 1;
+        __sig_value_bump(sev->sigev_signo, t->sysid, t->overrun + 1);
+        pthread_mutex_unlock(&t->lock);
+        break;
+      }
+      pthread_mutex_lock(&t->lock);
+      t->overrun += t->skipped;
+      t->skipped = 0;
+      pthread_mutex_unlock(&t->lock);
+      // the value rides along the way sigqueue()'s does on these hosts,
+      // when something will take it: a handler, or sigtimedwait() on
+      // windows
+      if (IsXnuSilicon() && sev->sigev_signo >= 33) {
+        // queued with its value as an instance, see rtsig-xnu.c
+        __rtsig_send_xnu(getpid(), tid, sev->sigev_signo, SI_TIMER, t->sysid,
+                         t->overrun, sev->sigev_value);
+        break;
+      }
+      // a signal with no handler may still be blocked and taken by
+      // sigtimedwait(), which reads the value; an ignored one goes nowhere
+      int32_t rva = __get_pib()->sighandrvas[sev->sigev_signo - 1];
+      if (IsWindows() || rva != (int32_t)(intptr_t)SIG_IGN)
+        __sig_queue_value(sev->sigev_signo, sev->sigev_value, SI_TIMER,
+                          t->sysid, t->overrun);
+      if (tid) {
+        tgkill(getpid(), tid, sev->sigev_signo);
+      } else {
         kill(getpid(), sev->sigev_signo);
+      }
       break;
     case SIGEV_THREAD:
       sev->sigev_notify_function(sev->sigev_value);
@@ -58,8 +145,19 @@ static void Notify(const struct sigevent *sev) {
   }
 }
 
+void __timer_setsysid(timer_t timerid, int id) {
+  struct PosixTimer *t = timerid;
+  t->sysid = id;
+}
+
 static void *TimerWorker(void *arg) {
   struct PosixTimer *t = arg;
+  // a signal the timer sends to the process has to land on one of the
+  // program's threads, not on this one; glibc's helper thread blocks
+  // everything too
+  sigset_t all;
+  sigfillset(&all);
+  pthread_sigmask(SIG_SETMASK, &all, 0);
   pthread_mutex_lock(&t->lock);
   while (!t->dead) {
     if (!t->armed) {
@@ -85,7 +183,7 @@ static void *TimerWorker(void *arg) {
     t->overrun = fires - 1;
     struct sigevent sev = t->sev;
     pthread_mutex_unlock(&t->lock);
-    Notify(&sev);
+    Notify(t, &sev);
     pthread_mutex_lock(&t->lock);
   }
   pthread_mutex_unlock(&t->lock);
@@ -105,7 +203,27 @@ static struct PosixTimer *TimerNew(int clock, const struct sigevent *sev) {
   pthread_condattr_setclock(&ca, clock);
   pthread_cond_init(&t->cond, &ca);
   pthread_condattr_destroy(&ca);
+  t->pid = getpid();
   return t;
+}
+
+// a timer made before fork(): its worker didn't come along, and the
+// lock may have been held by it. the child starts it over
+static void TimerAdopt(struct PosixTimer *t) {
+  int pid = getpid();
+  int was = __atomic_load_n(&t->pid, __ATOMIC_ACQUIRE);
+  if (t->kid != -1 || was == pid ||
+      !__atomic_compare_exchange_n(&t->pid, &was, pid, false, __ATOMIC_ACQ_REL,
+                                   __ATOMIC_ACQUIRE))
+    return;
+  pthread_mutex_init(&t->lock, 0);
+  pthread_condattr_t ca;
+  pthread_condattr_init(&ca);
+  pthread_condattr_setclock(&ca, t->clock);
+  pthread_cond_init(&t->cond, &ca);
+  pthread_condattr_destroy(&ca);
+  if (pthread_create(&t->thread, 0, TimerWorker, t))
+    t->thread = 0;
 }
 
 /**
@@ -115,7 +233,6 @@ static struct PosixTimer *TimerNew(int clock, const struct sigevent *sev) {
  * @param timerid receives the timer
  * @return 0 on success, or -1 w/ errno
  * @raise EINVAL if clock isn't supported or sev is malformed
- * @raise ENOTSUP if sev asks for SIGEV_THREAD_ID off Linux
  */
 int timer_create(int clock, struct sigevent *sev, timer_t *timerid) {
   int rc;
@@ -128,10 +245,13 @@ int timer_create(int clock, struct sigevent *sev, timer_t *timerid) {
     s.sigev_signo = SIGALRM;
     s.sigev_value.sival_int = 0;
   }
-  if (s.sigev_notify == SIGEV_THREAD && !s.sigev_notify_function) {
+  // the kernel takes SIGEV_THREAD as SIGEV_SIGNAL, the thread being
+  // libc's business: a raw timer_create() through syscall() means that
+  if (s.sigev_notify == SIGEV_THREAD && !s.sigev_notify_function)
+    s.sigev_notify = SIGEV_SIGNAL;
+  if (s.sigev_notify == SIGEV_THREAD_ID && !IsLinux() &&
+             !OwnThread(s.sigev_notify_thread_id)) {
     rc = einval();
-  } else if (s.sigev_notify == SIGEV_THREAD_ID && !IsLinux()) {
-    rc = enotsup();
   } else if (!(t = TimerNew(clock, &s))) {
     rc = -1;
   } else if (IsLinux() && s.sigev_notify != SIGEV_THREAD) {
@@ -176,6 +296,7 @@ int timer_settime(timer_t timerid, int flags, const struct itimerspec *neu,
     rc = einval();
   } else {
     struct timespec now;
+    TimerAdopt(t);
     clock_gettime(t->clock, &now);
     pthread_mutex_lock(&t->lock);
     if (old) {
@@ -188,6 +309,7 @@ int timer_settime(timer_t timerid, int flags, const struct itimerspec *neu,
     if (t->armed && !(flags & TIMER_ABSTIME))
       t->it.it_value = timespec_add(now, neu->it_value);
     t->overrun = 0;
+    t->skipped = 0;
     pthread_cond_signal(&t->cond);
     pthread_mutex_unlock(&t->lock);
     rc = 0;
@@ -211,6 +333,7 @@ int timer_gettime(timer_t timerid, struct itimerspec *cur) {
     rc = sys_timer_gettime(t->kid, cur);
   } else {
     struct timespec now;
+    TimerAdopt(t);
     clock_gettime(t->clock, &now);
     pthread_mutex_lock(&t->lock);
     cur->it_interval = t->it.it_interval;
@@ -235,6 +358,7 @@ int timer_getoverrun(timer_t timerid) {
   } else if (t->kid != -1) {
     rc = sys_timer_getoverrun(t->kid);
   } else {
+    TimerAdopt(t);
     pthread_mutex_lock(&t->lock);
     rc = t->overrun;
     pthread_mutex_unlock(&t->lock);
@@ -255,6 +379,12 @@ int timer_delete(timer_t timerid) {
   } else {
     if (t->kid != -1) {
       rc = sys_timer_delete(t->kid);
+    } else if (__atomic_load_n(&t->pid, __ATOMIC_ACQUIRE) != getpid()) {
+      // made before fork() and never used since: no worker here to stop
+      // and its lock may still look held, so it's only let go of
+      free(t);
+      rc = 0;
+      goto done;
     } else {
       pthread_mutex_lock(&t->lock);
       t->dead = true;
@@ -267,6 +397,7 @@ int timer_delete(timer_t timerid) {
     pthread_mutex_destroy(&t->lock);
     free(t);
   }
+done:
   STRACE("timer_delete(%p) → %d% m", timerid, rc);
   return rc;
 }

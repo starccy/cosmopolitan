@@ -177,6 +177,20 @@ textwindows int __sid_of(int pid) {
   return s;
 }
 
+// our controlling terminal, which an execve() of ours published
+textwindows int __ctty_get(void) {
+  struct CosmoPib *pib = __get_pib();
+  if (__pgrp.self && !__vforked)
+    pib->ctty = atomic_load_explicit(&__pgrp.self->ctty, memory_order_acquire);
+  return pib->ctty;
+}
+
+textwindows void __ctty_set(int ctty) {
+  __get_pib()->ctty = ctty;
+  if (__pgrp.self && !__vforked)
+    atomic_store_explicit(&__pgrp.self->ctty, ctty, memory_order_release);
+}
+
 textwindows void __sid_self_set(int sid) {
   __get_pib()->sid = sid;
   if (__pgrp.self && !__vforked)
@@ -203,12 +217,14 @@ textwindows void __pgrp_own(void) {
       pib->pgid = g;
     if ((s = atomic_load(&e->sid)))
       pib->sid = s;
+    pib->ctty = atomic_load(&e->ctty);
   }
   if (!pib->sid)
     pib->sid = pib->pid;
   atomic_store_explicit(&e->pid, pib->pid, memory_order_relaxed);
   atomic_store_explicit(&e->self, win, memory_order_relaxed);
   atomic_store_explicit(&e->sid, pib->sid, memory_order_relaxed);
+  atomic_store_explicit(&e->ctty, pib->ctty, memory_order_relaxed);
   atomic_store_explicit(&e->pgid, pib->pgid, memory_order_release);
   __pgrp.self = e;
   __pgrp.selfmap = h;
@@ -251,7 +267,7 @@ textwindows void __pgrp_disown(void) {
 
 // publishes cosmo process `pid` in group `pgid` unless it did so itself
 // already; the returned handle keeps the entry alive
-textwindows intptr_t __pgrp_publish(int pid, int pgid, int sid,
+textwindows intptr_t __pgrp_publish(int pid, int pgid, int sid, int ctty,
                                     struct PgrpEntry **out) {
   bool existed;
   intptr_t h;
@@ -261,6 +277,7 @@ textwindows intptr_t __pgrp_publish(int pid, int pgid, int sid,
   if (!existed || !atomic_load(&e->pgid)) {
     atomic_store_explicit(&e->pid, pid, memory_order_relaxed);
     atomic_store_explicit(&e->sid, sid, memory_order_relaxed);
+    atomic_store_explicit(&e->ctty, ctty, memory_order_relaxed);
     atomic_store_explicit(&e->pgid, pgid, memory_order_release);
   }
   *out = e;

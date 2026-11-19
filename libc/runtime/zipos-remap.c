@@ -1,5 +1,6 @@
 #include "libc/atomic.h"
 #include "libc/calls/calls.h"
+#include "libc/calls/exesuffix.internal.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/state.internal.h"
 #include "libc/calls/struct/dirent.h"
@@ -14,6 +15,7 @@
 #include "libc/limits.h"
 #include "libc/mem/alg.h"
 #include "libc/nt/files.h"
+#include "libc/procfs/procfs.internal.h"
 #include "libc/runtime/zipos.internal.h"
 #include "libc/str/str.h"
 #include "libc/sysv/consts/at.h"
@@ -419,11 +421,13 @@ static bool ReadMaps(void) {
     *p = probes[i];
     memcpy(normalized, p->path, p->len);
     normalized[p->len] = 0;
-    if (!fstatat(AT_FDCWD, normalized, &st, 0)) {
+    // the name as spelled: a host tool.exe doesn't stand in for tool
+    if (!__fstatat_plain(AT_FDCWD, normalized, &st, 0)) {
       p->exists = true;
       p->mode = st.st_mode;
     } else if (errno != ENOENT ||
-               !fstatat(AT_FDCWD, normalized, &st, AT_SYMLINK_NOFOLLOW)) {
+               !__fstatat_plain(AT_FDCWD, normalized, &st,
+                                AT_SYMLINK_NOFOLLOW)) {
       p->blocked = true;
     }
   }
@@ -789,8 +793,33 @@ static int Resolve(const char *path, char *buf, size_t cap,
   size_t t = id;
   while (t && !g_remap.nodes[t - 1].target)
     t = g_remap.nodes[t - 1].parent;
-  if (!t)
+  if (!t) {
+    // a name right below a virtual directory that the index doesn't
+    // have: it resolves to a store path nothing is at, so looking it
+    // up says ENOENT and making it says EROFS, as inside a mapped tree
+    if (m->virtual && m->len > 1 && len > m->len + 1 &&
+        !memchr(norm + m->len + 1, '/', len - m->len - 1) &&
+        len + 1 <= cap && len + 8 < sizeof(out->path)) {
+      // unless the /proc and /etc emulation serves that name
+      struct stat pst;
+      int e = errno;
+      if (_weaken(__procfs_stat) &&
+          _weaken(__procfs_stat)(AT_FDCWD, norm, &pst, AT_SYMLINK_NOFOLLOW) !=
+              -2) {
+        errno = e;
+        return kHost;
+      }
+      errno = e;
+      out->node = 0;
+      memcpy(out->path, ".absent", 7);
+      memcpy(out->path + 7, norm, len + 1);
+      out->len = len + 7;
+      memcpy(buf, norm, len + 1);
+      out->alias = buf;
+      return kZip;
+    }
     return kHost;
+  }
   char zp[ZIPOS_PATH_MAX + 8];
   if (MapPath(g_remap.nodes + t - 1, norm, len, path[rawlen - 1] == '/', zp,
               sizeof(zp)) == -1)
@@ -1138,6 +1167,16 @@ static int SetZipCwd(const char *path) {
   memcpy(g_zipcwd, norm, strlen(norm) + 1);
   __zipos_incwd = true;
   return 0;
+}
+
+/**
+ * Records `path` as the working directory of a virtual tree.
+ *
+ * The /proc emulation uses this the way the zip store does: the host's
+ * working directory stays put and relative paths are joined onto this.
+ */
+int __zipos_setcwd(const char *path) {
+  return SetZipCwd(path);
 }
 
 /**

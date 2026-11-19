@@ -72,10 +72,17 @@ __static_yoink("_pthread_onfork_parent");
 __static_yoink("_pthread_onfork_child");
 __static_yoink("__tls_adopt");
 
+// what threads gone by read and wrote, for /proc/<pid>/io
+_Atomic(uint64_t) _pthread_io_retired[4];
+
 void _pthread_free(struct PosixThread *pt) {
 
   // thread must be removed from _pthread_list before calling
   unassert(dll_is_alone(&pt->list) && &pt->list != _pthread_list);
+
+  for (int i = 0; i < 4; ++i)
+    atomic_fetch_add_explicit(&_pthread_io_retired[i], pt->pt_io[i],
+                              memory_order_relaxed);
 
   // do nothing for the one and only magical statical posix thread
   if (pt->pt_flags & PT_STATIC)
@@ -93,8 +100,8 @@ void _pthread_free(struct PosixThread *pt) {
 
   // unmap stack if the cosmo runtime was responsible for mapping it
   if (pt->pt_flags & PT_OWNSTACK)
-    cosmo_stack_free(pt->pt_attr.__stackaddr, pt->pt_attr.__stacksize,
-                     pt->pt_attr.__guardsize);
+    __cosmo_stack_free(pt->pt_attr.__stackaddr, pt->pt_attr.__stacksize,
+                       pt->pt_attr.__guardsize, true);
 
   // reclaim thread's cached nsync waiter object
   if (pt->tib->tib_nsync)
@@ -243,6 +250,7 @@ static errno_t pthread_create_impl(pthread_t *thread,
   pt->pt_locale = &__global_locale;
   pt->pt_start = start_routine;
   pt->pt_val = arg;
+  pt->pt_nnp = _pthread_self()->pt_nnp;
   pt->pt_tls = tls;
   pt->tib = tib;
 
@@ -270,9 +278,9 @@ static errno_t pthread_create_impl(pthread_t *thread,
   } else {
     // cosmo is managing the stack
     pt->pt_flags |= PT_OWNSTACK;
-    errno_t err =
-        cosmo_stack_alloc(&pt->pt_attr.__stacksize, &pt->pt_attr.__guardsize,
-                          &pt->pt_attr.__stackaddr);
+    errno_t err = __cosmo_stack_alloc(&pt->pt_attr.__stacksize,
+                                      &pt->pt_attr.__guardsize,
+                                      &pt->pt_attr.__stackaddr, true);
     if (err) {
       _pthread_free(pt);
       if (err == EINVAL || err == EOVERFLOW) {

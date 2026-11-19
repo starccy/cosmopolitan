@@ -22,6 +22,7 @@
 #include "libc/intrin/strace.h"
 #include "libc/mem/mem.h"
 #include "libc/str/str.h"
+#include "libc/thread/lock.h"
 #include "libc/thread/posixthread.internal.h"
 #include "libc/thread/thread.h"
 
@@ -62,6 +63,7 @@ void _pthread_onfork_parent(void) {
 
 void _pthread_onfork_child(void) {
   pthread_mutex_wipe_np(&_atforks.lock);
+  __mutex_robust_onfork_child();
   _pthread_onfork(2, "child");
 }
 

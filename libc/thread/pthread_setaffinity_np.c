@@ -36,28 +36,31 @@
 static dontinline textwindows int sys_pthread_setaffinity_nt(
     struct PosixThread *pt, uint64_t size, const cpu_set_t *bitset) {
   if (SetThreadAffinityMask(_pthread_syshand(pt), bitset->__bits[0])) {
+    __affinity_pinned_nt = true;
     return 0;
   } else {
     return __winerr();
   }
 }
 
-// XNU can't pin threads to CPUs. A mask that allows every CPU asks for
-// nothing and is accepted, so what getaffinity reports can be set back
+// xnu can't pin threads to cpus. the mask is kept for the process, cut
+// to the cpus there are, and is what getaffinity reports; see
+// sched_setaffinity.c
+
 static int sys_setaffinity_xnu(const cpu_set_t *bitset) {
-  bool any = false, all = true;
+  cpu_set_t m;
+  bool any = false;
   int n = cosmo_cpu_count();
-  for (int i = 0; i < n && i < CPU_SETSIZE; ++i) {
+  CPU_ZERO(&m);
+  for (int i = 0; i < n && i < CPU_SETSIZE; ++i)
     if (CPU_ISSET(i, bitset)) {
+      CPU_SET(i, &m);
       any = true;
-    } else {
-      all = false;
     }
-  }
   if (!any)
     return einval();
-  if (!all)
-    return enosys();
+  __affinity_xnu = m;
+  __affinity_set_xnu = true;
   return 0;
 }
 

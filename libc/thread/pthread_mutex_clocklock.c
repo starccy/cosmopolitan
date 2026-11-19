@@ -192,6 +192,9 @@ dontinline static errno_t pthread_mutex_clocklock_impl(
     pthread_mutex_t *mutex, int clock, const struct timespec *abstime) {
   uint64_t word = atomic_load_explicit(&mutex->_word, memory_order_relaxed);
 
+  if (MUTEX_ROBUST(word))
+    return __mutex_lock_robust(mutex, word, clock, abstime, false);
+
   // handle recursive mutexes
   if (MUTEX_TYPE(word) == PTHREAD_MUTEX_RECURSIVE) {
 #if PTHREAD_USE_NSYNC

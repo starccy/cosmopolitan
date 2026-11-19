@@ -42,7 +42,8 @@ int __zipos_stat_impl(struct Zipos *zipos, size_t cf, struct stat *st) {
         roundup(GetZipLfileCompressedSize(zipos->map + lf), 512) / 512;
     GetZipCfileTimestamps(zipos->map + cf, &st->st_mtim, &st->st_atim,
                           &st->st_ctim, 0);
-    st->st_birthtim = st->st_ctim;
+    st->st_birthtime = st->st_ctim.tv_sec;
+    st->st_birthtimensec = st->st_ctim.tv_nsec;
   }
   return 0;
 }

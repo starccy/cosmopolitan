@@ -33,6 +33,10 @@
 #include "libc/intrin/weaken.h"
 #include "libc/limits.h"
 #include "libc/macros.h"
+#include "libc/nt/enum/memflags.h"
+#include "libc/nt/enum/pageflags.h"
+#include "libc/nt/memory.h"
+#include "libc/runtime/stack.h"
 #include "libc/runtime/runtime.h"
 #include "libc/sock/internal.h"
 #include "libc/sysv/consts/map.h"
@@ -60,6 +64,7 @@ struct CosmoStack {
   void *stackaddr;
   size_t stacksize;
   size_t guardsize;
+  bool lazy;
 };
 
 struct CosmoStacks {
@@ -79,7 +84,7 @@ alignas(64) static struct CosmoStacks cosmo_stacks = {
 };
 
 static struct CosmoStacksConfig cosmo_stacks_config = {
-    .maxstacks = 3,
+    .maxstacks = 32,
 };
 
 void cosmo_stack_lock(void) {
@@ -221,6 +226,34 @@ static size_t cosmo_stack_slack(size_t guardsize) {
   return IsWindows() && guardsize ? 65536 : 0;
 }
 
+// a lazy stack on windows has its top committed, a guard page under
+// that which the kernel moves down as the thread's stack grows (the
+// thread's teb says where the committed part ends, see clone.c), and
+// the rest reserved until then. this lays a stack out that way, giving
+// back the pages of one that was used deeper, or commits all of a stack
+// too small to split
+textwindows static bool cosmo_stack_lazy_nt(char *stackaddr, size_t stacksize) {
+  uint32_t old;
+  size_t commit = STACK_NT_COMMIT;
+  if (stacksize < commit + 2 * __pagesize)
+    commit = stacksize > 2 * __pagesize ? stacksize - 2 * __pagesize : 0;
+  if (!commit)
+    return VirtualAlloc(stackaddr, stacksize, kNtMemCommit, kNtPageReadwrite) &&
+           VirtualProtect(stackaddr, stacksize, kNtPageReadwrite, &old);
+  char *lim = stackaddr + stacksize - commit;
+  if (lim - __pagesize > stackaddr &&
+      !VirtualFree(stackaddr, lim - __pagesize - stackaddr, kNtMemDecommit))
+    return false;
+  if (!VirtualAlloc(lim - __pagesize, commit + __pagesize, kNtMemCommit,
+                    kNtPageReadwrite))
+    return false;
+  if (!VirtualProtect(lim - __pagesize, commit + __pagesize, kNtPageReadwrite,
+                      &old))
+    return false;
+  return !!VirtualProtect(lim - __pagesize, __pagesize,
+                          kNtPageReadwrite | kNtPageGuard, &old);
+}
+
 static errno_t cosmo_stack_munmap(char *stackaddr, size_t stacksize,
                                   size_t guardsize) {
   errno_t r = 0;
@@ -315,7 +348,7 @@ int cosmo_stack_getmaxstacks(void) {
  *
  * Please note this limit only applies to stacks that aren't in use.
  *
- * Your default is three stacks may be cached at any given moment.
+ * Your default is 32 stacks may be cached at any given moment.
  *
  * If `maxstacks` is less than the current cache size, then surplus
  * entries will be evicted and freed before this function returns.
@@ -367,6 +400,20 @@ void cosmo_stack_setmaxstacks(int maxstacks) {
 errno_t cosmo_stack_alloc(size_t *inout_stacksize,  //
                           size_t *inout_guardsize,  //
                           void **out_stackaddr) {
+  return __cosmo_stack_alloc(inout_stacksize, inout_guardsize, out_stackaddr,
+                             false);
+}
+
+/**
+ * Allocates stack memory, lazily committed on windows when `lazy`.
+ *
+ * A lazy stack is for a thread pthread_create() starts, whose teb tells
+ * the kernel where the committed part ends so the guard page under it
+ * grows the stack.
+ */
+errno_t __cosmo_stack_alloc(size_t *inout_stacksize,  //
+                            size_t *inout_guardsize,  //
+                            void **out_stackaddr, bool lazy) {
 
   // validate arguments
   size_t stacksize = *inout_stacksize;
@@ -375,6 +422,7 @@ errno_t cosmo_stack_alloc(size_t *inout_stacksize,  //
   guardsize = (guardsize + __pagesize - 1) & -__pagesize;
   if (!stacksize)
     return EINVAL;
+  lazy = lazy && IsWindows() && guardsize;
 
   // recycle stack
   void *stackaddr = 0;
@@ -383,7 +431,7 @@ errno_t cosmo_stack_alloc(size_t *inout_stacksize,  //
        e = dll_next(cosmo_stacks.stacks, e)) {
     struct CosmoStack *ts = THREADSTACK_CONTAINER(e);
     if (ts->stacksize == stacksize &&  //
-        ts->guardsize == guardsize) {
+        ts->guardsize == guardsize && ts->lazy == lazy) {
       stackaddr = ts->stackaddr;
       stacksize = ts->stacksize;
       guardsize = ts->guardsize;
@@ -409,8 +457,11 @@ errno_t cosmo_stack_alloc(size_t *inout_stacksize,  //
       }
     } else {
       size_t slack = cosmo_stack_slack(guardsize);
+      int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+      if (lazy)
+        flags |= MAP_NORESERVE;
       char *map = mmap(0, slack + guardsize + stacksize, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                       flags, -1, 0);
       if (map == MAP_FAILED) {
         errno_t err = errno;
         errno = olde;
@@ -428,6 +479,11 @@ errno_t cosmo_stack_alloc(size_t *inout_stacksize,  //
           return err;
         }
       }
+      if (lazy && !cosmo_stack_lazy_nt(stackaddr, stacksize)) {
+        munmap(map, slack + guardsize + stacksize);
+        errno = olde;
+        return ENOMEM;
+      }
     }
   }
 
@@ -437,6 +493,8 @@ errno_t cosmo_stack_alloc(size_t *inout_stacksize,  //
   *out_stackaddr = stackaddr;
   return 0;
 }
+
+#define kStackKeep 65536
 
 static void cosmo_stack_setup(void) {
   atexit(cosmo_stack_clear);
@@ -454,6 +512,14 @@ static void cosmo_stack_setup(void) {
  * return an error on failure when you say `cosmo_stack_setmaxstacks(0)`
  */
 errno_t cosmo_stack_free(void *stackaddr, size_t stacksize, size_t guardsize) {
+  return __cosmo_stack_free(stackaddr, stacksize, guardsize, false);
+}
+
+/**
+ * Frees stack memory, with `lazy` as it was allocated.
+ */
+errno_t __cosmo_stack_free(void *stackaddr, size_t stacksize, size_t guardsize,
+                           bool lazy) {
   if (!stacksize)
     return EINVAL;
   if (stacksize & (__pagesize - 1))
@@ -462,7 +528,13 @@ errno_t cosmo_stack_free(void *stackaddr, size_t stacksize, size_t guardsize) {
     return EINVAL;
   if ((uintptr_t)stackaddr & (__pagesize - 1))
     return EINVAL;
-  posix_madvise(stackaddr, stacksize, POSIX_MADV_DONTNEED);
+  lazy = lazy && IsWindows() && guardsize;
+  if (lazy) {
+    cosmo_stack_lazy_nt(stackaddr, stacksize);
+  } else if (stacksize > kStackKeep) {
+    // releases all but the top kStackKeep bytes
+    posix_madvise(stackaddr, stacksize - kStackKeep, POSIX_MADV_DONTNEED);
+  }
   cosmo_stack_lock();
   struct Dll *surplus = 0;
   if (cosmo_stacks_config.maxstacks) {
@@ -480,6 +552,7 @@ errno_t cosmo_stack_free(void *stackaddr, size_t stacksize, size_t guardsize) {
       ts->stackaddr = stackaddr;
       ts->stacksize = stacksize;
       ts->guardsize = guardsize;
+      ts->lazy = lazy;
       dll_make_first(&cosmo_stacks.stacks, &ts->elem);
       ++cosmo_stacks.count;
       stackaddr = 0;

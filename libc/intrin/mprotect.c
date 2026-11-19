@@ -29,6 +29,7 @@
 #include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/intrin/tree.h"
 #include "libc/nt/enum/memflags.h"
+#include "libc/nt/enum/pageflags.h"
 #include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/nt/enum/filemapflags.h"
 #include "libc/nt/memory.h"
@@ -131,6 +132,55 @@ static int __mprotect_chunk(char *addr, size_t size, int prot, bool iscow) {
   return rc;
 }
 
+// a stack guard made the unix way is a PROT_NONE page under the memory
+// the stack grows into. nt delivers a fault by writing the exception
+// frame onto the faulting stack, and ends the process when that write
+// lands on a page with no access. the page under a span that became
+// writable, and the top page of a span that lost all access under
+// writable memory, are kept committed as nt guard pages instead: a
+// touch raises kNtStatusGuardPageViolation with the frame written into
+// the page, and __sig_unmaskable() guards it again before the handler
+// runs
+textwindows static void __mprotect_guard_nt(char *addr, size_t size,
+                                            int prot) {
+  char *page, *other;
+  size_t pagesz = __pagesize;
+  if (prot & PROT_GUARD)
+    return;
+  if (prot & PROT_WRITE) {
+    if ((uintptr_t)addr < pagesz)
+      return;
+    page = addr - pagesz;
+    other = page;
+  } else if (!(prot & (PROT_READ | PROT_EXEC))) {
+    page = addr + size - pagesz;
+    other = addr + size;
+  } else {
+    return;
+  }
+  struct Map *map = __maps_floor(page);
+  if (!map || page < map->addr || page >= map->addr + PGUP(map->size) ||
+      !(map->flags & MAP_ANONYMOUS) || (map->flags & MAP_TYPE) == MAP_SHARED ||
+      __maps_head(map)->hand != MAPS_VIRTUAL || map->prot != PROT_NONE)
+    return;
+  if (other != page) {
+    struct Map *above = __maps_floor(other);
+    if (!above || other < above->addr ||
+        other >= above->addr + PGUP(above->size) ||
+        !(above->prot & PROT_WRITE))
+      return;
+  }
+  uint32_t op;
+  struct NtMemoryBasicInformation mbi;
+  if (VirtualQuery(page, &mbi, sizeof(mbi)) != sizeof(mbi))
+    return;
+  if (mbi.State == kNtMemReserve) {
+    VirtualAlloc(page, pagesz, kNtMemCommit, kNtPageReadwrite | kNtPageGuard);
+  } else if (mbi.State == kNtMemCommit) {
+    VirtualProtect(page, pagesz, kNtPageReadwrite | kNtPageGuard, &op);
+  }
+}
+
 int __mprotect(char *addr, size_t size, int prot) {
 
   // unix checks prot before checking size
@@ -143,8 +193,10 @@ int __mprotect(char *addr, size_t size, int prot) {
 
   // unix checks prot before checking size
   int pagesz = __pagesize;
-  if (((intptr_t)addr & (pagesz - 1)) || (uintptr_t)addr + size < size)
+  if ((intptr_t)addr & (pagesz - 1))
     return einval();
+  if ((uintptr_t)addr + size < size)
+    return enomem();
 
   // normalize size
   size = (size + pagesz - 1) & -pagesz;
@@ -289,6 +341,9 @@ int __mprotect(char *addr, size_t size, int prot) {
   // allow user to change mappings unknown to cosmo runtime
   if (!found)
     rc = __mprotect_chunk(addr, size, prot, false);
+
+  if (IsWindows() && found && !rc)
+    __mprotect_guard_nt(addr, size, prot);
 
   __maps_unlock();
   return rc;

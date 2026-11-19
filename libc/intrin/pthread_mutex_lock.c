@@ -35,20 +35,13 @@
 #include "libc/thread/tls.h"
 #include "third_party/nsync/mu.h"
 
-static_assert(sizeof(pthread_mutex_t) == 64,
-              "we share mutex memory across execve");
-
-static errno_t pthread_mutex_lock_nsync(pthread_mutex_t *mutex) {
-  return _weaken(nsync_mu_lock)((nsync_mu *)mutex->_nsync);
-}
+static_assert(sizeof(pthread_mutex_t) == 40, "this is musl's size too");
 
 static errno_t pthread_mutex_lock_normal_success(pthread_mutex_t *mutex,
                                                  uint64_t word) {
-  if (!IsTiny()) {
-    if (IsModeDbg() || MUTEX_TYPE(word) == PTHREAD_MUTEX_ERRORCHECK) {
-      __deadlock_track(mutex, MUTEX_TYPE(word) == PTHREAD_MUTEX_ERRORCHECK);
-      __deadlock_record(mutex, MUTEX_TYPE(word) == PTHREAD_MUTEX_ERRORCHECK);
-    }
+  if (IsModeDbg() || MUTEX_TYPE(word) == PTHREAD_MUTEX_ERRORCHECK) {
+    __deadlock_track(mutex, MUTEX_TYPE(word) == PTHREAD_MUTEX_ERRORCHECK);
+    __deadlock_record(mutex, MUTEX_TYPE(word) == PTHREAD_MUTEX_ERRORCHECK);
   }
   return 0;
 }
@@ -174,6 +167,10 @@ dontinline static errno_t pthread_mutex_lock_impl(pthread_mutex_t *mutex,
                                                   bool is_trylock) {
   uint64_t word = atomic_load_explicit(&mutex->_word, memory_order_relaxed);
 
+  // robust mutexes keep the owner's tid in the futex word
+  if (MUTEX_ROBUST(word))
+    return __mutex_lock_robust(mutex, word, 0, 0, is_trylock);
+
   // handle recursive mutexes
   if (MUTEX_TYPE(word) == PTHREAD_MUTEX_RECURSIVE) {
 #if PTHREAD_USE_NSYNC
@@ -182,7 +179,6 @@ dontinline static errno_t pthread_mutex_lock_impl(pthread_mutex_t *mutex,
       if (!is_trylock) {
         // common case no. 2
         // - recursive private nsync mutex lock
-        mutex->_lock = pthread_mutex_lock_recursive_nsync;
         return pthread_mutex_lock_recursive_nsync(mutex);
       } else {
         return pthread_mutex_trylock_recursive_nsync(mutex);
@@ -195,48 +191,39 @@ dontinline static errno_t pthread_mutex_lock_impl(pthread_mutex_t *mutex,
 #endif
   }
 
-  if (IsTiny() && MUTEX_TYPE(word) == PTHREAD_MUTEX_ERRORCHECK)
-    return EINVAL;
-
   // check if normal mutex is already owned by calling thread
-  if (!IsTiny()) {
-    if (!is_trylock &&
-        (MUTEX_TYPE(word) == PTHREAD_MUTEX_ERRORCHECK ||
-         (IsModeDbg() && MUTEX_TYPE(word) == PTHREAD_MUTEX_DEFAULT))) {
-      if (__deadlock_tracked(mutex) == 1) {
-        if (IsModeDbg() && MUTEX_TYPE(word) != PTHREAD_MUTEX_ERRORCHECK) {
-          npassert(
-              !"error: attempted to lock non-recursive mutex that's already "
-               "held by the calling thread\n");
-        }
-        return EDEADLK;
+  if (!is_trylock &&
+      (MUTEX_TYPE(word) == PTHREAD_MUTEX_ERRORCHECK ||
+       (IsModeDbg() && MUTEX_TYPE(word) == PTHREAD_MUTEX_DEFAULT))) {
+    if (__deadlock_tracked(mutex) == 1) {
+      if (IsModeDbg() && MUTEX_TYPE(word) != PTHREAD_MUTEX_ERRORCHECK) {
+        npassert(!"error: attempted to lock non-recursive mutex that's already "
+                  "held by the calling thread\n");
       }
+      return EDEADLK;
     }
   }
 
   // check if locking will create cycle in lock graph
-  if (!IsTiny()) {
-    if (IsModeDbg() || MUTEX_TYPE(word) == PTHREAD_MUTEX_ERRORCHECK)
-      if (__deadlock_check(mutex, MUTEX_TYPE(word) == PTHREAD_MUTEX_ERRORCHECK))
-        return EDEADLK;
-  }
+  if (IsModeDbg() || MUTEX_TYPE(word) == PTHREAD_MUTEX_ERRORCHECK)
+    if (__deadlock_check(mutex, MUTEX_TYPE(word) == PTHREAD_MUTEX_ERRORCHECK))
+      return EDEADLK;
 
 #if PTHREAD_USE_NSYNC
   // use superior mutexes if possible
   if (MUTEX_PSHARED(word) == PTHREAD_PROCESS_PRIVATE &&
       _weaken(nsync_mu_lock)) {
-    if (!is_trylock) {
-      _weaken(nsync_mu_lock)((nsync_mu *)mutex->_nsync);
-      if (!IsModeDbg() && MUTEX_TYPE(word) != PTHREAD_MUTEX_ERRORCHECK)
-        // common case no. 1
-        // - non-debug non-xnu normal private nsync lock
-        // - non-debug non-xnu default private nsync lock
-        mutex->_lock = pthread_mutex_lock_nsync;
-      return pthread_mutex_lock_normal_success(mutex, word);
-    } else {
-      if (_weaken(nsync_mu_trylock)((nsync_mu *)mutex->_nsync))
+    // on apple silicon we should just put our faith in ulock
+    // otherwise *nsync gets struck down by the eye of sauron
+    if (!IsXnuSilicon()) {
+      if (!is_trylock) {
+        _weaken(nsync_mu_lock)((nsync_mu *)mutex->_nsync);
         return pthread_mutex_lock_normal_success(mutex, word);
-      return EBUSY;
+      } else {
+        if (_weaken(nsync_mu_trylock)((nsync_mu *)mutex->_nsync))
+          return pthread_mutex_lock_normal_success(mutex, word);
+        return EBUSY;
+      }
     }
   }
 #endif
@@ -323,18 +310,13 @@ dontinline static errno_t pthread_mutex_lock_impl(pthread_mutex_t *mutex,
  * @raise EDEADLK if mutex is recursive and locked by another thread
  * @raise EDEADLK if mutex is non-recursive and locked by current thread
  * @raise EDEADLK if cycle is detected in global nested lock graph
- * @raise EINVAL if in tiny mode and error checking mutex is used
  * @raise EAGAIN if maximum recursive locks is exceeded
  * @see pthread_spin_lock()
  */
 errno_t pthread_mutex_lock(pthread_mutex_t *mutex) {
   errno_t err;
   FORBIDDEN_IN_POSIX_SPAWN;
-  if (LIKELY(mutex->_lock)) {
-    err = mutex->_lock(mutex);
-  } else {
-    err = pthread_mutex_lock_impl(mutex, false);
-  }
+  err = pthread_mutex_lock_impl(mutex, false);
   LOCKTRACE("pthread_mutex_lock(%t) → %s", mutex, DescribeErrno(err));
   return err;
 }

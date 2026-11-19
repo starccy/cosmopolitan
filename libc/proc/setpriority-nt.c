@@ -16,7 +16,9 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include "libc/calls/calls.h"
 #include "libc/calls/syscall-nt.internal.h"
+#include "libc/thread/posixthread.internal.h"
 #include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/intrin/strace.h"
 #include "libc/nt/enum/processcreationflags.h"
@@ -26,11 +28,24 @@
 #include "libc/proc/proc.h"
 #include "libc/sysv/consts/prio.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/sysv/pib.h"
 
 textwindows int sys_setpriority_nt(int which, unsigned pid, int nice) {
 
   if (which != PRIO_PROCESS) {
     return einval();
+  }
+
+  // linux reads a thread id here, 0 being the caller. the main thread
+  // is the process, whose priority class every thread rides on
+  if (!pid)
+    pid = gettid();
+  if (pid == _pthread_tid(&_pthread_static)) {
+    pid = 0;
+  } else if (pid != getpid()) {
+    int rc = __sched_setnice_nt(pid, nice);
+    if (rc != -2)
+      return rc;
   }
 
   int64_t handle;
@@ -53,8 +68,11 @@ textwindows int sys_setpriority_nt(int which, unsigned pid, int nice) {
     tier = kNtIdlePriorityClass;
   }
 
-  if (SetPriorityClass(handle, tier))
+  if (SetPriorityClass(handle, tier)) {
+    if (!pid || pid == getpid())
+      __get_pib()->nice = nice + 100;
     return 0;
+  }
   STRACE("SetPriorityClass() failed with %d", GetLastError());
   switch (GetLastError()) {
     case kNtErrorInvalidHandle:

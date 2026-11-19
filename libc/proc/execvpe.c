@@ -17,6 +17,8 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/calls.h"
+#include "libc/errno.h"
+#include "libc/paths.h"
 #include "libc/dce.h"
 #include "libc/limits.h"
 #include "libc/mem/alloca.h"
@@ -77,6 +79,30 @@ int execvpe(const char *prog, char *const argv[], char *const *envp) {
   }
 
   // execute program
-  // tail call shouldn't be possible
-  return execve(exe, argv, envp);
+  execve(exe, argv, envp);
+  // a file the kernel won't run is handed to the shell, as the p family
+  // has always done
+  if (errno == ENOEXEC) {
+    int argc;
+    for (argc = 0; argv[argc];)
+      ++argc;
+#pragma GCC push_options
+#pragma GCC diagnostic ignored "-Walloca-larger-than="
+    int nbytes = (argc + 3) * sizeof(char *);
+    if (__get_safe_size(nbytes, 4096) < nbytes)
+      return enomem();
+    char **shargs = alloca(nbytes);
+    CheckLargeStackAllocation(shargs, nbytes);
+#pragma GCC pop_options
+    shargs[0] = (char *)_PATH_BSHELL;
+    shargs[1] = exe;
+    if (argc > 0) {
+      memcpy(shargs + 2, argv + 1, argc * sizeof(char *));
+    } else {
+      shargs[2] = 0;
+    }
+    execve(shargs[0], shargs, envp);
+    errno = ENOEXEC;
+  }
+  return -1;
 }

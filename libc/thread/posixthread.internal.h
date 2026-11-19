@@ -11,6 +11,7 @@
 
 #define PT_BLOCKER_EVENT ((atomic_int *)-1)
 #define PT_BLOCKER_IOCP  ((atomic_int *)-2)  // pt_event is a completion port
+#define PT_BLOCKER_POLL  ((atomic_int *)-3)  // an event, in poll(): woken by shutdown() too
 
 COSMOPOLITAN_C_START_
 
@@ -71,11 +72,24 @@ enum PosixThreadStatus {
 
 typedef struct __locale_struct *locale_t;
 
+// the kernel's robust futex list, see libc/intrin/pthread_mutex_robust.c
+struct RobustList {
+  struct RobustList *next;
+};
+
+struct RobustHead {
+  struct RobustList list;
+  long futex_offset;
+  struct RobustList *pending;
+};
+
 struct PosixThread {
   int pt_flags;            // 0x00: see PT_* constants
   atomic_int pt_canceled;  // 0x04: thread has bad beliefs
   _Atomic(enum PosixThreadStatus) pt_status;
   _Atomic(atomic_int *) pt_blocker;
+  bool pt_sigwait;  // windows: in sigtimedwait(), where an ignored signal
+                    // it asked for is kept rather than dropped
   atomic_int pt_refs;         // prevents decimation
   void *(*pt_start)(void *);  // creation callback
   void *pt_val;               // start param / return val
@@ -92,6 +106,12 @@ struct PosixThread {
   char pt_name[64];  // xnu: the kernel has no read-back for a name
   void *pt_buddy;    // parked host thread whose tcb we borrowed
   struct Dll pt_reap;
+  struct RobustHead pt_robust;
+  void *pt_robust_user;  // set_robust_list() head, read back by get
+  bool pt_nnp;           // prctl(PR_SET_NO_NEW_PRIVS), inherited by clone
+  uint64_t pt_selfpnd;   // signals tgkill() sent this thread, for SigPnd
+  uint64_t pt_io[4];     // read()/write() for /proc/<pid>/io: rchar wchar
+                         // syscr syscw
 };
 
 typedef void (*atfork_f)(void);
@@ -99,6 +119,7 @@ typedef void (*atfork_f)(void);
 extern struct Dll *_pthread_list;
 extern atomic_uint _pthread_count;
 extern struct PosixThread _pthread_static;
+extern _Atomic(uint64_t) _pthread_io_retired[4];
 extern _Atomic(pthread_key_dtor) _pthread_key_dtor[PTHREAD_KEYS_MAX];
 
 int _pthread_reschedule(struct PosixThread *) libcesque;

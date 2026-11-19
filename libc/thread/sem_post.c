@@ -25,6 +25,6 @@
  */
 int sem_post(sem_t *sem) {
   atomic_fetch_add(&sem->sem_value, 1);
-  cosmo_futex_wake(&sem->sem_value, 1, sem->sem_pshared);
+  cosmo_futex_wake(&sem->sem_value, 1, sem->sem_magic != SEM_MAGIC_UNNAMED);
   return 0;
 }

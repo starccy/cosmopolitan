@@ -22,18 +22,29 @@
 #include "libc/cosmo.h"
 #include "libc/dce.h"
 #include "libc/intrin/strace.h"
+#include "libc/calls/calls.h"
 #include "libc/nt/errors.h"
 #include "libc/nt/process.h"
 #include "libc/nt/runtime.h"
+#include "libc/nt/thread.h"
+#include "libc/nt/struct/groupaffinity.h"
 #include "libc/proc/proc.h"
 #include "libc/str/str.h"
 #include "libc/str/str.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/errno.h"
 
 static dontinline textwindows int sys_sched_getaffinity_nt(int pid, size_t size,
                                                            cpu_set_t *bitset) {
   int64_t handle;
   uint64_t SystemAffinityMask;
+  if (!pid || pid == gettid()) {
+    struct NtGroupAffinity ga;
+    if (!GetThreadGroupAffinity(GetCurrentThread(), &ga))
+      return __winerr();
+    bitset->__bits[0] = ga.Mask;
+    return 8;
+  }
   if (!(handle = __proc_handle(pid))) {
     return esrch();
   }
@@ -46,9 +57,19 @@ static dontinline textwindows int sys_sched_getaffinity_nt(int pid, size_t size,
   }
 }
 
-// XNU has no cpu masks, so a process may run anywhere
-static int sys_sched_getaffinity_xnu(cpu_set_t *bitset) {
+// xnu has no cpu masks: a process may run anywhere, unless this one
+// set a mask on itself, see sched_setaffinity.c
+
+static int sys_sched_getaffinity_xnu(int pid, cpu_set_t *bitset) {
   int n = cosmo_cpu_count();
+  if (pid && pid != getpid() && pid != gettid()) {
+    if (kill(pid, 0) == -1 && errno == ESRCH)
+      return esrch();
+    errno = 0;
+  } else if (__affinity_set_xnu) {
+    *bitset = __affinity_xnu;
+    return sizeof(*bitset);
+  }
   bzero(bitset, sizeof(*bitset));
   for (int i = 0; i < n && i < CPU_SETSIZE; ++i)
     CPU_SET(i, bitset);
@@ -71,7 +92,7 @@ static int sched_getaffinity_impl(int pid, size_t size, cpu_set_t *bitset) {
   if (IsWindows()) {
     rc = sys_sched_getaffinity_nt(pid, size, bitset);
   } else if (IsXnu()) {
-    rc = sys_sched_getaffinity_xnu(bitset);
+    rc = sys_sched_getaffinity_xnu(pid, bitset);
   } else if (IsFreebsd()) {
     if (!sys_sched_getaffinity_freebsd(CPU_LEVEL_WHICH, CPU_WHICH_PID, pid, 32,
                                        bitset)) {

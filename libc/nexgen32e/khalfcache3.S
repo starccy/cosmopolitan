@@ -31,9 +31,8 @@ kHalfCache3:
 	cmpl	$3,kCpuids(%rip)
 	jbe	3f
 	xor	%r8d,%r8d
-	mov	$4,%r8d
-1:	mov	%r8d,%eax
-	mov	%r8d,%ecx
+1:	mov	$4,%eax				// deterministic cache parameters
+	mov	%r8d,%ecx			// of cache number %r8d
 	push	%rbx
 	cpuid
 	mov	%ebx,%r9d

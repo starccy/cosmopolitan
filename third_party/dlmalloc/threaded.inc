@@ -34,9 +34,15 @@ static union {
 
 static unsigned g_assigned;
 static MLOCK_T g_gil;
+// heaps are shared by cpu from here on, see tmspace_acquire()
+static atomic_bool g_sharded;
 
 // tls stores a function pointer to one of these which avoid mispredicts
 static void *tmspace_get   (void) { return &g_heaps[cosmo_shard()].state; }
+
+// the getter a thread that never had a heap of its own uses, the shard
+// of the cpu it runs on; __bootstrap_tls() gives it to raw host threads
+tmspace_get_f const __tmspace_shared = &tmspace_get;
 static void *tmspace_get_0 (void) { return &g_heaps[ 0].state; }
 static void *tmspace_get_1 (void) { return &g_heaps[ 1].state; }
 static void *tmspace_get_2 (void) { return &g_heaps[ 2].state; }
@@ -122,14 +128,12 @@ tmspace_get_f tmspace_acquire(void) {
       }
     }
     RELEASE_LOCK(&g_gil);
-    if (switch_to_cpu_shard) {
-      // permanently transition malloc runtime to always use cpuid
-      // sharding once the process reaches 32 simultaneous threads
-      _pthread_lock();
-      for (struct Dll *e = dll_first(_pthread_list); e; e = dll_next(_pthread_list, e))
-        POSIXTHREAD_CONTAINER(e)->tib->tib_malloc = &tmspace_get;
-      _pthread_unlock();
-    }
+    // permanently transition malloc runtime to always use cpuid
+    // sharding once the process reaches 32 simultaneous threads. each
+    // thread moves over by itself the next time it allocates or frees,
+    // see tmspace_mine(), since its cache is its own to empty
+    if (switch_to_cpu_shard)
+      atomic_store_explicit(&g_sharded, true, memory_order_release);
   }
   return res;
 }
@@ -213,8 +217,10 @@ static void tcache_flush(struct Tcache *tc) {
 }
 
 void tmspace_release(tmspace_get_f getter) {
-  if (~g_assigned && getter != &tmspace_get) {
-    tcache_flush(tcache_of(getter()));
+  if (getter == &tmspace_get)
+    return;
+  tcache_flush(tcache_of(getter()));
+  if (~g_assigned) {
     mspace_trim(getter(), 0);
     ACQUIRE_LOCK(&g_gil);
     if (~g_assigned)
@@ -225,8 +231,22 @@ void tmspace_release(tmspace_get_f getter) {
   }
 }
 
+// the calling thread's heap getter. a thread that still has a heap of
+// its own after the process went over to sharing them gives what its
+// cache holds back and shares from here on
+static inline tmspace_get_f tmspace_mine(void) {
+  struct CosmoTib *tib = __get_tls();
+  tmspace_get_f getter = tib->tib_malloc;
+  if (getter != &tmspace_get &&
+      atomic_load_explicit(&g_sharded, memory_order_relaxed)) {
+    tcache_flush(tcache_of(getter()));
+    tib->tib_malloc = getter = &tmspace_get;
+  }
+  return getter;
+}
+
 static void dlfree_threaded(void *p) {
-  tmspace_get_f getter = __get_tls()->tib_malloc;
+  tmspace_get_f getter = tmspace_mine();
   if (p && getter != &tmspace_get) {
     mchunkptr c = mem2chunk(p);
     size_t cs = chunksize(c);
@@ -280,7 +300,7 @@ int dlmallopt(int param_number, int value) {
 
 static int dlmalloc_trim_threaded(size_t pad) {
   int got_some = 0;
-  tmspace_get_f getter = __get_tls()->tib_malloc;
+  tmspace_get_f getter = tmspace_mine();
   if (getter != &tmspace_get)
     tcache_flush(tcache_of(getter()));
   for (long i = 0; i < COSMO_SHARDS && g_heaps[i].state.magic; ++i)
@@ -306,6 +326,11 @@ static void threaded_malloc_visitor(void *start, void *end,
 static void dlmalloc_inspect_all_threaded(void handler(void *start, void *end,
                                                        size_t used_bytes, void *arg),
                                           void *arg) {
+  // what the caller's cache holds is free memory, which the walk would
+  // report as in use. other threads' caches are theirs to touch
+  tmspace_get_f getter = tmspace_mine();
+  if (getter != &tmspace_get)
+    tcache_flush(tcache_of(getter()));
   for (long i = 0; i < COSMO_SHARDS && g_heaps[i].state.magic; ++i) {
     struct ThreadedMallocVisitor tmv = {&g_heaps[i].state, handler, arg};
     mspace_inspect_all(&g_heaps[i].state, threaded_malloc_visitor, &tmv);
@@ -313,12 +338,12 @@ static void dlmalloc_inspect_all_threaded(void handler(void *start, void *end,
 }
 
 static inline mspace pick_heap(void) {
-  tmspace_get_f getter = __get_tls()->tib_malloc;
+  tmspace_get_f getter = tmspace_mine();
   return getter();
 }
 
 static void *dlmalloc_threaded(size_t n) {
-  tmspace_get_f getter = __get_tls()->tib_malloc;
+  tmspace_get_f getter = tmspace_mine();
   mspace heap = getter();
   if (getter != &tmspace_get && n < MAX_REQUEST) {
     struct Tcache *tc = tcache_of(heap);
@@ -349,7 +374,7 @@ static void *dlmalloc_threaded(size_t n) {
 static void *dlcalloc_threaded(size_t n, size_t z) {
   size_t m;
   if (!ckd_mul(&m, n, z) && m <= TCACHE_MEDIUM_MAX &&
-      __get_tls()->tib_malloc != &tmspace_get) {
+      tmspace_mine() != &tmspace_get) {
     void *p;
     if ((p = dlmalloc_threaded(m)))
       memset(p, 0, m);

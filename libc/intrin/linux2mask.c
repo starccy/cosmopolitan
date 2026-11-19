@@ -64,5 +64,13 @@ __privileged sigset_t __linux2mask(sigset_t m) {
   r |= ((m & (1ull << (SIGURG - 1))) >> (SIGURG - 1)) << (SIGURG_BSD - 1);
   r |= ((m & (1ull << (SIGSYS - 1))) >> (SIGSYS - 1)) << (SIGSYS_BSD - 1);
   r |= ((m & (1ull << (SIGTHR - 1))) >> (SIGTHR - 1)) << (SIGTHR_BSD - 1);
+  if (IsXnu()) {
+    // xnu has 31 signals. the realtime ones are ours, carried by its
+    // SIGIO, see rtsig-xnu.c, which the kernel holds back once all of
+    // them are blocked
+    r &= 0x7fffffff;
+    if ((m >> 32) == 0xffffffff)
+      r |= 1u << (23 - 1);
+  }
   return r;
 }

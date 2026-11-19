@@ -364,6 +364,8 @@ errno_t posix_spawn(int *pid, const char *path,
     if (!res) {
       if (pid)
         *pid = child;
+      if (IsXnu())
+        __kids_born_xnu(child);
       if (!IsLinux() && _weaken(__procfs_spawned))
         _weaken(__procfs_spawned)();
     } else {

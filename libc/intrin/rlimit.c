@@ -14,6 +14,7 @@
 // PERFORMANCE OF THIS SOFTWARE.
 
 #include "libc/intrin/rlimit.h"
+#include "libc/atomic.h"
 #include "libc/calls/struct/rlimit.h"
 #include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/calls/weirdtypes.h"
@@ -28,6 +29,9 @@
 #include "libc/nt/thread.h"
 #include "libc/nt/thunk/msabi.h"
 #include "libc/str/str.h"
+#include "libc/calls/sig.internal.h"
+#include "libc/intrin/weaken.h"
+#include "libc/sysv/consts/sicode.h"
 #include "libc/sysv/consts/sig.h"
 #include "libc/sysv/pib.h"
 #include "libc/thread/tls.h"
@@ -71,25 +75,32 @@ __msabi extern typeof(GetCurrentThread) *const __imp_GetCurrentThread;
 __msabi extern typeof(GetProcessTimes) *const __imp_GetProcessTimes;
 __msabi extern typeof(SleepEx) *const __imp_SleepEx;
 
+// the cpu time, in 100ns units, at which the next SIGXCPU is due: the
+// first one when the soft limit is reached, then one per cpu second
+static atomic_long __rlimit_cpu_next;
+
 textwindows dontinstrument static uint32_t __rlimit_worker(void *arg) {
   struct CosmoTib tls;
   __bootstrap_tls(&tls, __builtin_frame_address(0));
   STRACE("__rlimit_worker() started");
-  long next_sigxcpu_signal = 0;
-  for (long i = 0;; ++i) {
+  for (;;) {
     __imp_SleepEx(POLL_INTERVAL_MS, 0);
     struct NtFileTime birth, exit, k, u;
     if (__imp_GetProcessTimes(GetCurrentProcess(), &birth, &exit, &k, &u)) {
-      struct timespec cputime =
-          WindowsDurationToTimeSpec(ReadFileTime(k) + ReadFileTime(u));
+      long ticks = ReadFileTime(k) + ReadFileTime(u);
+      struct timespec cputime = WindowsDurationToTimeSpec(ticks);
       if (cputime.tv_sec >= ~__get_pib()->rlimit[RLIMIT_CPU].rlim_max) {
         STRACE("process exceeded cpu hard limit");
         TerminateThisProcess(SIGKILL);
       }
-      if (i >= next_sigxcpu_signal &&
+      if (ticks >= atomic_load(&__rlimit_cpu_next) &&
           cputime.tv_sec >= ~__get_pib()->rlimit[RLIMIT_CPU].rlim_cur) {
-        next_sigxcpu_signal = i + 1000 / POLL_INTERVAL_MS;
-        atomic_fetch_or(__get_pib()->sigpending, 1ull << (SIGXCPU - 1));
+        atomic_store(&__rlimit_cpu_next, ticks + 10000000);
+        // a thread that never makes a system call has to be interrupted
+        if (_weaken(__sig_generate))
+          _weaken(__sig_generate)(SIGXCPU, SI_KERNEL);
+        else
+          atomic_fetch_or(__get_pib()->sigpending, 1ull << (SIGXCPU - 1));
       }
     }
   }
@@ -116,16 +127,54 @@ textwindows static bool __rlimit_atoi(const char **str, rlim_t *res) {
 }
 
 // this is called after fork in child
+// setrlimit(RLIMIT_CPU) found the soft limit already used up; the signal
+// goes now, where the kernel's next tick would send it
+textwindows void __rlimit_cpu_exceeded(void) {
+  __rlimit_launch();
+  struct NtFileTime birth, exit, k, u;
+  if (!__imp_GetProcessTimes(GetCurrentProcess(), &birth, &exit, &k, &u))
+    return;
+  long ticks = ReadFileTime(k) + ReadFileTime(u);
+  struct timespec cputime = WindowsDurationToTimeSpec(ticks);
+  atomic_store(&__rlimit_cpu_next, 0);
+  if (cputime.tv_sec >= ~__get_pib()->rlimit[RLIMIT_CPU].rlim_cur) {
+    atomic_store(&__rlimit_cpu_next, ticks + 10000000);
+    if (_weaken(__sig_raise))
+      _weaken(__sig_raise)(SIGXCPU, SI_KERNEL);
+    else
+      atomic_fetch_or(__get_pib()->sigpending, 1ull << (SIGXCPU - 1));
+  }
+}
+
+// whether the watcher thread of this process exists
+static atomic_bool __rlimit_thread;
+
+// the table keeps bit-reflected values, so zero is RLIM_INFINITY
+static bool __rlimit_cpu_limited(void) {
+  return __get_pib()->rlimit[RLIMIT_CPU].rlim_cur ||
+         __get_pib()->rlimit[RLIMIT_CPU].rlim_max;
+}
+
+// starts the watcher thread once there is a cpu limit to watch
 textwindows void __rlimit_launch(void) {
+  if (!__rlimit_cpu_limited())
+    return;
+  if (atomic_exchange(&__rlimit_thread, true))
+    return;
   __imp_CreateThread(0, STACK_SIZE, __rlimit_worker, 0,
                      kNtStackSizeParamIsAReservation, 0);
+}
+
+// this is called after fork in the child, whose thread stayed behind
+textwindows void __rlimit_fork(void) {
+  atomic_store(&__rlimit_thread, false);
+  __rlimit_launch();
 }
 
 // this is called upon initialization of executed processes
 __attribute__((__constructor__(1))) textwindows void __rlimit_init(void) {
   if (!IsWindows())
     return;
-  __rlimit_launch();
   const char *str;
   if ((str = getenv("_COSMO_RLIMIT"))) {
     rlim_t *rlims = (rlim_t *)__get_pib()->rlimit;
@@ -133,6 +182,7 @@ __attribute__((__constructor__(1))) textwindows void __rlimit_init(void) {
       if (!__rlimit_atoi(&str, &rlims[i]))
         break;
   }
+  __rlimit_launch();
 }
 
 // this is called from execve()

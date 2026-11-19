@@ -48,7 +48,9 @@ COSMOPOLITAN_C_START_
 
 #define PTHREAD_MUTEX_INITIALIZER               {0, PTHREAD_MUTEX_DEFAULT}
 #define PTHREAD_NORMAL_MUTEX_INITIALIZER_NP     {0, PTHREAD_MUTEX_NORMAL}
-#define PTHREAD_SHARED_MUTEX_INITIALIZER_NP     {0, PTHREAD_PROCESS_SHARED}
+// the pshared bit of the lock word (lock.h), not PTHREAD_PROCESS_SHARED,
+// whose value is linux's 1 and would spell a private recursive mutex
+#define PTHREAD_SHARED_MUTEX_INITIALIZER_NP     {0, 1 << 2}
 #define PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP  {0, PTHREAD_MUTEX_RECURSIVE}
 #define PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP {0, PTHREAD_MUTEX_ERRORCHECK}
 
@@ -81,9 +83,6 @@ typedef struct pthread_mutex_s {
   _PTHREAD_ATOMIC(int) _futex;
   int _pid;
   void *_nsync[2];
-  int (*_lock)(struct pthread_mutex_s *);
-  int (*_unlock)(struct pthread_mutex_s *);
-  void *_extra;
 } pthread_mutex_t;
 
 typedef struct pthread_mutexattr_s {

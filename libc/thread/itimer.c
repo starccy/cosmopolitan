@@ -37,6 +37,10 @@
 #include "libc/sysv/consts/sicode.h"
 #include "libc/sysv/consts/sig.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/dce.h"
+#include "libc/fmt/itoa.h"
+#include "libc/nt/process.h"
+#include "libc/nt/runtime.h"
 #include "libc/thread/itimer.h"
 #include "libc/thread/posixthread.internal.h"
 #include "libc/thread/thread2.h"
@@ -101,9 +105,56 @@ textwindows intptr_t __itimer_worker_handle(void) {
   return __itimer.thread;
 }
 
+// writes _COSMO_ITIMER=<micros left>,<interval micros> for execve(), or
+// says there's no timer running
+textwindows bool __itimer_export(char *buf) {
+  struct itimerval it;
+  if (!(atomic_load(&__itimer.once) & 1))
+    return false;
+  __itimer_lock();
+  it.it_interval = __itimer.it.it_interval;
+  it.it_value = timeval_subz(__itimer.it.it_value, timeval_real());
+  bool armed = !timeval_iszero(__itimer.it.it_value);
+  __itimer_unlock();
+  if (!armed)
+    return false;
+  char *p = stpcpy(buf, "_COSMO_ITIMER=");
+  p = FormatUint64(p, timeval_tomicros(it.it_value) + 1);
+  *p++ = ',';
+  FormatUint64(p, timeval_tomicros(it.it_interval));
+  return true;
+}
+
+// a process execve()'d on windows keeps running the parent's timer
+__attribute__((__constructor__(50))) textwindows static void __itimer_inherit(
+    void) {
+  char16_t var[48];
+  if (!IsWindows())
+    return;
+  uint32_t n = GetEnvironmentVariable(u"_COSMO_ITIMER", var, 48);
+  if (!n || n >= 48)
+    return;
+  uint64_t value = 0, interval = 0;
+  char16_t *p = var;
+  for (; *p >= '0' && *p <= '9'; ++p)
+    value = value * 10 + (*p - '0');
+  if (*p++ != ',')
+    return;
+  for (; *p >= '0' && *p <= '9'; ++p)
+    interval = interval * 10 + (*p - '0');
+  if (!value)
+    return;
+  struct itimerval it;
+  it.it_value = timeval_frommicros(value);
+  it.it_interval = timeval_frommicros(interval);
+  sys_setitimer_nt(ITIMER_REAL, &it, 0);
+}
+
 textwindows int sys_setitimer_nt(int which, const struct itimerval *neu,
                                  struct itimerval *old) {
   struct itimerval config;
+  if (which == ITIMER_VIRTUAL || which == ITIMER_PROF)
+    return __itimer_cpu_nt(which, neu, old);
   cosmo_once(&__itimer.once, __itimer_setup);
   if (which != ITIMER_REAL || (neu && (!timeval_isvalid(neu->it_value) ||
                                        !timeval_isvalid(neu->it_interval))))

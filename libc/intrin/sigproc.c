@@ -307,19 +307,22 @@ textwindows void __sig_disown_process(void) {
   }
 }
 
-// Creates signal file of a process being forked, owned on its behalf.
+// Creates signal file of a process being started, owned on its behalf.
 //
-// A forked child is a valid target for kill() before it has got around to
+// A child is a valid target for kill() before it has got around to
 // owning its file. The returned handle keeps the file owned until then;
-// it is shared for deletion so the child can still remove the file.
-textwindows intptr_t __sig_guard_process(int pid) {
+// it is shared for deletion so the child can still remove the file. A
+// forked child's file is `fresh`, nothing has run under its pid yet. A
+// spawned program may be running already, so its file is left as it is.
+textwindows intptr_t __sig_guard_process(int pid, bool fresh) {
   intptr_t guard = 0;
   atomic_ulong *sigs =
       __sig_map(pid, kNtOpenAlways,
                 kNtFileShareRead | kNtFileShareWrite | kNtFileShareDelete,
                 &guard, 0);
   if (sigs) {
-    atomic_store_explicit(sigs, 0, memory_order_release);
+    if (fresh)
+      atomic_store_explicit(sigs, 0, memory_order_release);
     __imp_UnmapViewOfFile(sigs);
   }
   return guard;

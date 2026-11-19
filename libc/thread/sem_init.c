@@ -42,10 +42,8 @@ int sem_init(sem_t *sem, int pshared, unsigned value) {
   if (value > SEM_VALUE_MAX) {
     rc = einval();
   } else {
-    sem->sem_magic = SEM_MAGIC_UNNAMED;
+    sem->sem_magic = pshared ? SEM_MAGIC_SHARED : SEM_MAGIC_UNNAMED;
     atomic_store_explicit(&sem->sem_value, value, memory_order_relaxed);
-    sem->sem_pshared = !!pshared;
-    sem->sem_pid = getpid();
     sem->sem_waiters = 0;
     rc = 0;
   }

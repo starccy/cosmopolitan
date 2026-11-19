@@ -28,7 +28,9 @@
 #include "libc/macros.h"
 #include "libc/nexgen32e/rdtsc.h"
 #include "libc/runtime/internal.h"
+#include "libc/proc/execve.internal.h"
 #include "libc/runtime/runtime.h"
+#include "libc/str/str.h"
 #include "libc/runtime/stack.h"
 #include "libc/runtime/syslib.internal.h"
 #include "libc/sysv/consts/auxv.h"
@@ -49,6 +51,60 @@
 #if SYSDEBUG
 __static_yoink("kprintf_crash_ctor");
 #endif
+
+__static_yoink("__strip_cosmo_env");
+// sigaction.c keeps the blocked signals xnu would drop; linked in
+// whether or not sigaction() is called
+__static_yoink("__sig_hold_xnu");
+
+// the auxiliary vector with what linux always has added to it, when
+// the loader didn't: no interpreter, the platform, the clock tick, a
+// secure flag of 0, random bytes, the program's path, and no vdso
+static textstartup unsigned long *ExtendAuxv(unsigned long *auxv,
+                                             char **envp) {
+  static unsigned long more[2 * 64];
+  static unsigned char rnd[16];
+  unsigned long seen = 0;
+  size_t n = 0;
+  // the path a cosmo parent's execve() was given, which linux has as
+  // AT_EXECFN where the loader put its own; that one is kept for the
+  // next execve(), see execve-sysv.c
+  const char *execfn = 0;
+  for (char **e = envp; *e; ++e)
+    if ((*e)[0] == '_' && !strncmp(*e, "_EXECFN=", 8))
+      execfn = *e + 8;
+  for (unsigned long *p = auxv; p[0] && n < 2 * 56; p += 2) {
+    more[n++] = p[0];
+    more[n++] = p[1];
+    if (p[0] == 31 /* AT_EXECFN */ && execfn) {
+      __ape_loader_xnu = (const char *)p[1];
+      more[n - 1] = (unsigned long)execfn;
+    }
+    if (p[0] < 64)
+      seen |= 1ul << p[0];
+  }
+  __getrandom(rnd, sizeof rnd, 0);
+  unsigned long add[][2] = {
+      {7 /* AT_BASE */, 0},
+#ifdef __aarch64__
+      {15 /* AT_PLATFORM */, (unsigned long)"aarch64"},
+#else
+      {15 /* AT_PLATFORM */, (unsigned long)"x86_64"},
+#endif
+      {17 /* AT_CLKTCK */, 100},
+      {23 /* AT_SECURE */, 0},
+      {25 /* AT_RANDOM */, (unsigned long)rnd},
+      {31 /* AT_EXECFN */, (unsigned long)__program_executable_name},
+      {33 /* AT_SYSINFO_EHDR */, 0},
+  };
+  for (size_t i = 0; i < sizeof add / sizeof add[0]; i++)
+    if (!(seen & (1ul << add[i][0]))) {
+      more[n++] = add[i][0];
+      more[n++] = add[i][1];
+    }
+  more[n] = more[n + 1] = 0;
+  return more;
+}
 
 int main(int, char **, char **) __attribute__((__weak__));
 
@@ -190,6 +246,10 @@ wontreturn textstartup void cosmo(long *sp, struct Syslib *m1, char *exename,
   __init_program_executable_name();
 
   __enable_tls();
+
+  // entries linux always has that the xnu loader doesn't make
+  if (IsXnu())
+    auxv = __auxv = ExtendAuxv(auxv, envp);
 
   _init();
   // initialize program
