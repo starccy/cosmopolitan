@@ -7,6 +7,7 @@ COSMOPOLITAN_C_START_
 int sys_getitimer(int, struct itimerval *);
 int sys_setitimer(int, const struct itimerval *, struct itimerval *);
 int sys_setitimer_nt(int, const struct itimerval *, struct itimerval *);
+int __itimer_cpu_nt(int, const struct itimerval *, struct itimerval *);
 
 const char *_DescribeItimerval(char[90], int, const struct itimerval *);
 #define DescribeItimerval(rc, ts) _DescribeItimerval(alloca(90), rc, ts)

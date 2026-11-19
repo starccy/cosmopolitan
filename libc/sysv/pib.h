@@ -25,7 +25,10 @@ struct CosmoPib {
   int dwCreationFlags;
   int dwPriorityClass;
   int pgid;  // process group, carried through execve() as _COSMO_PGID
+  int nice;  // windows: what setpriority() set on the process, plus 100
+             // when set at all; win32 keeps only a band of it
   int sid;   // session, kept in the pgrp entry across execve()
+  int ctty;  // controlling terminal, see struct PgrpEntry::ctty
   intptr_t hStopEvent;
   intptr_t hStopChurn;
   intptr_t hPidHold;  // process whose win32 pid is ours, after execve()

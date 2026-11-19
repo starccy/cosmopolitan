@@ -5,6 +5,8 @@
 #include "libc/nt/struct/securityattributes.h"
 #include "libc/nt/thunk/msabi.h"
 COSMOPOLITAN_C_START_
+
+struct NtGroupAffinity;
 /*                            ░░░░
                        ▒▒▒░░░▒▒▒▒▒▒▒▓▓▓░
                       ▒▒▒▒░░░▒▒▒▒▒▒▓▓▓▓▓▓░
@@ -39,6 +41,8 @@ void ExitThread(uint32_t dwExitCode) wontreturn;
 int64_t GetCurrentThread(void);
 uint32_t GetCurrentThreadId(void);
 uint64_t SetThreadAffinityMask(int64_t hThread, uintptr_t dwThreadAffinityMask);
+bool32 GetThreadGroupAffinity(int64_t hThread,
+                              struct NtGroupAffinity *out_GroupAffinity);
 int64_t OpenThread(uint32_t dwDesiredAccess, bool32 bInheritHandle,
                    uint32_t dwThreadId);
 bool32 TerminateThread(int64_t hThread, uint32_t dwExitCode);

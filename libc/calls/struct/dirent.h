@@ -19,6 +19,8 @@ int closedir(DIR *) libcesque;
 int dirfd(DIR *) libcesque;
 long telldir(DIR *) libcesque;
 struct dirent *readdir(DIR *) libcesque;
+ssize_t getdents64(int, void *, size_t) libcesque;
+size_t __getdents_usable(const char *, size_t) libcesque;
 int readdir_r(DIR *, struct dirent *, struct dirent **) libcesque;
 void rewinddir(DIR *) libcesque;
 void seekdir(DIR *, long) libcesque;

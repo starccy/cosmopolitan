@@ -142,13 +142,13 @@ syscon	auxv	AT_EGID					14			14			14			14			0			14			2002			14
 syscon	auxv	AT_EXECFD				2			2			0			0			2			2			2			2			# file descriptor of program
 syscon	auxv	AT_NOTELF				10			10			0			0			10			10			0			10
 syscon	auxv	AT_OSRELDATE				0			0			0			0			18			0			0			0
-syscon	auxv	AT_PLATFORM				15			15			0			0			0			15			0			15			# address of string with hardware platform for rpath interpretation
-syscon	auxv	AT_CLKTCK				17			17			0			0			0			17			0			17
+syscon	auxv	AT_PLATFORM				15			15			0			15			0			15			0			15			# address of string with hardware platform for rpath interpretation
+syscon	auxv	AT_CLKTCK				17			17			0			17			0			17			0			17
 syscon	auxv	AT_DCACHEBSIZE				19			19			0			0			0			19			0			19
 syscon	auxv	AT_ICACHEBSIZE				20			20			0			0			0			20			0			20
 syscon	auxv	AT_UCACHEBSIZE				21			21			0			0			0			21			0			21
 syscon	auxv	AT_BASE_PLATFORM			24			24			0			0			0			24			0			24
-syscon	auxv	AT_SYSINFO_EHDR				33			33			0			0			0			33			0			33
+syscon	auxv	AT_SYSINFO_EHDR				33			33			0			33			0			33			0			33
 syscon	auxv	AT_STACKBASE				0			0			0			0			0			0			13			0
 syscon	auxv	AT_EXECPATH				31			31			31			31			15			31			2014			31			# FreeBSD name for AT_EXECFN
 syscon	auxv	AT_MINSIGSTKSZ				51			51			0			0			0			51			0			51			# FreeBSD name for AT_EXECFN
@@ -676,50 +676,6 @@ syscon	sf	SF_SYNC					0			0			0			0			4			0			0			0
 #	mount() flags
 #
 #	group	name					GNU/Systemd		GNU/Systemd (Aarch64)	XNU's Not UNIX!		MacOS (Arm64)		FreeBSD			OpenBSD			NetBSD			The New Technology	Commentary
-syscon	mount	MS_RDONLY				0x00000001		0x00000001		0x00000001		0x00000001		0x00000001		0x00000001		0x00000001		0x00000001		# consensus; MNT_RDONLY on bsd; faked nt
-syscon	mount	MNT_RDONLY				0x00000001		0x00000001		0x00000001		0x00000001		0x00000001		0x00000001		0x00000001		0x00000001		# consensus; MS_RDONLY on linux; faked nt
-syscon	mount	MS_NOSUID				0x00000002		0x00000002		0x00000008		0x00000008		0x00000008		0x00000008		0x00000008		0x00000001		# don't honor S_ISUID bit; bsd consensus; MNT_NOSUID on bsd; faked nt
-syscon	mount	MNT_NOSUID				0			0			0x00000008		0x00000008		0x00000008		0x00000008		0x00000008		0x00000001		# don't honor S_ISUID bit; bsd consensus; appears incorrectly defined in linux headers; MS_NOSUID on linux; faked nt
-syscon	mount	MS_NODEV				0x00000004		0x00000004		0x00000010		0x00000010		0x00000010		0x00000010		0x00000010		0x00000004		# disallow special files; bsd consensus; MNT_NODEV on bsd; faked nt
-syscon	mount	MNT_NODEV				0x00000004		0x00000004		0x00000010		0x00000010		0x00000010		0x00000010		0x00000010		0x00000004		# disallow special files; bsd consensus; MS_NODEV on linux; faked nt
-syscon	mount	MS_NOEXEC				0x00000008		0x00000008		0x00000004		0x00000004		0x00000004		0x00000004		0x00000004		0x00000008		# disallow program execution; bsd consensus; MNT_NOEXEC on bsd; faked nt
-syscon	mount	MNT_NOEXEC				0x00000008		0x00000008		0x00000004		0x00000004		0x00000004		0x00000004		0x00000004		0x00000008		# disallow program execution; bsd consensus; MS_NOEXEC on linux; faked nt
-syscon	mount	MS_SYNCHRONOUS				0x00000010		0x00000010		0x00000002		0x00000002		0x00000002		0x00000002		0x00000002		0x00000010		# bsd consensus; MNT_SYNCHRONOUS on bsd; faked nt
-syscon	mount	MNT_SYNCHRONOUS				0x00000010		0x00000010		0x00000002		0x00000002		0x00000002		0x00000002		0x00000002		0x00000010		# bsd consensus; MS_SYNCHRONOUS on linux; faked nt
-syscon	mount	MS_REMOUNT				0x00000020		0x00000020		0x00010000		0x00010000		0x00010000		0x00010000		0x00010000		0x00000020		# tune existing mounting; bsd consensus; MNT_UPDATE on bsd; faked nt
-syscon	mount	MNT_UPDATE				0x00000020		0x00000020		0x00010000		0x00010000		0x00010000		0x00010000		0x00010000		0x00000020		# tune existing mounting; bsd consensus; MS_REMOUNT on linux; faked nt
-syscon	mount	MS_MANDLOCK				0x00000040		0x00000040		0			0			0			0			0			0			#
-syscon	mount	MS_DIRSYNC				0x00000080		0x00000080		0			0			0			0			0			0			#
-syscon	mount	MS_NOATIME				0x00000400		0x00000400		0x10000000		0x10000000		0x10000000		0x00008000		0x04000000		0x00000400		# do not update access times; MNT_NOATIME on bsd
-syscon	mount	MNT_NOATIME				0x00000400		0x00000400		0x10000000		0x10000000		0x10000000		0x00008000		0x04000000		0x00000400		# do not update access times; MS_NOATIME on linux
-syscon	mount	MS_NODIRATIME				0x00000800		0x00000800		0			0			0			0			0			0			#
-syscon	mount	MS_BIND					0x00001000		0x00001000		0			0			0			0			0			0			#
-syscon	mount	MS_MOVE					0x00002000		0x00002000		0			0			0			0			0			0			#
-syscon	mount	MS_REC					0x00004000		0x00004000		0			0			0			0			0			0			#
-syscon	mount	MS_SILENT				0x00008000		0x00008000		0			0			0			0			0			0			#
-syscon	mount	MS_POSIXACL				0x00010000		0x00010000		0			0			0			0			0			0			#
-syscon	mount	MS_UNBINDABLE				0x00020000		0x00020000		0			0			0			0			0			0			#
-syscon	mount	MS_PRIVATE				0x00040000		0x00040000		0			0			0			0			0			0			#
-syscon	mount	MS_SLAVE				0x00080000		0x00080000		0			0			0			0			0			0			#
-syscon	mount	MS_SHARED				0x00100000		0x00100000		0			0			0			0			0			0			#
-syscon	mount	MS_RELATIME				0x00200000		0x00200000		0			0			0			0			0x00020000		0			# MNT_RELATIME on bsd
-syscon	mount	MNT_RELATIME				0x00200000		0x00200000		0			0			0			0			0x00020000		0			# MS_RELATIME on linux
-syscon	mount	MS_KERNMOUNT				0x00400000		0x00400000		0			0			0			0			0			0			#
-syscon	mount	MS_I_VERSION				0x00800000		0x00800000		0			0			0			0			0			0			#
-syscon	mount	MS_STRICTATIME				0x01000000		0x01000000		0x80000000		0x80000000		0			0			0			0			# enable strict update of file access time; MNT_STRICTATIME on bsd
-syscon	mount	MNT_STRICTATIME				0x01000000		0x01000000		0x80000000		0x80000000		0			0			0			0			# enable strict update of file access time; MS_STRICTATIME on linux
-syscon	mount	MS_LAZYTIME				0x02000000		0x02000000		0			0			0			0			0			0			#
-syscon	mount	MS_ACTIVE				0x40000000		0x40000000		0			0			0			0			0			0			#
-syscon	mount	MS_NOUSER				0x80000000		0x80000000		0			0			0			0			0			0			#
-syscon	mount	MS_RMT_MASK				0x02800051		0x02800051		0			0			0			0			0			0			#
-syscon	mount	MS_MGC_VAL				0xc0ed0000		0xc0ed0000		0			0			0			0			0			0			# Linux 2.3
-syscon	mount	MS_MGC_MSK				0xffff0000		0xffff0000		0			0			0			0			0			0			# Linux 2.3
-syscon	mount	MNT_ASYNC				0			0			0x00000040		0x00000040		0x00000040		0x00000040		0x00000040		0			# file system written asynchronously; bsd consensus
-syscon	mount	MNT_RELOAD				0			0			0x00040000		0x00040000		0x00040000		0x00040000		0x00040000		0			# reload filesystem data; bsd consensus
-syscon	mount	MNT_SUIDDIR				0			0			0			0			0x00100000		0			0			0			# special suid dir handling
-syscon	mount	MNT_NOCLUSTERR				0			0			0			0			0x40000000		0			0			0			# disable cluster read
-syscon	mount	MNT_NOCLUSTERW				0			0			0			0			0x80000000		0			0			0			# disable cluster write
-syscon	mount	MNT_SNAPSHOT				0			0			0x40000000		0x40000000		0x01000000		0			0			0			# confusing
 
 #	limits
 #
@@ -1018,20 +974,20 @@ syscon	iff	IFF_SLAVE				0x0800			0x0800			0			0			0			0			0			0
 syscon	sock	SOCK_CLOEXEC				0x080000		0x080000		0x080000		0x080000		0x10000000		0x8000			0x10000000		0x00080000		# faked xnu & faked nt to be some as O_CLOEXEC
 syscon	sock	SOCK_NONBLOCK				0x0800			0x0800			0x0800			0x0800			0x20000000		0x4000			0x20000000		0x00000800		# faked xnu & faked nt to be same as O_NONBLOC and socket() will ioctl(FIONBIO=1)
 
-syscon	shm	SHM_R					0x0100			0x0100			0x0100			0x0100			0x0100			0x0100			0x0100			0			# unix consensus
-syscon	shm	SHM_RDONLY				0x1000			0x1000			0x1000			0x1000			0x1000			0x1000			0x1000			0			# unix consensus
-syscon	shm	SHM_RND					0x2000			0x2000			0x2000			0x2000			0x2000			0x2000			0x2000			0			# unix consensus
-syscon	shm	SHM_W					0x80			0x80			0x80			0x80			0x80			0x80			0x80			0			# unix consensus
-syscon	shm	SHM_LOCK				11			11			0			0			11			3			3			0
-syscon	shm	SHM_UNLOCK				12			12			0			0			12			4			4			0
-syscon	shm	SHM_INFO				14			14			0			0			14			0			0			0
-syscon	shm	SHM_STAT				13			13			0			0			13			0			0			0
-syscon	shm	SHM_DEST				0x0200			0x0200			0			0			0			0			0			0
-syscon	shm	SHM_EXEC				0x8000			0x8000			0			0			0			0			0			0
-syscon	shm	SHM_HUGETLB				0x0800			0x0800			0			0			0			0			0			0
-syscon	shm	SHM_LOCKED				0x0400			0x0400			0			0			0			0			0			0
+syscon	shm	SHM_R					0x0100			0x0100			0x0100			0x0100			0x0100			0x0100			0x0100			0x0100			# unix consensus
+syscon	shm	SHM_RDONLY				0x1000			0x1000			0x1000			0x1000			0x1000			0x1000			0x1000			0x1000			# unix consensus
+syscon	shm	SHM_RND					0x2000			0x2000			0x2000			0x2000			0x2000			0x2000			0x2000			0x2000			# unix consensus
+syscon	shm	SHM_W					0x80			0x80			0x80			0x80			0x80			0x80			0x80			0x80			# unix consensus
+syscon	shm	SHM_LOCK				11			11			11			11			11			11			11			11			# linux's, the only host with the call; xnu's layer answers them
+syscon	shm	SHM_UNLOCK				12			12			12			12			12			12			12			12			# linux's, the only host with the call; xnu's layer answers them
+syscon	shm	SHM_INFO				14			14			14			14			14			14			14			14			# linux's, the only host with the call; xnu's layer answers them
+syscon	shm	SHM_STAT				13			13			13			13			13			13			13			13			# linux's, the only host with the call; xnu's layer answers them
+syscon	shm	SHM_DEST				0x0200			0x0200			0x0200			0x0200			0x0200			0x0200			0x0200			0x0200			# linux's, the only host with the call; xnu's layer answers them
+syscon	shm	SHM_EXEC				0x8000			0x8000			0x8000			0x8000			0x8000			0x8000			0x8000			0x8000			# linux's, the only host with the call; xnu's layer answers them
+syscon	shm	SHM_HUGETLB				0x0800			0x0800			0x0800			0x0800			0x0800			0x0800			0x0800			0x0800			# linux's, the only host with the call; xnu's layer answers them
+syscon	shm	SHM_LOCKED				0x0400			0x0400			0x0400			0x0400			0x0400			0x0400			0x0400			0x0400			# linux's, the only host with the call; xnu's layer answers them
 syscon	shm	SHM_NORESERVE				0x1000			0x1000			0			0			0			0			0			0
-syscon	shm	SHM_REMAP				0x4000			0x4000			0			0			0			0			0			0
+syscon	shm	SHM_REMAP				0x4000			0x4000			0			0			0			0			0			0x4000
 syscon	shm	SHM_ANON				0			0			0			0			1			0			0			0
 
 syscon	misc	SHUT_RD					0			0			0			0			0			0			0			0			# consensus (SD_RECEIVE)

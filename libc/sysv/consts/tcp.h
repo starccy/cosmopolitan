@@ -31,6 +31,7 @@
 #define TCP_SAVED_SYN            28
 #define TCP_FASTOPEN_CONNECT     30
 #define TCP_ULP                  31
+#define TCP_INQ                  36
 #define TCP_MD5SIG_MAXKEYLEN     80
 
 #endif /* COSMOPOLITAN_LIBC_SYSV_CONSTS_TCP_H_ */

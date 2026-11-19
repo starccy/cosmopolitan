@@ -1,6 +1,6 @@
 #ifndef COSMOPOLITAN_LIBC_SYSV_CONSTS_CLONE_H_
 #define COSMOPOLITAN_LIBC_SYSV_CONSTS_CLONE_H_
-#ifdef _COSMO_SOURCE
+#if defined(_COSMO_SOURCE) || defined(_GNU_SOURCE)
 
 #define CSIGNAL              0x000000ff
 #define CLONE_VM             0x00000100

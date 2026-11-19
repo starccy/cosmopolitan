@@ -12,4 +12,9 @@
 #define SOL_RAW    255
 #define SOL_ALG    279
 
+
+#ifndef SOL_NETLINK
+#define SOL_NETLINK 270
+#endif
+
 #endif /* COSMOPOLITAN_LIBC_SYSV_CONSTS_SOL_H_ */

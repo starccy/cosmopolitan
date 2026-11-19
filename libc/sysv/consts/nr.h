@@ -2,6 +2,8 @@
 #define COSMOPOLITAN_LIBC_SYSV_CONSTS_NR_H_
 #ifdef _COSMO_SOURCE
 #if !(__ASSEMBLER__ + __LINKER__ + 0)
+/* <sys/syscall.h> has these names as macros holding linux's numbers */
+#ifndef COSMOPOLITAN_LIBC_ISYSTEM_SYS_SYSCALL_H_
 COSMOPOLITAN_C_START_
 
 extern const int __NR_exit;
@@ -337,6 +339,7 @@ extern const int __NR_msyscall;
 extern const int __NR_ktrace;
 
 COSMOPOLITAN_C_END_
+#endif /* COSMOPOLITAN_LIBC_ISYSTEM_SYS_SYSCALL_H_ */
 #endif /* !(__ASSEMBLER__ + __LINKER__ + 0) */
 #endif /* _COSMO_SOURCE */
 #endif /* COSMOPOLITAN_LIBC_SYSV_CONSTS_NR_H_ */

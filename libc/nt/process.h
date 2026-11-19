@@ -76,6 +76,13 @@ bool32 GetProcessMemoryInfo(
     int64_t hProcess, struct NtProcessMemoryCountersEx *out_ppsmemCounters,
     uint32_t cb);
 
+int64_t CreateJobObject(const struct NtSecurityAttributes *opt_lpJobAttributes,
+                        const char16_t *opt_lpName);
+bool32 AssignProcessToJobObject(int64_t hJob, int64_t hProcess);
+bool32 SetInformationJobObject(int64_t hJob, int JobObjectInformationClass,
+                               const void *lpJobObjectInformation,
+                               uint32_t cbJobObjectInformationLength);
+
 int64_t CreateToolhelp32Snapshot(uint32_t dwFlags, uint32_t th32ProcessID);
 bool32 Process32First(int64_t hSnapshot, struct NtProcessEntry32 *in_out_lppe);
 bool32 Process32Next(int64_t hSnapshot, struct NtProcessEntry32 *out_lppe);

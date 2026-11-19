@@ -70,13 +70,15 @@
 
 typedef uint32_t NtStatus;
 
-#define NtSuccess(s)      ((NtStatus)(s) >= 0)
+#define NtSuccess(s)      ((int32_t)(s) >= 0)
 #define NtInformation(s)  (NtSeverity(s) == 1)
 #define NtWarning(s)      (NtSeverity(s) == 2)
 #define NtError(s)        (NtSeverity(s) == 3)
 #define NtCode(s)         ((NtStatus)(s) & 0xffff)
 #define NtSeverity(s)     ((NtStatus)(s) >> 30)
 #define NtFacility(s)     (((NtStatus)(s) >> 16) & 0xfff)
+#define kNtStatusDeletePending            0xC0000056u
+
 #define NtFacilityCode(s) ((NtStatus)(s) & 0x0FFFFFFF)
 
 #endif /* !(__ASSEMBLER__ + __LINKER__ + 0) */

@@ -1,6 +1,8 @@
 #ifndef _ELF_H
 #define _ELF_H
 #include "libc/elf/def.h"
+#include "libc/sysv/consts/auxv.h"
+#include "libc/elf/elf32.h"
 #include "libc/elf/scalar.h"
 #include "libc/elf/struct/auxv.h"
 #include "libc/elf/struct/chdr.h"

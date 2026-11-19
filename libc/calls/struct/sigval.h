@@ -6,6 +6,7 @@ union sigval {
   int32_t sival_int;
   void *sival_ptr;
 };
+typedef union sigval sigval_t;
 
 int sigqueue(int, int, const union sigval);
 

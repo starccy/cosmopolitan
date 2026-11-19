@@ -1,0 +1,4 @@
+#ifndef COSMOPOLITAN_LIBC_ISYSTEM_SYS_KLOG_H_
+#define COSMOPOLITAN_LIBC_ISYSTEM_SYS_KLOG_H_
+#include "libc/calls/sysvipc.h"
+#endif /* COSMOPOLITAN_LIBC_ISYSTEM_SYS_KLOG_H_ */

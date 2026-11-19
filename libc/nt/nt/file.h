@@ -72,6 +72,10 @@ NtStatus NtQueryInformationFile(int64_t FileHandle,
                                 uint32_t FileInformationLength,
                                 uint32_t FileInformationClass);
 
+NtStatus NtSetEaFile(int64_t FileHandle,
+                     struct NtIoStatusBlock *out_IoStatusBlock, void *Buffer,
+                     uint32_t Length);
+
 NtStatus NtSetInformationFile(int64_t FileHandle,
                               struct NtIoStatusBlock *out_IoStatusBlock,
                               void *FileInformation,

@@ -114,6 +114,44 @@
 #define ERFKILL         132 /* Operation not possible due to RF-kill */
 #define EHWPOISON       133 /* Memory page has hardware error */
 
+#define ECHRNG          44  /* Channel number out of range */
+#define EL2NSYNC        45  /* Level 2 not synchronized */
+#define EL3HLT          46  /* Level 3 halted */
+#define EL3RST          47  /* Level 3 reset */
+#define ELNRNG          48  /* Link number out of range */
+#define EUNATCH         49  /* Protocol driver not attached */
+#define ENOCSI          50  /* No CSI structure available */
+#define EL2HLT          51  /* Level 2 halted */
+#define EBADE           52  /* Invalid exchange */
+#define EBADR           53  /* Invalid request descriptor */
+#define EXFULL          54  /* Exchange full */
+#define ENOANO          55  /* No anode */
+#define EBADRQC         56  /* Invalid request code */
+#define EBADSLT         57  /* Invalid slot */
+#define EBFONT          59  /* Bad font file format */
+#define ENOPKG          65  /* Package not installed */
+#define EADV            68  /* Advertise error */
+#define ESRMNT          69  /* Srmount error */
+#define ECOMM           70  /* Communication error on send */
+#define EDOTDOT         73  /* RFS specific error */
+#define ENOTUNIQ        76  /* Name not unique on network */
+#define EREMCHG         78  /* Remote address changed */
+#define ELIBACC         79  /* Can not access a needed shared library */
+#define ELIBBAD         80  /* Accessing a corrupted shared library */
+#define ELIBSCN         81  /* .lib section in a.out corrupted */
+#define ELIBMAX         82  /* Attempting to link in too many shared libraries */
+#define ELIBEXEC        83  /* Cannot exec a shared library directly */
+#define ESTRPIPE        86  /* Streams pipe error */
+#define EUCLEAN         117 /* Structure needs cleaning */
+#define ENOTNAM         118 /* Not a XENIX named type file */
+#define ENAVAIL         119 /* No XENIX semaphores available */
+#define EISNAM          120 /* Is a named type file */
+#define EREMOTEIO       121 /* Remote I/O error */
+#define ENOKEY          126 /* Required key not available */
+#define EKEYEXPIRED     127 /* Key has expired */
+#define EKEYREVOKED     128 /* Key has been revoked */
+#define EKEYREJECTED    129 /* Key was rejected by service */
+
 #define EWOULDBLOCK EAGAIN
 #define EOPNOTSUPP  ENOTSUP
 
