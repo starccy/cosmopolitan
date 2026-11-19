@@ -14,6 +14,7 @@
 #include "libc/serialize.h"
 #include "libc/str/str.h"
 #include "libc/nt/struct/context.h"
+#include "libc/nt/struct/ntexceptionrecord.h"
 #include "libc/thread/tls.h"
 
 // Windows unwinds a stack by asking each module for the table of its
@@ -162,6 +163,43 @@ static struct {
 
 static bool __ntunwind_trace;
 
+// the main thread runs on a stack of ours, started by __stack_call(),
+// below which there's nothing windows can walk to: the frame its own
+// threads start in, whose handler asks the unhandled exception filter,
+// is on the stack we left. so __stack_call()'s frame is given a handler
+// that stands in for it. only a search gets an answer; an unwind has
+// someone to go to
+extern char __stack_call[];
+#define STACK_CALL_SIZE 0x1c
+void __nt_unhandled_report(uint32_t, const void *) __attribute__((__weak__));
+
+static __msabi int ntunwind_base_handler(struct NtExceptionRecord *rec,
+                                         void *frame, void *ctx, void *disp) {
+  if (!(rec->ExceptionFlags & 6) && __nt_unhandled_report)  // not unwinding
+    __nt_unhandled_report(rec->ExceptionCode, rec->ExceptionAddress);
+  return 1;  // ExceptionContinueSearch
+}
+
+static struct {
+  uint32_t rf[3];
+  uint8_t info[4];
+  uint32_t handler;
+  uint32_t data;
+} base_entry;
+
+static void *ntunwind_base(uint64_t pc) {
+  uint64_t base = (uintptr_t)__executable_start;
+  if (pc - 1 < (uintptr_t)__stack_call ||
+      pc - 1 >= (uintptr_t)__stack_call + STACK_CALL_SIZE)
+    return 0;
+  base_entry.rf[0] = (uintptr_t)__stack_call - base;
+  base_entry.rf[1] = (uintptr_t)__stack_call + STACK_CALL_SIZE - base;
+  base_entry.rf[2] = (uintptr_t)base_entry.info - base;
+  base_entry.info[0] = 1 | 1 << 3;  // version 1, UNW_FLAG_EHANDLER
+  base_entry.handler = (uintptr_t)ntunwind_base_handler - base;
+  return base_entry.rf;
+}
+
 static void *ntunwind_image(uint64_t pc, void *ctx) {
   struct UnwFrame f;
   int r;
@@ -171,7 +209,7 @@ static void *ntunwind_image(uint64_t pc, void *ctx) {
   if ((r = _weaken(__unw_frame_info)(pc - 1, &f)) <= 0) {
     if (__ntunwind_trace)
       kprintf("ntunwind %p: no frame info (%d)\n", pc, r);
-    return 0;
+    return ntunwind_base(pc);
   }
   unsigned i = atomic_fetch_add_explicit(&image_ring.next, 1,
                                          memory_order_relaxed) %

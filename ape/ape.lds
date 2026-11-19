@@ -374,13 +374,21 @@ SECTIONS {
     KEEP(*(.fstls))
     /* the linker puts %fs at the end rounded up to the segment's */
     /* alignment, and the runtime puts it at _tls_size past the start */
-    . = ALIGN(TLS_ALIGNMENT);
+    . = ALIGN(MAX(TLS_ALIGNMENT, MAX(ALIGNOF(.tdata), ALIGNOF(.tbss))));
     /* the %fs register is based on this location */
     _tbss_end = .;
   } :Tls
 
   .tdatapad . : {
     KEEP(*(.ape.pad.rodata))
+  } :Rom
+
+/* ld writes the search table relative to the start of its output */
+/* section, so .eh_frame_hdr can't be folded into .rodata */
+  .eh_frame_hdr . : {
+    __eh_frame_hdr_start_actual = .;
+    KEEP(*(.eh_frame_hdr))
+    __eh_frame_hdr_end_actual = .;
   } :Rom
 /*END: Read Only Data */
 
@@ -791,8 +799,9 @@ ASSERT(IS2POW(ape_stack_memsz),
 ASSERT(ape_stack_vaddr % ape_stack_memsz == 0,
        "ape_stack_vaddr must have ape_stack_memsz alignment; try using STATIC_STACK_ADDR(0x700000040000 & -ape_stack_memsz);");
 
-ASSERT(ALIGNOF(.tdata) <= TLS_ALIGNMENT && ALIGNOF(.tbss) <= TLS_ALIGNMENT,
-       "_Thread_local _Alignof can't exceed TLS_ALIGNMENT");
+/* .tdata starts on a page, so that's as far as the tls block can be aligned */
+ASSERT(_tls_align <= CONSTANT(COMMONPAGESIZE),
+       "_Thread_local _Alignof can't exceed the page size");
 
 ASSERT(DEFINED(main), "main() function not defined");
 

@@ -393,8 +393,8 @@ fi
 PLATFORM="-D__COSMOPOLITAN__ -D__COSMOCC__ -D__FATCOSMOCC__"
 PREDEF="-include libc/integral/normalize.inc"
 CPPFLAGS="-fno-pie -nostdinc -isystem $BIN/../include"
-CFLAGS="$FPORTCOSMO -fno-semantic-interposition"
-LDFLAGS="-static -nostdlib -no-pie -fuse-ld=bfd -Wl,-z,noexecstack -Wl,-z,norelro -Wl,--gc-sections"
+CFLAGS="$FPORTCOSMO -fno-semantic-interposition -fstack-clash-protection"
+LDFLAGS="-static -nostdlib -no-pie -fuse-ld=bfd -Wl,-z,noexecstack -Wl,-z,norelro -Wl,--gc-sections -Wl,--eh-frame-hdr"
 PRECIOUS="-fno-omit-frame-pointer"
 
 # these features screw with backtraces so avoid them

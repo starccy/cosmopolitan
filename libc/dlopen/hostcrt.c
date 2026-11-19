@@ -601,6 +601,8 @@ static void crt_syncio(struct Fds *fds, struct Fd *f) {
   if (cur)
     __cursor_lock(cur);
   SetFilePointerEx(h, cur ? cur->shared->pointer : 0, 0, kNtFileBegin);
+  if (cur)
+    cur->shared->cursorio = 0;
   for (unsigned i = 0; i < fds->n; ++i) {
     struct Fd *g = fds->p + i;
     int64_t mine = h;

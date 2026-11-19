@@ -2076,10 +2076,10 @@ int main(int argc, char *argv[]) {
       p = EncodeWordAsPrintf(p, in->elf->e_entry, 8);
       in->printf_phoff = p;
       p = stpcpy(p, "\\000\\000\\000\\000\\0\\0\\0\\0");
-      p = stpcpy(p, "\\0\\0\\0\\0\\0\\0\\0\\0"  // 28: e_shoff
-                    "\\0\\0\\0\\0"              // 30: e_flags
-                    "\\100\\0"                  // 34: e_ehsize
-                    "\\70\\0");                 // 36: e_phentsize
+      p = stpcpy(p, "\\0\\0\\0\\0\\0\\0\\0\\0");  // 28: e_shoff
+      p = EncodeWordAsPrintf(p, in->elf->e_flags, 4);     // 30: e_flags
+      p = stpcpy(p, "\\100\\0"                           // 34: e_ehsize
+                    "\\70\\0");                          // 36: e_phentsize
       in->printf_phnum = p;
       p = stpcpy(p, "\\000\\000"  // 38: e_phnum
                     "\\0\\0"      // 3a: e_shentsize

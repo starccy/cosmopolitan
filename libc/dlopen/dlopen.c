@@ -43,6 +43,7 @@
 #include "libc/errno.h"
 #include "libc/fmt/itoa.h"
 #include "libc/intrin/atomic.h"
+#include "libc/intrin/weaken.h"
 #include "libc/intrin/fds.h"
 #include "libc/intrin/hostlibc.h"
 #include "libc/intrin/kprintf.h"
@@ -784,6 +785,43 @@ void *cosmo_dlhostcall(void *func, int nargs) {
 #endif
 }
 
+// writes the helper's source to src unless the file already holds it
+// returns 1 when it did, 0 after writing it, -1 on failure
+static int foreign_source(const char *src, bool may_be_same) {
+  int fd, rc = -1;
+  char *text, *have, tmp[PATH_MAX];
+  if (!(text = malloc(kHelperSourceSize * 2 + 1)))
+    return -1;
+  have = text + kHelperSourceSize;
+  if (__inflate(text, kHelperSourceSize, kHelperSource, sizeof(kHelperSource)))
+    goto Done;
+  if (may_be_same && (fd = open(src, O_RDONLY | O_CLOEXEC)) != -1) {
+    ssize_t got = pread(fd, have, kHelperSourceSize + 1, 0);
+    close(fd);
+    if (got == kHelperSourceSize && !memcmp(have, text, kHelperSourceSize)) {
+      rc = 1;
+      goto Done;
+    }
+  }
+  strlcpy(tmp, src, PATH_MAX);
+  strlcat(tmp, ".XXXXXX", PATH_MAX);
+  if ((fd = mkostemp(tmp, O_CLOEXEC)) == -1)
+    goto Done;
+  if (write(fd, text, kHelperSourceSize) != kHelperSourceSize) {
+    close(fd);
+    unlink(tmp);
+    goto Done;
+  }
+  if (close(fd) || rename(tmp, src)) {
+    unlink(tmp);
+    goto Done;
+  }
+  rc = 0;
+Done:
+  free(text);
+  return rc;
+}
+
 dontinline static bool foreign_compile(char exe[hasatleast PATH_MAX]) {
 
   // construct path
@@ -810,48 +848,22 @@ dontinline static bool foreign_compile(char exe[hasatleast PATH_MAX]) {
       __builtin_unreachable();
   }
 
-  // skip build if helper has same source code
-  int fd;
+  // skip build if helper has same source code, else write it out
   char src[PATH_MAX];
   strlcpy(src, exe, PATH_MAX);
   strlcat(src, ".c", PATH_MAX);
-  if (helper_exe_exists) {
-    char *sauce;
-    if ((sauce = malloc(sizeof(kHelperSource)))) {
-      bool same = false;
-      if ((fd = open(src, O_RDONLY | O_CLOEXEC)) != -1) {
-        ssize_t got = pread(fd, sauce, sizeof(kHelperSource), 0);
-        close(fd);
-        same = got == sizeof(kHelperSource) - 1 &&
-               !memcmp(sauce, kHelperSource, sizeof(kHelperSource) - 1);
-      }
-      free(sauce);
-      if (same)
-        return true;
-    }
-  }
-
-  // create source file
-  char tmp[PATH_MAX];
-  strlcpy(tmp, src, PATH_MAX);
-  strlcat(tmp, ".XXXXXX", PATH_MAX);
-  if ((fd = mkostemp(tmp, O_CLOEXEC)) == -1)
-    return false;
-  if (write(fd, kHelperSource, sizeof(kHelperSource) - 1) != sizeof(kHelperSource) - 1) {
-    close(fd);
-    unlink(tmp);
-    return false;
-  }
-  if (close(fd)) {
-    unlink(tmp);
-    return false;
-  }
-  if (rename(tmp, src)) {
-    unlink(tmp);
-    return false;
+  switch (foreign_source(src, helper_exe_exists)) {
+    case -1:
+      return false;
+    case 1:
+      return true;
+    default:
+      break;
   }
 
   // create executable
+  int fd;
+  char tmp[PATH_MAX];
   strlcpy(tmp, exe, PATH_MAX);
   strlcat(tmp, ".XXXXXX", PATH_MAX);
   if ((fd = mkostemp(tmp, O_CLOEXEC)) == -1)
@@ -898,28 +910,36 @@ dontinline static bool foreign_compile(char exe[hasatleast PATH_MAX]) {
 static int foreign_prebuilt(const char **out_name) {
 #if defined(__x86_64__) || defined(__aarch64__)
   const unsigned char *blob = 0;
-  size_t size = 0;
+  size_t zsize = 0, size = 0;
   if (!IsLinux())
     return -1;
 #ifdef __x86_64__
   if (!access("/lib64/ld-linux-x86-64.so.2", F_OK)) {
-    blob = kHelperGlibc, size = sizeof(kHelperGlibc);
+    blob = kHelperGlibc, zsize = sizeof(kHelperGlibc), size = kHelperGlibcSize;
   } else if (!access("/lib/ld-musl-x86_64.so.1", F_OK)) {
-    blob = kHelperMusl, size = sizeof(kHelperMusl);
+    blob = kHelperMusl, zsize = sizeof(kHelperMusl), size = kHelperMuslSize;
   }
 #else
   if (!access("/lib/ld-linux-aarch64.so.1", F_OK))
-    blob = kHelperGlibc, size = sizeof(kHelperGlibc);
+    blob = kHelperGlibc, zsize = sizeof(kHelperGlibc), size = kHelperGlibcSize;
 #endif
   if (!blob)
     return -1;
   int fd;
-  if ((fd = memfd_create("dlopen-helper", MFD_CLOEXEC)) == -1)
+  char *image;
+  if (!(image = malloc(size)))
     return -1;
-  if (pwrite(fd, blob, size, 0) != size) {
-    close(fd);
+  if (__inflate(image, size, blob, zsize) ||
+      (fd = memfd_create("dlopen-helper", MFD_CLOEXEC)) == -1) {
+    free(image);
     return -1;
   }
+  if (pwrite(fd, image, size, 0) != size) {
+    close(fd);
+    free(image);
+    return -1;
+  }
+  free(image);
   *out_name = "dlopen-helper";
   return fd;
 #else
@@ -1078,6 +1098,8 @@ static bool foreign_init(void) {
   return res;
 }
 
+void __nt_unhandled_arm(void);
+
 // explains a failed LoadLibrary() the way dlerror() would
 static void dlerror_nt(const char *path, const char16_t *path16,
                        uint32_t err) {
@@ -1212,6 +1234,10 @@ dontinline static void *dlopen_nt(const char *path, int mode) {
     if (!handle)
       dlerror_nt(path, path16, GetLastError());
   }
+  // the library's C runtime may have set its own filter for unhandled
+  // exceptions on the way in
+  if (handle && _weaken(__nt_unhandled_arm))
+    _weaken(__nt_unhandled_arm)();
   if (handle && (mode & RTLD_NODELETE)) {
     int64_t pinned;
     GetModuleHandleEx(kNtGetModuleHandleExFlagPin |

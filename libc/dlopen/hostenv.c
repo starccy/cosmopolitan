@@ -186,7 +186,8 @@ static void nt_pull(void) {
   buf = malloc(bufsize);
   vars = malloc(max * sizeof(char *));
   if (buf && vars) {
-    n = GetDosEnviron(blk, buf, bufsize, vars, max - 1, __getcosmosdrive());
+    n = GetDosEnviron(blk, buf, bufsize, vars, max - 1, __getcosmosdrive(),
+                      true);
     bool old = quiet;
     quiet = true;
     for (i = 0; i < n; ++i) {
@@ -303,7 +304,7 @@ static void nt_init(void) {
     char **vars = malloc(8192 * sizeof(char *));
     if (buf && vars) {
       int n = GetDosEnviron(blk, buf, 32767 * 3, vars, 8191,
-                            __getcosmosdrive());
+                            __getcosmosdrive(), true);
       for (int i = 0; i < n; ++i) {
         char *eq = strchr(vars[i], '=');
         if (!eq)

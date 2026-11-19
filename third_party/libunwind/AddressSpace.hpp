@@ -96,6 +96,8 @@ namespace libunwind {
 
 extern char __eh_frame_start __attribute__((__weak__)); // [jart]
 extern char __eh_frame_end __attribute__((__weak__)); // [jart]
+extern char __executable_start __attribute__((__weak__));
+extern char _end __attribute__((__weak__));
 
 #if defined(_LIBUNWIND_SUPPORT_DWARF_INDEX)
 extern char __eh_frame_hdr_start __attribute__((__weak__)); // [jart]
@@ -542,6 +544,11 @@ inline bool LocalAddressSpace::findUnwindSections(pint_t targetAddr,
       return true;
     }
   }
+  // code outside the image, such as jit code, has only the FDEs
+  // registered through __register_frame()
+  if (&_end && (targetAddr < (pint_t)&__executable_start ||
+                targetAddr >= (pint_t)&_end))
+    return false;
   info.dso_base = 0;
   // Bare metal is statically linked, so no need to ask the dynamic loader
   info.dwarf_section_length = (size_t)(&__eh_frame_end - &__eh_frame_start);

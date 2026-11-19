@@ -315,7 +315,12 @@ void __unw_add_dynamic_fde(unw_word_t fde) {
 /// IPI: for __deregister_frame()
 void __unw_remove_dynamic_fde(unw_word_t fde) {
   // fde is own mh_group
+#if defined(__COSMOPOLITAN__)
+  // one entry per __register_frame(), like libgcc
+  DwarfFDECache<LocalAddressSpace>::removeLastIn((LocalAddressSpace::pint_t)fde);
+#else
   DwarfFDECache<LocalAddressSpace>::removeAllIn((LocalAddressSpace::pint_t)fde);
+#endif
 }
 
 void __unw_add_dynamic_eh_frame_section(unw_word_t eh_frame_start) {

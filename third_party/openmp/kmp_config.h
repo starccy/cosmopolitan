@@ -26,7 +26,6 @@
 #endif
 
 #define KMP_FTN_ENTRIES KMP_FTN_PLAIN
-#define syscall {{openmp_shall_not_use_syscall}}
 
 #define LIBOMP_USE_ITT_NOTIFY 0
 #define USE_ITT_NOTIFY LIBOMP_USE_ITT_NOTIFY
