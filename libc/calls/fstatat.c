@@ -17,7 +17,10 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/calls.h"
+#include "libc/calls/exesuffix.internal.h"
+#include "libc/limits.h"
 #include "libc/calls/internal.h"
+#include "libc/calls/syscall_support-sysv.internal.h"
 #include "libc/calls/state.internal.h"
 #include "libc/calls/struct/stat.internal.h"
 #include "libc/calls/syscall_support-nt.internal.h"
@@ -34,6 +37,7 @@
 #include "libc/runtime/zipos.internal.h"
 #include "libc/str/str.h"
 #include "libc/sysv/consts/at.h"
+#include "libc/sysv/consts/s.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/procfs/procfs.internal.h"
 
@@ -79,6 +83,17 @@ static inline const char *__strace_fstatat_flags(char buf[12], int flags) {
  * @vforksafe
  */
 int fstatat(int dirfd, const char *path, struct stat *st, int flags) {
+  int rc = __fstatat_plain(dirfd, path, st, flags);
+  if (rc == -1 && IsWindows() && errno == ENOENT) {
+    char buf[PATH_MAX];
+    if (__exe_suffix_nt(dirfd, path, buf, __exe_miss_dir_nt()))
+      rc = __fstatat_plain(dirfd, buf, st, flags);
+  }
+  return rc;
+}
+
+// fstatat() without the executable suffix retry
+int __fstatat_plain(int dirfd, const char *path, struct stat *st, int flags) {
   // execve() depends on this
   int rc;
   int e0 = errno;
@@ -92,7 +107,7 @@ int fstatat(int dirfd, const char *path, struct stat *st, int flags) {
   } else if ((flags & AT_EMPTY_PATH) && !*path) {
     // the descriptor itself, the way linux reads an empty path
     if (dirfd == AT_FDCWD) {
-      rc = fstatat(dirfd, ".", st, flags & ~AT_EMPTY_PATH);
+      rc = __fstatat_plain(dirfd, ".", st, flags & ~AT_EMPTY_PATH);
     } else {
       rc = fstat(dirfd, st);
     }
@@ -105,7 +120,23 @@ int fstatat(int dirfd, const char *path, struct stat *st, int flags) {
   } else if (zr) {
     rc = _weaken(__zipos_stat)(&zipname, st);
   } else if (IsLinux() || IsXnu() || IsFreebsd() || IsOpenbsd() || IsNetbsd()) {
+    char pts[64];
+    if (IsXnu() && __ptsname_xnu(path, pts))
+      path = pts;
+    if (IsXnu())
+      path = __xnu_devshm(path, alloca(1024), 1024);
     rc = sys_fstatat(dirfd, path, st, flags);
+    // a path past xnu's 1024 bytes that linux would take
+    if (rc == -1 && IsXnu() && errno == ENAMETOOLONG &&
+        strlen(path) < PATH_MAX) {
+      char *shortp = alloca(1024);
+      if (!__xnu_shorten_path(dirfd, path, !!(flags & AT_SYMLINK_NOFOLLOW),
+                              shortp))
+        rc = sys_fstatat(dirfd, shortp, st, flags);
+    }
+    // a symbolic link's mode is always 0777 on linux
+    if (!rc && IsXnu() && S_ISLNK(st->st_mode))
+      st->st_mode |= 0777;
     if (rc == -1 && IsXnu() && _weaken(__procfs_stat) &&
         !(flags & AT_SYMLINK_NOFOLLOW) &&
         (errno == ENOENT || errno == ENOTDIR)) {

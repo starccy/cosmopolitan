@@ -1,5 +1,8 @@
+#include "libc/calls/pty.internal.h"
 #include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/nt/files.h"
+#include "libc/errno.h"
+#include "libc/intrin/weaken.h"
 #include "libc/procfs/internal.h"
 #include "libc/procfs/xnu.internal.h"
 #include "libc/sock/sock.h"
@@ -21,7 +24,10 @@
 // An unconnected or unbound end reads as zeros, which is also how the
 // tables report it.
 
-static void socket_text(int fd, const struct Fd *f, char *out, size_t n) {
+// the inode an inet socket of this process has in /proc/net, which
+// fstat() reports too
+uint64_t __nt_socket_inode(int fd) {
+  const struct Fd *f = __get_pib()->fds.p + fd;
   uint8_t laddr[16] = {0}, raddr[16] = {0};
   uint16_t lport = 0, rport = 0;
   uint8_t family = f->family == AF_INET6 ? 6 : 4;
@@ -52,9 +58,13 @@ static void socket_text(int fd, const struct Fd *f, char *out, size_t n) {
       rport = ntohs(a->sin6_port);
     }
   }
-  uint64_t inode =
-      pfs_net_inode(proto, family, pfs_self_pid(), lport, rport, laddr, raddr);
-  snprintf(out, n, "socket:[%llu]", (unsigned long long)inode);
+  return pfs_net_inode(proto, family, pfs_self_pid(), lport, rport, laddr,
+                       raddr);
+}
+
+static void socket_text(int fd, const struct Fd *f, char *out, size_t n) {
+  (void)f;
+  snprintf(out, n, "socket:[%llu]", (unsigned long long)__nt_socket_inode(fd));
 }
 
 // A file descriptor's path, when NT will name it. Anonymous pipes and other
@@ -114,6 +124,13 @@ int pfs_self_fds(struct pfs_fdent **out) {
     struct pfs_fdent *e = &ents[n];
     switch (f->kind) {
       case kFdFile:
+        if (f->pty && _weaken(__pty_name_nt)) {
+          if (f->ptymaster)
+            snprintf(e->text, sizeof e->text, "/dev/ptmx");
+          else
+            _weaken(__pty_name_nt)((struct Fd *)f, e->text, sizeof e->text);
+          break;
+        }
         file_text(f, e->text, sizeof e->text);
         break;
       case kFdSocket:
@@ -198,6 +215,11 @@ bool pfs_fd_info(uint32_t pid, int fd, struct pfs_fdinfo *out) {
       out->flags = (unsigned)fl;
     if (fcntl(fd, F_GETFD) > 0)
       out->flags |= O_CLOEXEC;
+    // a 64-bit process opens everything O_LARGEFILE, which the kernel
+    // shows here: 0100000 on x86-64, 0400000 on arm64
+    struct stat st;
+    if (!fstat(fd, &st) && !S_ISSOCK(st.st_mode) && !S_ISFIFO(st.st_mode))
+      out->flags |= IsAarch64() ? 0400000 : 0100000;
     return true;
   }
   if (IsXnuSilicon())
@@ -213,13 +235,40 @@ bool pfs_fd_info(uint32_t pid, int fd, struct pfs_fdinfo *out) {
   return ok;
 }
 
+// one inotify watch, the line the kernel prints: the device in its own
+// major:minor packing rather than the one stat() hands out
+static int pfs_fdinfo_watch(void *arg, int wd, uint32_t mask,
+                            const char *path) {
+  struct pfs_buf *b = arg;
+  struct stat st;
+  unsigned long ino = 0;
+  unsigned sdev = 0;
+  if (!stat(path, &st)) {
+    unsigned major = ((st.st_dev >> 8) & 0xfff) | ((st.st_dev >> 32) & ~0xfff);
+    unsigned minor = (st.st_dev & 0xff) | ((st.st_dev >> 12) & ~0xff);
+    ino = st.st_ino;
+    sdev = (major << 20) | (minor & 0xfffff);
+  }
+  pfs_printf(b,
+             "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:0 "
+             "fhandle-bytes:0 fhandle-type:0 f_handle:\n",
+             wd, ino, sdev, mask);
+  return 0;
+}
+
 // The file's text: offset, the open flags in octal, and the inode of
-// what sits behind it (0 where nothing has one), the kernel's shape.
+// what sits behind it (0 where nothing has one), the kernel's shape,
+// then a line per watch for an inotify descriptor of our own.
 bool pfs_gen_fdinfo(struct pfs_buf *b, uint32_t pid, int fd) {
   struct pfs_fdinfo fi;
   if (!pfs_fd_info(pid, fd, &fi))
     return false;
   pfs_printf(b, "pos:\t%lld\nflags:\t0%o\nmnt_id:\t0\nino:\t%llu\n",
              (long long)fi.pos, fi.flags, (unsigned long long)fi.ino);
+  if (pid == pfs_self_pid() && _weaken(__inotify_watches)) {
+    int e = errno;
+    _weaken(__inotify_watches)(fd, pfs_fdinfo_watch, b);
+    errno = e;
+  }
   return true;
 }

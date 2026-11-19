@@ -52,6 +52,8 @@ int sigpending(sigset_t *pending) {
     }
     if (IsXnu() || IsOpenbsd())
       *pending &= 0xffffffff;
+    if (IsXnuSilicon())
+      *pending |= __rtsig_pending_xnu();
     rc = 0;
   } else if (IsWindows()) {
     __sig_lock();

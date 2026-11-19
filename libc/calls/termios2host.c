@@ -198,6 +198,11 @@ static bool cc_is_count(uint32_t linux) {
   return linux == VMIN || linux == VTIME;
 }
 
+// the bsds have no VSWTC, which the table gives VEOF's slot
+static bool cc_is_missing(uint32_t linux) {
+  return linux == VSWTC && __host_VSWTC == __host_VEOF;
+}
+
 static void termios2bsd(struct termios_bsd *b, const struct termios *lt) {
   bzero(b, sizeof(*b));
   b->c_iflag = bits2host(ARRAY(kIflags), lt->c_iflag);
@@ -208,6 +213,8 @@ static void termios2bsd(struct termios_bsd *b, const struct termios *lt) {
   b->c_lflag = bits2host(ARRAY(kLflags), lt->c_lflag);
   memset(b->c_cc, __host__POSIX_VDISABLE, sizeof(b->c_cc));
   for (int i = 0; i < sizeof(kCcs) / sizeof(*kCcs); ++i) {
+    if (cc_is_missing(kCcs[i].linux))
+      continue;
     uint8_t c = lt->c_cc[kCcs[i].linux];
     if (!c && !cc_is_count(kCcs[i].linux))
       c = __host__POSIX_VDISABLE;
@@ -236,9 +243,11 @@ static void bsd2termios(struct termios *lt, const struct termios_bsd *b) {
   lt->c_iflag = bits2linux(ARRAY(kIflags), b->c_iflag);
   lt->c_oflag = bits2linux(ARRAY(kOflags), b->c_oflag) | odly2linux(b->c_oflag);
   lt->c_cflag = bits2linux(ARRAY(kCflags), b->c_cflag) | csize2linux(b->c_cflag);
-  lt->c_lflag = bits2linux(ARRAY(kLflags), b->c_lflag);
+  // the bsds set PENDIN themselves when ICANON changes, which linux never
+  // does
+  lt->c_lflag = bits2linux(ARRAY(kLflags), b->c_lflag) & ~PENDIN;
   for (int i = 0; i < sizeof(kCcs) / sizeof(*kCcs); ++i) {
-    if (*kCcs[i].host >= sizeof(b->c_cc))
+    if (*kCcs[i].host >= sizeof(b->c_cc) || cc_is_missing(kCcs[i].linux))
       continue;
     uint8_t c = b->c_cc[*kCcs[i].host];
     if (c == __host__POSIX_VDISABLE && !cc_is_count(kCcs[i].linux))

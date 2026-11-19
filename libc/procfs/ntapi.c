@@ -11,6 +11,10 @@
 #include "libc/nt/struct/systemthreads.h"
 #include "libc/nt/synchronization.h"
 #include "libc/nt/thunk/msabi.h"
+#include "libc/intrin/weaken.h"
+#include "libc/nt/accounting.h"
+#include "libc/nt/struct/filetime.h"
+#include "libc/proc/proc.h"
 #include "libc/procfs/internal.h"
 #include "libc/procfs/xnu.internal.h"
 #include "libc/runtime/clktck.h"
@@ -135,7 +139,8 @@ static struct pfs_proc *g_procs;
 static int g_nprocs, g_capprocs;
 static struct threadent *g_threads;
 static int g_nthreads, g_capthreads;
-static int64_t g_snap_ms;
+// cleared by fork() without g_snap_lock, see pfs_xnu_snap_dirty()
+static _Atomic(int64_t) g_snap_ms;
 
 static struct pfs_proc *next_proc(void) {
   if (g_nprocs == g_capprocs) {
@@ -186,6 +191,47 @@ static void set_comm(struct pfs_proc *p, const char16_t *name, int len) {
     snprintf(p->comm, sizeof p->comm, "%u", p->pid);
 }
 
+// Children reaped in the last moment. NT goes on listing a process,
+// threads and all, for a few milliseconds after its handle signals,
+// where linux drops it at the wait.
+static struct {
+  uint32_t pid;
+  int64_t ms;
+} g_reaped[16];
+static int g_reaped_at;
+
+void pfs_note_reaped(uint32_t pid) {
+  pthread_mutex_lock(&g_snap_lock);
+  g_reaped[g_reaped_at].pid = pid;
+  g_reaped[g_reaped_at].ms = pfs_now_ms();
+  g_reaped_at = (g_reaped_at + 1) % (int)(sizeof g_reaped / sizeof g_reaped[0]);
+  pthread_mutex_unlock(&g_snap_lock);
+}
+
+// under g_snap_lock
+static bool just_reaped(uint32_t pid) {
+  int64_t now = pfs_now_ms();
+  for (int i = 0; i < (int)(sizeof g_reaped / sizeof g_reaped[0]); i++)
+    if (g_reaped[i].pid == pid && now - g_reaped[i].ms < 2000)
+      return true;
+  return false;
+}
+
+// whether pid is such a child: the record moves to the zombie list the
+// moment the process goes, so this is fresher than any snapshot
+static bool is_zombie_child(uint32_t pid) {
+  if (!_weaken(__proc_lock) || !_weaken(__proc))
+    return false;
+  struct Procs *ps = _weaken(__proc);
+  bool r = false;
+  _weaken(__proc_lock)();
+  for (struct Dll *e = dll_first(ps->zombies); e && !r;
+       e = dll_next(ps->zombies, e))
+    r = DLL_CONTAINER(struct Proc, elem, e)->pid == pid;
+  _weaken(__proc_unlock)();
+  return r;
+}
+
 // The whole process table in one kernel call: ids, names, thread ids and
 // the counters that otherwise need an OpenProcess plus three queries per
 // process, and it answers for protected processes that refuse a handle.
@@ -224,12 +270,19 @@ static bool snap_query_locked(void) {
   for (char *q = buf;;) {
     struct NtSystemProcessInformation *e = (void *)q;
     uint32_t pid = (uint32_t)e->UniqueProcessId;
-    struct pfs_proc *p = next_proc();
+    // a process with no threads has exited; it's listed as long as a
+    // handle keeps the object. linux shows only our zombie children
+    bool zombie = false;
+    struct pfs_proc *p = 0;
+    if (!just_reaped(pid) &&
+        (e->NumberOfThreads || !pid || (zombie = is_zombie_child(pid))))
+      p = next_proc();
     if (p) {
       memset(p, 0, sizeof *p);
       p->pid = pid;
       p->ppid = (uint32_t)e->InheritedFromUniqueProcessId;
-      p->threads = e->NumberOfThreads;
+      p->threads = zombie ? 1 : e->NumberOfThreads;
+      p->zombie = zombie;
       if (e->ImageName.Length && e->ImageName.Data) {
         set_comm(p, e->ImageName.Data, e->ImageName.Length / 2);
       } else {
@@ -262,12 +315,76 @@ static bool snap_query_locked(void) {
   return true;
 }
 
-static void snap_refresh_locked(void) {
-  int64_t t = pfs_now_ms();
-  if (g_snap_ms && t - g_snap_ms < PFS_SNAP_MS)
+// Children that exited and haven't been waited for. NT drops a process
+// from its list the moment it's gone, linux keeps it as a zombie until
+// the parent reaps it, so our own records of them go back into the
+// snapshot: name from the handle we hold, times from it too, no threads.
+// K32GetProcessImageFileNameW: QueryFullProcessImageName refuses a
+// process that has exited, this one still answers (an nt device path)
+typedef uint32_t(__msabi *ImageFileNameF)(int64_t, char16_t *, uint32_t);
+
+static void add_zombies(void) {
+  if (!_weaken(__proc_lock) || !_weaken(__proc))
     return;
+  static ImageFileNameF qi;
+  if (!qi)
+    qi = (ImageFileNameF)pfs_sym(u"kernel32.dll", "K32GetProcessImageFileNameW");
+  struct Procs *ps = _weaken(__proc);
+  _weaken(__proc_lock)();
+  for (struct Dll *e = dll_first(ps->zombies); e;
+       e = dll_next(ps->zombies, e)) {
+    struct Proc *pr = DLL_CONTAINER(struct Proc, elem, e);
+    uint32_t pid = pr->pid;
+    bool seen = false;
+    for (int i = 0; i < g_nprocs && !seen; i++)
+      if ((seen = g_procs[i].pid == pid)) {
+        // listed still, gone by now
+        g_procs[i].zombie = true;
+        g_procs[i].threads = 1;
+      }
+    if (seen)
+      continue;
+    struct pfs_proc *p = next_proc();
+    if (!p)
+      break;
+    memset(p, 0, sizeof *p);
+    p->pid = pid;
+    p->ppid = GetCurrentProcessId();
+    p->zombie = true;
+    p->threads = 1;
+    char16_t w[260];
+    uint32_t n;
+    if (qi && pr->hProcess &&
+        (n = qi(pr->hProcess, w, sizeof(w) / sizeof(w[0])))) {
+      int b = n;
+      while (b > 0 && w[b - 1] != '\\' && w[b - 1] != '/')
+        b--;
+      set_comm(p, w + b, (int)(n - b));
+    } else {
+      set_comm(p, u"", 0);
+    }
+    struct NtFileTime tc, tx, tk, tu;
+    if (pr->hProcess && GetProcessTimes(pr->hProcess, &tc, &tx, &tk, &tu)) {
+      p->facts = true;
+      p->create = (uint64_t)tc.dwHighDateTime << 32 | tc.dwLowDateTime;
+      p->utime = (uint64_t)tu.dwHighDateTime << 32 | tu.dwLowDateTime;
+      p->stime = (uint64_t)tk.dwHighDateTime << 32 | tk.dwLowDateTime;
+    }
+  }
+  _weaken(__proc_unlock)();
+}
+
+static void snap_refresh_locked(void) {
+  // a fork child starts with its parent's, which doesn't have it
+  static uint32_t taker;
+  int64_t t = pfs_now_ms();
+  if (g_snap_ms && t - g_snap_ms < PFS_SNAP_MS &&
+      taker == GetCurrentProcessId())
+    return;
+  taker = GetCurrentProcessId();
 
   if (snap_query_locked()) {
+    add_zombies();
     g_snap_ms = pfs_now_ms();
     return;
   }
@@ -283,13 +400,19 @@ static void snap_refresh_locked(void) {
   struct NtProcessEntry32 e;
   e.dwSize = sizeof e;
   for (bool32 ok = Process32First(snap, &e); ok; ok = Process32Next(snap, &e)) {
+    bool zombie = false;
+    if (just_reaped(e.th32ProcessID) ||
+        (!e.cntThreads && e.th32ProcessID &&
+         !(zombie = is_zombie_child(e.th32ProcessID))))
+      continue;  // exited, see above
     struct pfs_proc *p = next_proc();
     if (!p)
       break;
     memset(p, 0, sizeof *p);
     p->pid = e.th32ProcessID;
     p->ppid = e.th32ParentProcessID;
-    p->threads = e.cntThreads;
+    p->threads = zombie ? 1 : e.cntThreads;
+    p->zombie = zombie;
     set_comm(p, e.szExeFile, (int)(sizeof e.szExeFile / sizeof e.szExeFile[0]));
   }
 
@@ -307,6 +430,7 @@ static void snap_refresh_locked(void) {
   }
 
   CloseHandle(snap);
+  add_zombies();
   g_snap_ms = pfs_now_ms();
 }
 
@@ -319,9 +443,7 @@ void __procfs_spawned(void) {
     pfs_xnu_snap_dirty();
     return;
   }
-  pthread_mutex_lock(&g_snap_lock);
   g_snap_ms = 0;
-  pthread_mutex_unlock(&g_snap_lock);
 }
 
 int pfs_procs(const struct pfs_proc **out) {
@@ -340,8 +462,16 @@ const struct pfs_proc *pfs_proc_find(uint32_t pid) {
   const struct pfs_proc *p;
   int n = pfs_procs(&p);
   for (int i = 0; i < n; i++)
-    if (p[i].pid == pid)
+    if (p[i].pid == pid) {
+      // a child that went since the snapshot was taken
+      if (!p[i].zombie && p[i].ppid == GetCurrentProcessId() &&
+          is_zombie_child(pid)) {
+        struct pfs_proc *w = (struct pfs_proc *)&p[i];
+        w->zombie = true;
+        w->threads = 1;
+      }
       return &p[i];
+    }
   return 0;
 }
 

@@ -29,6 +29,7 @@ textwindows dontinline int64_t __fix_enotdir2(int64_t rc, char16_t *path1,
             errno = ENOENT;
         break;
       case ENOENT:
+      case EINVAL:
         if (__hasregularparent(path1) ||  //
             __hasregularparent(path2))
           errno = ENOTDIR;

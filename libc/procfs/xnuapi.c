@@ -1,3 +1,5 @@
+#include "libc/calls/calls.h"
+#include "libc/mem/mem.h"
 #include "libc/calls/struct/utsname.h"
 #include "libc/procfs/internal.h"
 #include "libc/procfs/xnu.internal.h"
@@ -56,6 +58,8 @@ static struct {
   int (*region_recurse)(uint32_t, uint64_t *, uint64_t *, uint32_t *, void *,
                         uint32_t *);
   int (*regionfile)(int, uint64_t, void *, uint32_t);
+  int (*vm_read_overwrite)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t *);
+  int (*vm_write)(uint32_t, uint64_t, uintptr_t, uint32_t);
   uint32_t *task_self;
   uint32_t tb_numer, tb_denom;
 } g;
@@ -85,6 +89,8 @@ static bool init_locked(void) {
   g.vm_dealloc = __syslib->__dlsym(h, "vm_deallocate");
   g.region_recurse = __syslib->__dlsym(h, "mach_vm_region_recurse");
   g.regionfile = __syslib->__dlsym(h, "proc_regionfilename");
+  g.vm_read_overwrite = __syslib->__dlsym(h, "mach_vm_read_overwrite");
+  g.vm_write = __syslib->__dlsym(h, "mach_vm_write");
   g.task_self = __syslib->__dlsym(h, "mach_task_self_");
   g.tb_numer = g.tb_denom = 1;
   struct xnu_timebase tb;
@@ -281,35 +287,46 @@ int pfs_xnu_threads(uint32_t pid, uint64_t **out) {
   return list_grow(pid, XNU_PROC_PIDLISTTHREADS, sizeof **out, (void **)out);
 }
 
-long pfs_xnu_cwd(uint32_t pid, char *buf, size_t n) {
+static long pfs_xnu_cwd_in(uint32_t pid, char *buf, size_t n,
+                           struct xnu_proc_vnodepathinfo *vi) {
   if (!pfs_xnu_ready())
     return -1;
-  static _Thread_local struct xnu_proc_vnodepathinfo vi;
-  int r = g.pidinfo((int)pid, XNU_PROC_PIDVNODEPATHINFO, 0, &vi, sizeof vi);
-  if (r != (int)sizeof vi)
+  int r = g.pidinfo((int)pid, XNU_PROC_PIDVNODEPATHINFO, 0, vi, sizeof *vi);
+  if (r != (int)sizeof *vi)
     return -1;
-  size_t l = strnlen(vi.pvi_cdir.vip_path, sizeof vi.pvi_cdir.vip_path);
+  size_t l = strnlen(vi->pvi_cdir.vip_path, sizeof vi->pvi_cdir.vip_path);
   if (!l)
     return -1;
   if (l > n)
     l = n;
-  memcpy(buf, vi.pvi_cdir.vip_path, l);
+  memcpy(buf, vi->pvi_cdir.vip_path, l);
   return (long)l;
 }
 
-bool pfs_xnu_fdsock(uint32_t pid, int fd, struct xnu_sock_id *out) {
+long pfs_xnu_cwd(uint32_t pid, char *buf, size_t n) {
+  struct xnu_proc_vnodepathinfo *vi = malloc(sizeof(*vi));
+  if (!vi)
+    return -1;
+  long r = pfs_xnu_cwd_in(pid, buf, n, vi);
+  free(vi);
+  return r;
+}
+
+// headroom past our copy: the kernel writes its full socket_fdinfo,
+// whose trailing union covers protocols nothing here reads
+union xnu_sockbuf {
+  struct xnu_socket_fdinfo si;
+  char pad[3072];
+};
+
+static bool pfs_xnu_fdsock_in(uint32_t pid, int fd, struct xnu_sock_id *out,
+                              union xnu_sockbuf *u) {
   if (!pfs_xnu_ready() || !g.pidfdinfo)
     return false;
-  // headroom past our copy: the kernel writes its full socket_fdinfo,
-  // whose trailing union covers protocols nothing here reads
-  static _Thread_local union {
-    struct xnu_socket_fdinfo si;
-    char pad[3072];
-  } u;
-  int r = g.pidfdinfo((int)pid, fd, XNU_PROC_PIDFDSOCKETINFO, &u, sizeof u);
-  if (r < (int)sizeof u.si)
+  int r = g.pidfdinfo((int)pid, fd, XNU_PROC_PIDFDSOCKETINFO, u, sizeof *u);
+  if (r < (int)sizeof u->si)
     return false;
-  const struct xnu_socket_fdinfo *s = &u.si;
+  const struct xnu_socket_fdinfo *s = &u->si;
   if (s->psi.soi_kind != XNU_SOCKINFO_IN && s->psi.soi_kind != XNU_SOCKINFO_TCP)
     return false;
   const struct xnu_in_sockinfo *in = &s->psi.soi_proto.pri_in;
@@ -327,6 +344,15 @@ bool pfs_xnu_fdsock(uint32_t pid, int fd, struct xnu_sock_id *out) {
     memcpy(out->raddr, &in->insi_faddr.a4.addr4, 4);
   }
   return true;
+}
+
+bool pfs_xnu_fdsock(uint32_t pid, int fd, struct xnu_sock_id *out) {
+  union xnu_sockbuf *u = malloc(sizeof(*u));
+  if (!u)
+    return false;
+  bool ok = pfs_xnu_fdsock_in(pid, fd, out, u);
+  free(u);
+  return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -454,26 +480,27 @@ static unsigned linux_oflags(uint32_t bsd) {
   return f;
 }
 
-bool pfs_xnu_fd_info(uint32_t pid, int fd, struct pfs_fdinfo *out) {
+struct xnu_fdinfobuf {
+  struct xnu_vnode_fdinfowithpath vi;
+  union xnu_sockbuf u;
+};
+
+static bool pfs_xnu_fd_info_in(uint32_t pid, int fd, struct pfs_fdinfo *out,
+                               struct xnu_fdinfobuf *b) {
   if (!pfs_xnu_ready() || !g.pidfdinfo)
     return false;
-  static _Thread_local struct xnu_vnode_fdinfowithpath vi;
-  int r =
-      g.pidfdinfo((int)pid, fd, XNU_PROC_PIDFDVNODEPATHINFO, &vi, sizeof vi);
-  if (r == (int)sizeof vi) {
-    out->pos = vi.pfi.fi_offset;
-    out->flags = linux_oflags(vi.pfi.fi_openflags);
-    out->ino = vi.vip_vi.vi_stat.vst_ino;
+  int r = g.pidfdinfo((int)pid, fd, XNU_PROC_PIDFDVNODEPATHINFO, &b->vi,
+                      sizeof b->vi);
+  if (r == (int)sizeof b->vi) {
+    out->pos = b->vi.pfi.fi_offset;
+    out->flags = linux_oflags(b->vi.pfi.fi_openflags);
+    out->ino = b->vi.vip_vi.vi_stat.vst_ino;
     return true;
   }
-  static _Thread_local union {
-    struct xnu_socket_fdinfo si;
-    char pad[3072];
-  } u;
-  r = g.pidfdinfo((int)pid, fd, XNU_PROC_PIDFDSOCKETINFO, &u, sizeof u);
-  if (r >= (int)sizeof u.si.pfi) {
+  r = g.pidfdinfo((int)pid, fd, XNU_PROC_PIDFDSOCKETINFO, &b->u, sizeof b->u);
+  if (r >= (int)sizeof b->u.si.pfi) {
     out->pos = 0;
-    out->flags = linux_oflags(u.si.pfi.fi_openflags);
+    out->flags = linux_oflags(b->u.si.pfi.fi_openflags);
     out->ino = 0;
     return true;
   }
@@ -492,19 +519,51 @@ bool pfs_xnu_fd_info(uint32_t pid, int fd, struct pfs_fdinfo *out) {
   return found;
 }
 
-long pfs_xnu_fdpath(uint32_t pid, int fd, char *buf, size_t n) {
+bool pfs_xnu_fd_info(uint32_t pid, int fd, struct pfs_fdinfo *out) {
+  struct xnu_fdinfobuf *b = malloc(sizeof(*b));
+  if (!b)
+    return false;
+  bool ok = pfs_xnu_fd_info_in(pid, fd, out, b);
+  free(b);
+  return ok;
+}
+
+static long pfs_xnu_fdpath_in(uint32_t pid, int fd, char *buf, size_t n,
+                              struct xnu_vnode_fdinfowithpath *vi) {
   if (!pfs_xnu_ready() || !g.pidfdinfo)
     return -1;
-  static _Thread_local struct xnu_vnode_fdinfowithpath vi;
   int r =
-      g.pidfdinfo((int)pid, fd, XNU_PROC_PIDFDVNODEPATHINFO, &vi, sizeof vi);
-  if (r != (int)sizeof vi)
+      g.pidfdinfo((int)pid, fd, XNU_PROC_PIDFDVNODEPATHINFO, vi, sizeof *vi);
+  if (r != (int)sizeof *vi)
     return -1;
-  size_t l = strnlen(vi.vip_path, sizeof vi.vip_path);
+  size_t l = strnlen(vi->vip_path, sizeof vi->vip_path);
+  // memfd_create()'s file, <tmpdir>/.memfd-<name>-<pid>-<rand>, reads
+  // as linux names it
+  const char *base = memrchr(vi->vip_path, '/', l);
+  if (base && !strncmp(base + 1, ".memfd-", 7)) {
+    const char *name = base + 8, *end = vi->vip_path + l;
+    for (int dashes = 0; end > name && dashes < 2;)
+      if (*--end == '-')
+        ++dashes;
+    char tmp[sizeof vi->vip_path];
+    int k = snprintf(tmp, sizeof tmp, "/memfd:%.*s (deleted)",
+                     (int)(end - name), name);
+    l = MIN((size_t)k, sizeof tmp - 1);
+    memcpy(vi->vip_path, tmp, l);
+  }
   if (l > n)
     l = n;
-  memcpy(buf, vi.vip_path, l);
+  memcpy(buf, vi->vip_path, l);
   return (long)l;
+}
+
+long pfs_xnu_fdpath(uint32_t pid, int fd, char *buf, size_t n) {
+  struct xnu_vnode_fdinfowithpath *vi = malloc(sizeof(*vi));
+  if (!vi)
+    return -1;
+  long r = pfs_xnu_fdpath_in(pid, fd, buf, n, vi);
+  free(vi);
+  return r;
 }
 
 bool pfs_xnu_rtdump(int af, int kind, int flags, char **out, size_t *len) {
@@ -581,7 +640,10 @@ long pfs_xnu_regionfile(uint64_t addr, char *buf, size_t n) {
 // is kept, not freed (the NT side does the same).
 static struct pfs_proc *g_procs;
 static int g_nprocs, g_capprocs;
-static int64_t g_snap_ms;
+// the snapshot's age is read and cleared without g_lock: fork() clears
+// it while it holds the malloc lock, which a snapshot under g_lock waits
+// for
+static _Atomic(int64_t) g_snap_ms;
 
 static bool procs_reserve(int n) {
   if (n <= g_capprocs)
@@ -611,6 +673,38 @@ static void set_comm(struct pfs_proc *p, const char *name) {
     snprintf(p->comm, sizeof p->comm, "%u", p->pid);
 }
 
+// a process that has exited and not been waited for answers nothing to
+// proc_pidinfo(); the kernel's own record, kern.proc.pid, still has it,
+// with <sys/sysctl.h>'s kinfo_proc layout: p_comm at 243, e_ppid at 552,
+// 648 bytes in all on 64-bit
+#define KINFO_PROC_SIZE 648
+#define KINFO_P_COMM    243
+#define KINFO_E_PPID    552
+
+// p_stat of the kernel's record: SZOMB for a child nobody waited for,
+// which libproc still answers questions about as if it ran
+#define KINFO_P_STAT 36
+#define XNU_SZOMB    5
+
+static bool kinfo_get(uint32_t pid, char kp[KINFO_PROC_SIZE]);
+
+bool pfs_xnu_zombie(uint32_t pid) {
+  char kp[KINFO_PROC_SIZE];
+  return kinfo_get(pid, kp) && kp[KINFO_P_STAT] == XNU_SZOMB;
+}
+
+// libproc says nothing about a process that is on its way out, zombie or
+// not, and the kernel's own record is still there
+static bool kinfo_get(uint32_t pid, char kp[KINFO_PROC_SIZE]) {
+  int mib[4] = {1 /* CTL_KERN */, 14 /* KERN_PROC */, 1 /* KERN_PROC_PID */,
+                (int)pid};
+  size_t len = KINFO_PROC_SIZE;
+  int e = errno;
+  bool ok = sysctl(mib, 4, kp, &len, 0, 0) != -1 && len == KINFO_PROC_SIZE;
+  errno = e;
+  return ok;
+}
+
 static void snap_locked(void) {
   int64_t t = pfs_now_ms();
   if (g_snap_ms && t - g_snap_ms < XNU_SNAP_MS)
@@ -634,9 +728,23 @@ static void snap_locked(void) {
     if (pids[i] <= 0)
       continue;
     struct xnu_proc_bsdinfo bi;
+    char kp[KINFO_PROC_SIZE];
     if (g.pidinfo(pids[i], XNU_PROC_PIDTBSDINFO, 0, &bi, sizeof bi) !=
-        (int)sizeof bi)
-      continue;  // gone, or not ours to see
+        (int)sizeof bi) {
+      if (!kinfo_get(pids[i], kp))
+        continue;  // gone, or not ours to see
+      struct pfs_proc *p = &g_procs[g_nprocs++];
+      memset(p, 0, sizeof *p);
+      p->pid = (uint32_t)pids[i];
+      memcpy(&p->ppid, kp + KINFO_E_PPID, sizeof p->ppid);
+      p->threads = 1;
+      p->zombie = true;
+      char comm[17];
+      memcpy(comm, kp + KINFO_P_COMM, 16);
+      comm[16] = 0;
+      set_comm(p, comm);
+      continue;
+    }
     struct pfs_proc *p = &g_procs[g_nprocs++];
     memset(p, 0, sizeof *p);
     p->pid = (uint32_t)pids[i];
@@ -671,9 +779,7 @@ static void snap_locked(void) {
 }
 
 void pfs_xnu_snap_dirty(void) {
-  pthread_mutex_lock(&g_lock);
   g_snap_ms = 0;
-  pthread_mutex_unlock(&g_lock);
 }
 
 int pfs_xnu_procs(const struct pfs_proc **out) {
@@ -687,13 +793,24 @@ int pfs_xnu_procs(const struct pfs_proc **out) {
 const struct pfs_proc *pfs_xnu_proc_find(uint32_t pid) {
   for (int pass = 0; pass < 2; ++pass) {
     const struct pfs_proc *p;
-    int n = pfs_xnu_procs(&p);
-    for (int i = 0; i < n; i++)
-      if (p[i].pid == pid)
-        return &p[i];
-    // a process that started since the snapshot was taken
     struct xnu_proc_bsdinfo bi;
-    if (pass || !pfs_xnu_bsdinfo(pid, &bi))
+    char kp[KINFO_PROC_SIZE];
+    bool ended = false;
+    int n = pfs_xnu_procs(&p);
+    for (int i = 0; i < n; i++) {
+      if (p[i].pid != pid)
+        continue;
+      // linux answers from the process itself, so one the snapshot still
+      // has running is asked about again: it may have exited in the
+      // milliseconds the snapshot is allowed to be old
+      if (pass || p[i].zombie || pid == (uint32_t)getpid() ||
+          pfs_xnu_bsdinfo(pid, &bi))
+        return &p[i];
+      ended = true;
+      break;
+    }
+    // a process that started, or ended, since the snapshot was taken
+    if (!ended && (pass || (!pfs_xnu_bsdinfo(pid, &bi) && !kinfo_get(pid, kp))))
       break;
     pthread_mutex_lock(&g_lock);
     g_snap_ms = 0;
@@ -730,4 +847,113 @@ const char *pfs_xnu_kernel_release(void) {
 const char *pfs_xnu_kernel_version(void) {
   kernel_identity();
   return g_uts.version;
+}
+
+// ---------------------------------------------------------------------------
+// This process's own memory, for /proc/self/mem: page by page, so a read
+// that runs into an unmapped page returns what came before it, as linux
+// does. -1 with EIO when nothing at all could be read or written.
+
+long pfs_xnu_mem_read(uint64_t addr, void *buf, size_t n) {
+  if (!pfs_xnu_ready() || !g.vm_read_overwrite || !g.task_self)
+    return eio();
+  size_t pg = (size_t)pfs_xnu_pagesize(), done = 0;
+  while (done < n) {
+    size_t chunk = pg - ((addr + done) & (pg - 1));
+    if (chunk > n - done)
+      chunk = n - done;
+    uint64_t got = 0;
+    if (g.vm_read_overwrite(*g.task_self, addr + done, chunk,
+                            (uint64_t)(uintptr_t)((char *)buf + done),
+                            &got) != 0 ||
+        got != chunk) {
+      done += got;
+      break;
+    }
+    done += chunk;
+  }
+  if (!done)
+    return eio();
+  return (long)done;
+}
+
+long pfs_xnu_mem_write(uint64_t addr, const void *buf, size_t n) {
+  if (!pfs_xnu_ready() || !g.vm_write || !g.task_self)
+    return eio();
+  size_t pg = (size_t)pfs_xnu_pagesize(), done = 0;
+  while (done < n) {
+    size_t chunk = pg - ((addr + done) & (pg - 1));
+    if (chunk > n - done)
+      chunk = n - done;
+    if (g.vm_write(*g.task_self, addr + done,
+                   (uintptr_t)((const char *)buf + done), (uint32_t)chunk))
+      break;
+    done += chunk;
+  }
+  if (!done)
+    return eio();
+  return (long)done;
+}
+
+/**
+ * The task's virtual size as /proc/self/status reports it, which an
+ * RLIMIT_AS set against that figure is measured by (mmap.c); 0 when
+ * the kernel won't say.
+ */
+uint64_t __xnu_vsize(void) {
+  struct xnu_proc_taskinfo ti;
+  if (!pfs_xnu_taskinfo(getpid(), &ti))
+    return 0;
+  return ti.pti_virtual_size;
+}
+
+#define XNU_PROC_PIDREGIONPATHINFO 8
+
+struct xnu_proc_regionwithpathinfo {  // <sys/proc_info.h>, 1280 bytes
+  uint32_t pri_protection, pri_max_protection, pri_inheritance, pri_flags;
+  uint64_t pri_offset;
+  uint32_t pri_behavior, pri_user_wired_count, pri_user_tag,
+      pri_pages_resident, pri_pages_shared_now_private,
+      pri_pages_swapped_out, pri_pages_dirtied, pri_ref_count,
+      pri_shadow_depth, pri_share_mode, pri_private_pages_resident,
+      pri_shared_pages_resident, pri_obj_id, pri_depth;
+  uint64_t pri_address, pri_size;
+  struct {
+    struct xnu_vinfo_stat vi_stat;
+    int32_t vi_type, vi_pad;
+    uint64_t vi_fsid;
+  } vip_vi;
+  char vip_path[1024];
+};
+
+/**
+ * The region of another process at or after `*addr`, which the kernel
+ * tells about a process of the same user without task_for_pid: its
+ * place, protection, whether it's shared, and the file offset, inode
+ * and path behind it. False past the last region. Under pc_lock.
+ */
+bool pfs_xnu_region_other(uint32_t pid, uint64_t *addr, uint64_t *size,
+                          uint32_t *prot, bool *shared, uint64_t *off,
+                          uint64_t *ino, char *path, size_t n) {
+  static struct xnu_proc_regionwithpathinfo ri;
+  if (!pfs_xnu_ready() || !g.pidinfo)
+    return false;
+  memset(&ri, 0, sizeof ri);
+  int r = g.pidinfo((int)pid, XNU_PROC_PIDREGIONPATHINFO, *addr, &ri,
+                    sizeof ri);
+  if (r <= 0)
+    return false;
+  *addr = ri.pri_address;
+  *size = ri.pri_size;
+  *prot = ri.pri_protection;
+  *shared = ri.pri_share_mode == 4 || ri.pri_share_mode == 5 ||
+            ri.pri_share_mode == 7;
+  *off = ri.pri_offset;
+  *ino = ri.vip_vi.vi_stat.vst_ino;
+  size_t l = strnlen(ri.vip_path, sizeof ri.vip_path);
+  if (l >= n)
+    l = n - 1;
+  memcpy(path, ri.vip_path, l);
+  path[l] = 0;
+  return true;
 }

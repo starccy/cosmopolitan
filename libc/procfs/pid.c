@@ -1,3 +1,5 @@
+#include "libc/intrin/dll.h"
+#include "libc/intrin/maps.h"
 #include "libc/nt/accounting.h"
 #include "libc/nt/dll.h"
 #include "libc/nt/enum/accessmask.h"
@@ -16,6 +18,10 @@
 #include "libc/nt/thunk/msabi.h"
 #include "libc/procfs/internal.h"
 #include "libc/str/str.h"
+#include "libc/stdio/stdio.h"
+#include "libc/sysv/consts/map.h"
+#include "libc/sysv/consts/prot.h"
+#include "libc/thread/posixthread.internal.h"
 #include "libc/procfs/xnu.internal.h"
 
 // /proc/<pid>/* content. The facts come from three places, the shared
@@ -35,7 +41,7 @@ const char *const pfs_pid_volatile[] = {"stat", "status", "statm", "io", 0};
 const char *const pfs_pid_stable[] = {
     "cmdline",       "comm",      "environ", "limits",        "maps",
     "cgroup",        "mountinfo", "mounts",  "oom_score_adj", "oom_score",
-    "smaps",         "smaps_rollup", 0};
+    "smaps",         "smaps_rollup", "coredump_filter", 0};
 
 static uint64_t ft(struct NtFileTime t) {
   return (uint64_t)t.dwHighDateTime << 32 | t.dwLowDateTime;
@@ -73,6 +79,20 @@ static void gather(uint32_t pid, struct pidfacts *f) {
     f->csw = p->csw;
     f->minflt = p->minflt;
     f->io = p->io;
+    // our own memory as it is now, which a snapshot up to PFS_SNAP_MS
+    // old misses what was just mapped
+    struct NtProcessMemoryCountersEx mc;
+    memset(&mc, 0, sizeof mc);
+    mc.cb = sizeof mc;
+    if (pid == pfs_self_pid() &&
+        GetProcessMemoryInfo(GetCurrentProcess(), &mc, sizeof mc)) {
+      f->vsize = mc.PagefileUsage ? mc.PagefileUsage : mc.PrivateUsage;
+      f->rss = mc.WorkingSetSize;
+      f->peak_vsize = mc.PeakPagefileUsage;
+      f->peak_rss = mc.PeakWorkingSetSize;
+      f->private = mc.PrivateUsage;
+      f->minflt = mc.PageFaultCount;
+    }
     return;
   }
   int64_t h = pfs_open_process(pid);
@@ -103,7 +123,9 @@ static void gather(uint32_t pid, struct pidfacts *f) {
   CloseHandle(h);
 }
 
-static char state_of(uint32_t pid) {
+static char state_of(uint32_t pid, const struct pfs_proc *p) {
+  if (p->zombie)
+    return 'Z';
   return pid == pfs_self_pid() ? 'R' : 'S';
 }
 
@@ -148,7 +170,7 @@ static uint64_t self_libs(void) {
 static void gen_stat(struct pfs_buf *b, uint32_t pid, const struct pfs_proc *p,
                      const struct pidfacts *f) {
   pfs_printf(b, "%u (%s) %c %u %u %u 0 -1 0 %u 0 0 0 ", pid, p->comm,
-             state_of(pid), p->ppid, pid, pid, f->minflt);
+             state_of(pid, p), p->ppid, pid, pid, f->minflt);
   pfs_printf(b, "%llu %llu 0 0 20 0 %u 0 %llu %llu %llu ",
              (unsigned long long)f->utime, (unsigned long long)f->stime,
              p->threads, (unsigned long long)f->starttime,
@@ -254,8 +276,10 @@ static void gen_status(struct pfs_buf *b, uint32_t pid,
   unsigned gid = self ? (unsigned)getgid() : uid;
   pfs_printf(b, "Name:\t%s\n", p->comm);
   pfs_printf(b, "Umask:\t0022\n");
-  pfs_printf(b, "State:\t%c (%s)\n", state_of(pid),
-             self ? "running" : "sleeping");
+  pfs_printf(b, "State:\t%c (%s)\n", state_of(pid, p),
+             p->zombie ? "zombie"
+             : self    ? "running"
+                       : "sleeping");
   pfs_printf(b, "Tgid:\t%u\nNgid:\t0\nPid:\t%u\nPPid:\t%u\n", pid, pid,
              p->ppid);
   pfs_printf(b, "TracerPid:\t0\n");
@@ -296,7 +320,8 @@ static void gen_status(struct pfs_buf *b, uint32_t pid,
              "ShdPnd:\t0000000000000000\nSigBlk:\t%016llx\n"
              "SigIgn:\t%016llx\nSigCgt:\t%016llx\n"
              "CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\n"
-             "CapEff:\t0000000000000000\n",
+             "CapEff:\t0000000000000000\n"
+             "NoNewPrivs:\t0\n",
              (unsigned long long)blk, (unsigned long long)ign,
              (unsigned long long)cgt);
   // NT counts switches, not why they happened
@@ -652,11 +677,94 @@ struct ntregion {
   char perms[5];
   const char *name;  // a path, "[stack]", or 0
   uint32_t type;     // MEM_PRIVATE, MEM_MAPPED or MEM_IMAGE
+  bool rofile;       // a shared view of a file opened read-only
 };
 
 typedef void (*region_fn)(void *ctx, const struct ntregion *r);
 
+// a region as our own mappings divide it: their protection as mmap() and
+// mprotect() were given it (windows has no write-only page), private or
+// shared as asked for, and a shared anonymous one named the way linux
+// names it. the pieces are gathered under the maps lock and handed out
+// after it, as what they're handed to allocates
+static void emit_split(region_fn fn, void *ctx, const struct ntregion *r) {
+  enum { kMax = 32 };
+  struct ntregion piece[kMax];
+  int n = 0;
+  if (r->name && r->name[0] == '/') {
+    fn(ctx, r);
+    return;
+  }
+  uint64_t at = r->base;
+  __maps_lock();
+  struct Map *m = __maps_floor((const char *)at);
+  if (!m)
+    m = __maps_first();
+  else if ((uint64_t)(uintptr_t)m->addr + m->size <= at)
+    m = __maps_next(m);
+  for (; m && at < r->next && n < kMax - 2; m = __maps_next(m)) {
+    uint64_t lo = (uint64_t)(uintptr_t)m->addr, hi = lo + ((m->size + 4095) & -4096);
+    if (lo >= r->next)
+      break;
+    if (hi <= at)
+      continue;
+    if (lo > at) {
+      piece[n] = *r;
+      piece[n].base = at;
+      piece[n++].next = lo;
+      at = lo;
+    }
+    struct ntregion *q = &piece[n++];
+    *q = *r;
+    q->base = at;
+    q->next = hi < r->next ? hi : r->next;
+    if (!(m->flags & MAP_HOLE)) {
+      int type = m->flags & MAP_TYPE;
+      bool shared = type == MAP_SHARED || type == MAP_SHARED_VALIDATE;
+      q->perms[0] = m->prot & PROT_READ ? 'r' : '-';
+      q->perms[1] = m->prot & PROT_WRITE ? 'w' : '-';
+      q->perms[2] = m->prot & PROT_EXEC ? 'x' : '-';
+      q->perms[3] = shared ? 's' : 'p';
+      q->rofile = m->readonlyfile;
+      if (!(m->flags & MAP_ANONYMOUS))
+        q->off = m->off + (q->base - lo);
+      else if (shared && !q->name)
+        q->name = "/dev/zero (deleted)";
+    }
+    at = q->next;
+  }
+  if (at < r->next) {
+    piece[n] = *r;
+    piece[n++].base = at;
+  }
+  __maps_unlock();
+  // neighbors alike are one line, as the region was
+  int k = 0;
+  for (int i = 1; i < n; i++) {
+    struct ntregion *p = &piece[k];
+    if (!memcmp(p->perms, piece[i].perms, 4) && p->name == piece[i].name &&
+        p->rofile == piece[i].rofile &&
+        p->next == piece[i].base &&
+        ((!p->off && !piece[i].off) ||
+         p->off + (p->next - p->base) == piece[i].off))
+      p->next = piece[i].next;
+    else
+      piece[++k] = piece[i];
+  }
+  for (int i = 0; n && i <= k; i++)
+    fn(ctx, &piece[i]);
+}
+
+static void walk_regions_of(int64_t proc, region_fn fn, void *ctx);
+
 static void walk_regions(region_fn fn, void *ctx) {
+  walk_regions_of(-1, fn, ctx);
+}
+
+// the regions of process `proc`, -1 for ourselves, whose own mappings
+// and stack are known only here
+static void walk_regions_of(int64_t proc, region_fn fn, void *ctx) {
+  bool self = proc == -1;
   static struct {
     uint64_t base;
     char path[512];
@@ -670,14 +778,14 @@ static void walk_regions(region_fn fn, void *ctx) {
   }
   int64_t handles[64];
   uint32_t need = 0;
-  if (em && mn && em(-1 /* ourselves */, handles, sizeof handles, &need)) {
+  if (em && mn && em(proc, handles, sizeof handles, &need)) {
     nmods = (int)(need / 8);
     if (nmods > 64)
       nmods = 64;
     for (int i = 0; i < nmods; i++) {
       mods[i].base = (uint64_t)handles[i];
       char16_t w[512];
-      uint32_t len = mn(-1, handles[i], w, 512);
+      uint32_t len = mn(proc, handles[i], w, 512);
       size_t k = put_ntpath(mods[i].path, sizeof mods[i].path - 1, w, len);
       mods[i].path[k] = 0;
     }
@@ -687,17 +795,42 @@ static void walk_regions(region_fn fn, void *ctx) {
   uint64_t addr = 0;
   uint64_t stackmark = (uint64_t)(uintptr_t)&mbi;
   while (addr < 0x7fffffff0000ull &&
-         VirtualQuery((void *)addr, &mbi, sizeof mbi) == sizeof mbi) {
+         VirtualQueryEx(proc, (void *)addr, &mbi, sizeof mbi) == sizeof mbi) {
     uint64_t base = (uint64_t)mbi.BaseAddress, size = mbi.RegionSize;
     uint64_t next = base + size;
     if (next <= addr)
       break;
     addr = next;
-    if (mbi.State != 0x1000 /* MEM_COMMIT */)
+    uint32_t pr = mbi.Protect & 0xff;
+    if (mbi.State == 0x2000 /* MEM_RESERVE */ && !self) {
       continue;
+    } else if (mbi.State == 0x2000 /* MEM_RESERVE */) {
+      // memory mmap() handed out but hasn't committed yet: PROT_NONE
+      // pages, MAP_NORESERVE pages nobody touched, the unused part of a
+      // thread stack. linux lists those, so take the protection from
+      // our own record of the mapping. reservations nobody mapped (an
+      // allocator's address space, a host dll's) stay out
+      int prot = -1;
+      __maps_lock();
+      struct Map *map = __maps_floor((const char *)base);
+      if (map && (uint64_t)(uintptr_t)map->addr + map->size > base &&
+          !(map->flags & MAP_HOLE))
+        prot = map->prot;
+      __maps_unlock();
+      if (prot < 0)
+        continue;
+      pr = 0;
+      if (prot & PROT_READ)
+        pr |= 0x02;  // PAGE_READONLY
+      if (prot & PROT_WRITE)
+        pr |= 0x04;  // PAGE_READWRITE
+      if (prot & PROT_EXEC)
+        pr |= 0x10;  // PAGE_EXECUTE
+    } else if (mbi.State != 0x1000 /* MEM_COMMIT */) {
+      continue;
+    }
 
     struct ntregion r = {.base = base, .next = next, .type = mbi.Type};
-    uint32_t pr = mbi.Protect & 0xff;
     memcpy(r.perms, "---p", 5);
     if (pr & 0xee)
       r.perms[0] = 'r';  // every readable protection
@@ -717,10 +850,24 @@ static void walk_regions(region_fn fn, void *ctx) {
         }
       }
     }
+    if (!self) {
+      fn(ctx, &r);
+      continue;
+    }
     if (!r.name && stackmark >= base && stackmark < next)
       r.name = "[stack]";
-    fn(ctx, &r);
+    emit_split(fn, ctx, &r);
   }
+}
+
+// the width the inode is printed in so that a name starts at column
+// 73, as linux pads it
+static int maps_pad(const struct ntregion *r) {
+  char t[64];
+  int n = snprintf(t, sizeof t, "%08llx-%08llx %s %08llx 00:00 ",
+                   (unsigned long long)r->base, (unsigned long long)r->next,
+                   r->perms, (unsigned long long)r->off);
+  return n < 72 ? 72 - n : 1;
 }
 
 static void put_maps_line(struct pfs_buf *b, const struct ntregion *r) {
@@ -728,16 +875,20 @@ static void put_maps_line(struct pfs_buf *b, const struct ntregion *r) {
     uint64_t ino = 0xcbf29ce484222325ull;
     for (const char *c = r->name; *c; c++)
       ino = (ino ^ (uint8_t)*c) * 0x100000001b3ull;
-    pfs_printf(b, "%08llx-%08llx %s %08llx 08:01 %llu %s\n",
+    pfs_printf(b, "%08llx-%08llx %s %08llx 08:01 %-*llu %s\n",
                (unsigned long long)r->base, (unsigned long long)r->next,
                r->perms, (unsigned long long)r->off,
-               (unsigned long long)(ino & 0xffffff), r->name);
+               maps_pad(r), (unsigned long long)(ino & 0xffffff), r->name);
+  } else if (r->name) {
+    pfs_printf(b, "%08llx-%08llx %s %08llx 00:00 %-*d %s\n",
+               (unsigned long long)r->base, (unsigned long long)r->next,
+               r->perms, (unsigned long long)r->off, maps_pad(r), 0, r->name);
   } else {
     // the kernel prints a space after the inode even with no
     // pathname; parsers count on that sixth column existing
-    pfs_printf(b, "%08llx-%08llx %s %08llx 00:00 0 %s\n",
+    pfs_printf(b, "%08llx-%08llx %s %08llx 00:00 0 \n",
                (unsigned long long)r->base, (unsigned long long)r->next,
-               r->perms, (unsigned long long)r->off, r->name ? r->name : "");
+               r->perms, (unsigned long long)r->off);
   }
 }
 
@@ -746,9 +897,16 @@ static void maps_cb(void *ctx, const struct ntregion *r) {
 }
 
 static void gen_maps(struct pfs_buf *b, uint32_t pid) {
-  if (pid != pfs_self_pid())
+  if (pid == pfs_self_pid()) {
+    walk_regions(maps_cb, b);
     return;
-  walk_regions(maps_cb, b);
+  }
+  int64_t h = OpenProcess(kNtProcessQueryInformation | kNtProcessVmRead,
+                          false, pid);
+  if (!h)
+    return;
+  walk_regions_of(h, maps_cb, b);
+  CloseHandle(h);
 }
 
 // What the working set says about one region's pages, in bytes, asked in
@@ -779,7 +937,8 @@ static void region_ws(const struct ntregion *r, struct wsum *w) {
       if (a & 1) {
         w->rss += 4096;
         unsigned sc = (a >> 1) & 7;
-        if (a >> 15 & 1) {
+        // shared in linux's sense: mapped by another process too
+        if ((a >> 15 & 1) && sc > 1) {
           w->shared += 4096;
           w->pss += 4096 / (sc ? sc : 1);
         } else {
@@ -842,9 +1001,14 @@ static void smaps_cb(void *ctx, const struct ntregion *r) {
   put_maps_line(b, r);
   region_ws(r, &w);
   put_smaps_fields(b, &w, r->next - r->base, false);
-  pfs_printf(b, "THPeligible:    0\nVmFlags: rd%s%s mr mw me%s\n",
-             r->perms[1] == 'w' ? " wr" : "", r->perms[2] == 'x' ? " ex" : "",
-             r->perms[3] == 's' ? " sh ms" : " sd");
+  // a shared view of a read-only file may never be written: linux has it
+  // neither VM_SHARED nor VM_MAYWRITE
+  pfs_printf(b, "THPeligible:    0\nVmFlags:%s%s%s mr%s me%s\n",
+             r->perms[0] == 'r' ? " rd" : "", r->perms[1] == 'w' ? " wr" : "",
+             r->perms[2] == 'x' ? " ex" : "", r->rofile ? "" : " mw",
+             r->perms[3] != 's' ? " sd"
+             : r->rofile        ? " ms"
+                                : " sh ms");
 }
 
 static void gen_smaps(struct pfs_buf *b, uint32_t pid) {
@@ -965,8 +1129,15 @@ bool pfs_gen_pid_file(struct pfs_buf *b, uint32_t pid, const char *name) {
   // plenty of callers spell out the real thing
   if (!strcmp(name, "mounts"))
     return pfs_gen_top_file(b, "mounts");
-  if (!strcmp(name, "oom_score_adj") || !strcmp(name, "oom_score"))
+  if (!strcmp(name, "oom_score_adj"))
+    return pfs_printf(b, "%d\n", pid == pfs_self_pid() ? __oom_score_adj : 0),
+           true;
+  if (!strcmp(name, "oom_score"))
     return pfs_printf(b, "0\n"), true;
+  if (!strcmp(name, "coredump_filter"))
+    return pfs_printf(b, "%08x\n",
+                      pid == pfs_self_pid() ? __coredump_filter : 0x33u),
+           true;
 
   struct pidfacts f;
   gather(pid, &f);
@@ -1034,4 +1205,19 @@ long pfs_pid_link(uint32_t pid, const char *name, char *buf, size_t n) {
     r = (long)put_ntpath(buf, n, w, len);
   CloseHandle(h);
   return r;
+}
+
+// a thread id of this process, which linux lists as /proc/<tid>
+bool pfs_tid_is_ours(uint32_t tid) {
+  bool found = false;
+  _pthread_lock();
+  for (struct Dll *e = dll_first(_pthread_list); e;
+       e = dll_next(_pthread_list, e)) {
+    if ((uint32_t)_pthread_tid(POSIXTHREAD_CONTAINER(e)) == tid) {
+      found = true;
+      break;
+    }
+  }
+  _pthread_unlock();
+  return found;
 }

@@ -37,6 +37,8 @@ int statx(int dirfd, const char *path, int flags, unsigned mask,
   if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT |
                 AT_STATX_SYNC_TYPE))
     return einval();
+  if ((flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE)
+    return einval();
   if (mask & STATX__RESERVED)
     return einval();
   struct stat st;
@@ -61,13 +63,17 @@ int statx(int dirfd, const char *path, int flags, unsigned mask,
   statx_time(&out->stx_atime, st.st_atim);
   statx_time(&out->stx_ctime, st.st_ctim);
   statx_time(&out->stx_mtime, st.st_mtim);
-  if (st.st_birthtim.tv_sec || st.st_birthtim.tv_nsec) {
-    statx_time(&out->stx_btime, st.st_birthtim);
+  if (st.st_birthtime || st.st_birthtimensec) {
+    statx_time(&out->stx_btime,
+               (struct timespec){st.st_birthtime, st.st_birthtimensec});
     out->stx_mask |= STATX_BTIME;
   }
   out->stx_rdev_major = major(st.st_rdev);
   out->stx_rdev_minor = minor(st.st_rdev);
   out->stx_dev_major = major(st.st_dev);
   out->stx_dev_minor = minor(st.st_dev);
+  // the mount is told by the device it's on
+  out->stx_mnt_id = st.st_dev ? st.st_dev : 1;
+  out->stx_mask |= STATX_MNT_ID;
   return 0;
 }

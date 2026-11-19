@@ -64,14 +64,29 @@ textwindows static bool LooksLikeCosmoDrivePath(const char *s) {
 
 // "/xx/..." is a cosmos drive path if it exists there, otherwise a native
 // switch like "/nologo". "/x" and "/x/..." are drive spellings, handled
-// above, so the switch "/c" never becomes "C:\c"
-textwindows static bool IsExistingRootPath(const char *s) {
+// above, so the switch "/c" never becomes "C:\c". the spelling the
+// native program gets is the one the file calls use, so "/tmp/f" names
+// the host's temp directory and not a tmp on the cosmos drive
+textwindows static bool IsExistingRootPath(const char *s, char *out) {
   char16_t path16[PATH_MAX];
   if (s[0] != '/' || !s[1] || s[1] == '/')
     return false;
   if (isalpha(s[1]) && (s[2] == '/' || !s[2]))
     return false;
-  return __mkntpath(s, path16) != -1 && GetFileAttributes(path16) != -1u;
+  if (__mkntpath(s, path16) == -1 || GetFileAttributes(path16) == -1u)
+    return false;
+  char16_t *p = path16;
+  if (p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\') {
+    if (p[4] == 'U' && p[5] == 'N' && p[6] == 'C' && p[7] == '\\') {
+      p += 6;
+      p[0] = '\\';
+      p[1] = '\\';
+    } else {
+      p += 4;
+    }
+  }
+  tprecode16to8(out, PATH_MAX, p);
+  return true;
 }
 
 // Converts System V argv to Windows-style command line.
@@ -104,9 +119,10 @@ textwindows size_t mkntcmdline2(char16_t *cmdline, char *const argv[],
       APPEND(u' ');
     if (rewrite_paths &&
         ((LooksLikeCosmoDrivePath(argv[i]) && __ntdriveexists(argv[i][1])) ||
-         (!i && argv[i][0] == '/' && argv[i][1] && argv[i][1] != '/') ||
-         IsExistingRootPath(argv[i])) &&
+         (!i && argv[i][0] == '/' && argv[i][1] && argv[i][1] != '/')) &&
         __unixtodospath(argv[i], argbuf, PATH_MAX) != -1) {
+      arg = argbuf;
+    } else if (rewrite_paths && IsExistingRootPath(argv[i], argbuf)) {
       arg = argbuf;
     } else {
       arg = argv[i];

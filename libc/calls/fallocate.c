@@ -11,6 +11,7 @@
 #include "libc/sysv/consts/s.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
+#include "libc/intrin/fds.h"
 
 #define F_PREALLOCATE  42  // xnu fcntl
 #define F_ALLOCATEALL  4
@@ -35,6 +36,9 @@ static int fallocate_xnu(int fd, int64_t end, int64_t size) {
 
 static int fallocate_unix(int fd, int mode, int64_t offset, int64_t length) {
   struct stat st;
+  if (IsXnu() && fd < __get_pib()->fds.n &&
+      (__get_pib()->fds.p[fd].tftimer || __get_pib()->fds.p[fd].xnusigfd))
+    return enodev();
   if (fstat(fd, &st) == -1)
     return -1;
   if (S_ISFIFO(st.st_mode))

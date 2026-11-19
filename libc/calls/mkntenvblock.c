@@ -58,13 +58,19 @@ static textwindows int InsertString(struct EnvBuilder *env, const char *str) {
   if (!str)
     return 0;
 
-  // copy key=val to buf, spelling a unix path value the DOS way
+  // copy key=val to buf, spelling a unix path value the DOS way. win32
+  // wants an "=" in every entry; one without gets it (see __COSMO_NOEQ)
   var = env->buf + env->bufi;
+  bool eq = false;
   do {
     c = *str++;
-    if (env->bufi + 2 > 32767)
+    if (env->bufi + 3 > 32767)
       return e2big();
+    if (!c && !eq)
+      env->buf[env->bufi++] = '=';
     env->buf[env->bufi++] = c;
+    if (c == '=')
+      eq = true;
     if (c == '=' && str[0] == '/') {
       int n = __unixtodospath(str, env->buf + env->bufi, 32767 - env->bufi);
       if (n == -1)
@@ -137,7 +143,7 @@ textwindows int mkntenvblock(char16_t envblock[32767], char *const envp[],
   struct EnvBuilder env = {buf};
 
   // allocate string pointer array for sorting purposes
-  n = (CountStrings(envp) + CountStrings(extravars) + 1) * sizeof(char *);
+  n = (CountStrings(envp) + CountStrings(extravars) + 3) * sizeof(char *);
 #pragma GCC push_options
 #pragma GCC diagnostic ignored "-Walloca-larger-than="
 #pragma GCC diagnostic ignored "-Wanalyzer-out-of-bounds"
@@ -150,12 +156,44 @@ textwindows int mkntenvblock(char16_t envblock[32767], char *const envp[],
     return -1;
   if (InsertStrings(&env, extravars) == -1)
     return -1;
-  if (environ) {
+  // the ordinary variables put into the block for win32's sake, which
+  // a cosmo child takes back out of its environ (libc/runtime/stripcosmoenv.c)
+  char added[40] = "__COSMO_ADDED=";
+  if (extravars && __getenv((char **)extravars, "COSMOSDRIVE").s &&
+      !(envp && __getenv((char **)envp, "COSMOSDRIVE").s))
+    strlcat(added, "COSMOSDRIVE,", sizeof(added));
+  if (environ && !(envp && __getenv((char **)envp, "SYSTEMROOT").s)) {
     // https://jpassing.com/2009/12/28/the-hidden-danger-of-forgetting-to-specify-systemroot-in-a-custom-environment-block/
     e = __getenv(environ, "SYSTEMROOT");
-    if (e.s && InsertString(&env, environ[e.i]) == -1) {
-      return -1;
+    if (e.s) {
+      if (InsertString(&env, environ[e.i]) == -1)
+        return -1;
+      strlcat(added, "SYSTEMROOT,", sizeof(added));
     }
+  }
+  if (added[14]) {
+    added[strlen(added) - 1] = 0;
+    if (InsertString(&env, added) == -1)
+      return -1;
+  }
+  // the entries that had no "=" of their own, which the child restores
+  char noeq[256] = "__COSMO_NOEQ=";
+  size_t noeqlen = 13;
+  for (i = 0; envp && envp[i]; ++i) {
+    if (strchr(envp[i], '='))
+      continue;
+    size_t n = strlen(envp[i]);
+    if (noeqlen + n + 2 > sizeof(noeq))
+      break;
+    memcpy(noeq + noeqlen, envp[i], n);
+    noeqlen += n;
+    noeq[noeqlen++] = ',';
+    noeq[noeqlen] = 0;
+  }
+  if (noeqlen > 13) {
+    noeq[noeqlen - 1] = 0;
+    if (InsertString(&env, noeq) == -1)
+      return -1;
   }
 
   // copy utf-8 sorted string pointer array into contiguous utf-16 block

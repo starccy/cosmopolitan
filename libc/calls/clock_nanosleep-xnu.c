@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/assert.h"
+#include "libc/calls/calls.h"
 #include "libc/calls/struct/timespec.h"
 #include "libc/calls/struct/timespec.internal.h"
 #include "libc/calls/struct/timeval.h"
@@ -33,8 +34,31 @@
 #include "libc/thread/posixthread.internal.h"
 #include "libc/thread/thread.h"
 
+// a sleep on a cpu clock ends when that clock reaches the time asked,
+// which the wall clock only approximates; what's left is slept again
+static int CpuClockSleep(int clock, int flags, const struct timespec *req,
+                         struct timespec *rem) {
+  struct timespec now, target;
+  if (clock_gettime(clock, &now))
+    return -1;
+  target = (flags & TIMER_ABSTIME) ? *req : timespec_add(now, *req);
+  while (timespec_cmp(now, target) < 0) {
+    struct timespec rel = timespec_sub(target, now);
+    if (sys_clock_nanosleep_xnu(CLOCK_REALTIME, 0, &rel, 0) == -1) {
+      if (rem && !(flags & TIMER_ABSTIME) && !clock_gettime(clock, &now))
+        *rem = timespec_subz(target, now);
+      return -1;
+    }
+    if (clock_gettime(clock, &now))
+      return -1;
+  }
+  return 0;
+}
+
 int sys_clock_nanosleep_xnu(int clock, int flags, const struct timespec *req,
                             struct timespec *rem) {
+  if (clock == CLOCK_PROCESS_CPUTIME_ID || clock == CLOCK_THREAD_CPUTIME_ID)
+    return CpuClockSleep(clock, flags, req, rem);
 #ifdef __x86_64__
   if (flags & TIMER_ABSTIME) {
     int nerr;

@@ -35,73 +35,48 @@ static inline bool IsGraph(wint_t c) {
   return 0x21 <= c && c <= 0x7E;
 }
 
+// the extension of the last path component, lowercased into a word:
+// 0 when there is none, ~0u when it is longer than four characters or
+// not plain ascii (a name like .bashrc has none)
 static uint32_t GetFileExtension(const char16_t *s) {
   uint32_t w;
   size_t i, n;
   n = s ? strlen16(s) : 0;
   for (i = w = 0; n--;) {
     wint_t c = s[n];
-    if (!IsGraph(c))
+    if (c == '/' || c == '\\' || c == ':')
       return 0;
     if (c == '.')
-      break;
-    if (++i > 4)
-      return 0;
-    w <<= 8;
-    w |= kToLower[c];
+      return !n || s[n - 1] == '/' || s[n - 1] == '\\' || s[n - 1] == ':' ? 0
+                                                                          : w;
+    if (!IsGraph(c) || ++i > 4)
+      w = ~0u;
+    else if (w != ~0u)
+      w = w << 8 | kToLower[c];
   }
-  return w;
+  return 0;
 }
 
-// whether the file name alone says if it's an executable: 1 or 0 when
-// it does, -1 when the first two bytes have to be looked at
+// whether the file name alone says if it's an executable, the way
+// PATHEXT does for the native shells: 1 for .com .exe .bat .cmd, -1
+// when there's no extension and the first two bytes have to be looked
+// at, 0 for everything else, scripts and .dll included. a mode stored
+// by chmod() overrides it, see lxmode-nt.c
 textwindows int IsWindowsExecutableName(const char16_t *path) {
-  // shaves away 100ms of gnu make latency in cosmo monorepo
-  uint32_t ext;
-  if (!IsTiny() && (ext = GetFileExtension(path))) {
-    if (ext == EXT("c") ||      // c code
-        ext == EXT("cc") ||     // c++ code
-        ext == EXT("cpp") ||    // c++ code
-        ext == EXT("h") ||      // c/c++ header
-        ext == EXT("hpp") ||    // c++ header
-        ext == EXT("s") ||      // assembly code
-        ext == EXT("o") ||      // object file
-        ext == EXT("a") ||      // static library
-        ext == EXT("rs") ||     // rust code
-        ext == EXT("rlib") ||   // rust library
-        ext == EXT("md") ||     // markdown
-        ext == EXT("txt") ||    // text
-        ext == EXT("toml") ||   // config
-        ext == EXT("json") ||   // data
-        ext == EXT("yml") ||    // config
-        ext == EXT("yaml") ||   // config
-        ext == EXT("xml") ||    // data
-        ext == EXT("html") ||   // markup
-        ext == EXT("css") ||    // stylesheet
-        ext == EXT("lock") ||   // lock file
-        ext == EXT("log") ||    // log
-        ext == EXT("csv") ||    // data
-        ext == EXT("png") ||    // image
-        ext == EXT("jpg") ||    // image
-        ext == EXT("gif") ||    // image
-        ext == EXT("svg") ||    // image
-        ext == EXT("pdf") ||    // document
-        ext == EXT("zip") ||    // archive
-        ext == EXT("gz") ||     // archive
-        ext == EXT("tar")) {    // archive
-      return 0;
-    }
-    if (ext == EXT("com") ||  // mz executable
-        ext == EXT("exe") ||  // mz executable
-        ext == EXT("sh")) {   // bourne shells
-      return 1;
-    }
-  }
-  return -1;
+  uint32_t ext = GetFileExtension(path);
+  if (!ext)
+    return -1;
+  if (ext == EXT("com") || ext == EXT("exe") || ext == EXT("bat") ||
+      ext == EXT("cmd"))
+    return 1;
+  return 0;
 }
 
-// checks if file should be considered an executable on windows
-textwindows int IsWindowsExecutable(int64_t handle, const char16_t *path) {
+// checks if file should be considered an executable on windows. `own`
+// says the handle is the caller's alone, whose file pointer nobody else
+// reads through
+textwindows int IsWindowsExecutableHandle(int64_t handle, const char16_t *path,
+                                          bool own) {
   int byname = IsWindowsExecutableName(path);
   if (byname != -1)
     return byname;
@@ -117,7 +92,7 @@ textwindows int IsWindowsExecutable(int64_t handle, const char16_t *path) {
     struct NtOverlapped overlap = {.hEvent = hEvent};
     // a synchronous handle's file pointer is moved by the read, and it
     // may be the one a host library or the c runtime reads through
-    bool32 keep = SetFilePointerEx(handle, 0, &pos, kNtFileCurrent);
+    bool32 keep = !own && SetFilePointerEx(handle, 0, &pos, kNtFileCurrent);
     if (!ReadFile(handle, buf, 2, &got, &overlap) &&
         GetLastError() == kNtErrorIoPending) {
       GetOverlappedResult(handle, &overlap, &got, true);
@@ -128,7 +103,9 @@ textwindows int IsWindowsExecutable(int64_t handle, const char16_t *path) {
   }
   ALLOW_SIGNALS;
 
-  // it's an executable if it starts with `MZ` or `#!`
-  return (buf[0] == 'M' && buf[1] == 'Z') ||  //
-         (buf[0] == '#' && buf[1] == '!');
+  return (buf[0] == '#' && buf[1] == '!') || (buf[0] == 'M' && buf[1] == 'Z');
+}
+
+textwindows int IsWindowsExecutable(int64_t handle, const char16_t *path) {
+  return IsWindowsExecutableHandle(handle, path, false);
 }

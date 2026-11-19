@@ -16,7 +16,14 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include "libc/calls/internal.h"
+#include "libc/intrin/weaken.h"
+#include "libc/dce.h"
+#include "libc/intrin/fds.h"
 #include "libc/sysv/consts/f.h"
+#include "libc/sysv/consts/o.h"
+#include "libc/sysv/errfuns.h"
+#include "libc/sysv/pib.h"
 
 #undef fcntl
 
@@ -77,7 +84,15 @@ int fcntl(int fd, int cmd, ...) {
   va_start(va, cmd);
   arg = va_arg(va, uintptr_t);
   va_end(va);
-  if (cmd == F_GETFL) {
+  if (cmd != F_GETFD && cmd != F_SETFD && cmd != F_DUPFD &&
+      cmd != F_DUPFD_CLOEXEC && cmd != F_GETFL &&
+      ((IsWindows() && __isfdopen(fd) &&
+        (__get_pib()->fds.p[fd].flags & _O_PATH)) ||
+       (__opath_xnu(fd) & 1))) {
+    return ebadf();
+  } else if ((IsXnu() || IsWindows()) && (cmd == 1033 || cmd == 1034)) {
+    return __memfd_fcntl(fd, cmd, arg);  // F_ADD_SEALS, F_GET_SEALS
+  } else if (cmd == F_GETFL) {
     return __fcntl_getfl(fd);
   } else if (cmd == F_GETFD) {
     return __fcntl_getfd(fd);
@@ -89,7 +104,8 @@ int fcntl(int fd, int cmd, ...) {
     return __fcntl_dupfd(fd, arg);
   } else if (cmd == F_DUPFD_CLOEXEC) {
     return __fcntl_dupfd_cloexec(fd, arg);
-  } else if (cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW) {
+  } else if (cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW ||
+             cmd == F_OFD_GETLK || cmd == F_OFD_SETLK || cmd == F_OFD_SETLKW) {
     return __fcntl_lock(fd, cmd, arg);
   } else {
     return __fcntl_misc(fd, cmd, arg);

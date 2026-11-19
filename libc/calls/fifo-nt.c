@@ -1,5 +1,6 @@
 #include "libc/calls/fifo.internal.h"
 #include "libc/calls/internal.h"
+#include "libc/calls/pipesz.internal.h"
 #include "libc/calls/state.internal.h"
 #include "libc/calls/struct/sigset.internal.h"
 #include "libc/calls/syscall_support-nt.internal.h"
@@ -58,7 +59,11 @@
 
 #define kNtPipeClosingState 4
 
-#define MAKEDEV(major, minor) ((uint64_t)(major) << 32 | (minor))
+// linux's layout (glibc's makedev), since programs built against the
+// linux abi split st_dev with that formula and statx hands out the parts
+#define MAKEDEV(major, minor)                                              \
+  ((uint64_t)((major) & 0xfffff000) << 32 | ((major) & 0x00000fff) << 8 | \
+   ((minor) & 0xffffff00) << 12 | ((minor) & 0x000000ff))
 
 struct FifoSlot {
   uint32_t pid;
@@ -69,6 +74,7 @@ struct FifoSlot {
 
 struct FifoReg {
   uint32_t gen;
+  uint32_t pipesz;  // F_SETPIPE_SZ as last set, 0 for the default
   uint32_t rjoin;  // the last generation a reader came to
   uint32_t wjoin;  // the last generation a writer came to
   struct FifoSlot slot[FIFO_SLOTS];
@@ -410,8 +416,9 @@ textwindows static uint32_t fifo_create(struct Fifo *fo, struct FifoReg *reg, in
   char16_t name[96];
   fifo_name(name, u"\\\\.\\pipe\\", fo, u"", gen);
   if ((*r = CreateNamedPipe(name, kNtPipeAccessInbound | kNtFileFlagOverlapped,
-                            kNtPipeTypeByte | kNtPipeReadmodeByte, 1, 65536,
-                            65536, 0, rinherit ? &kNtIsInheritable : 0)) ==
+                            kNtPipeTypeByte | kNtPipeReadmodeByte, 1,
+                            PIPE_MAX_SZ, PIPE_MAX_SZ, 0,
+                            rinherit ? &kNtIsInheritable : 0)) ==
       -1) {
     __winerr();
     return 0;
@@ -766,6 +773,41 @@ textwindows ssize_t __fifo_read_nt(int fd, void *data, size_t size,
     SetLastError(e);
     return -2;
   }
+}
+
+// the fifo's capacity, set to `size` when that's nonzero; 0 when `f`
+// isn't one of ours or its registry can't be reached
+textwindows int __fifo_pipesz_nt(struct Fd *f, int size) {
+  struct Fifo *fo;
+  struct FifoReg *reg;
+  if (!(fo = fifo_adopt(f)) || !(reg = fifo_lock(fo)))
+    return 0;
+  if (size)
+    reg->pipesz = size;
+  int rc = reg->pipesz ? reg->pipesz : PIPE_DEFAULT_SZ;
+  fifo_unlock(fo, reg);
+  return rc;
+}
+
+// the read handle of an entry of this process that pairs with the
+// fifo's write handle `wh`: 0 when none does, -1 when one is being
+// closed. looked through without the lock, see pipesz-nt.c
+textwindows int64_t __fifo_reader_nt(struct Fd *f, int64_t wh) {
+  if (!f->fifo)
+    return 0;
+  uint32_t gen = fifo_gen_of(wh, 0, 0);
+  struct Fds *fds = &__get_pib()->fds;
+  for (unsigned i = 0; i < fds->n; ++i) {
+    struct Fd *g = fds->p + i;
+    if (g == f || g->fifo != f->fifo || (g->flags & O_ACCMODE) == O_WRONLY)
+      continue;
+    int kind = atomic_load_explicit(&g->kind, memory_order_acquire);
+    if (kind == kFdReserved)
+      return -1;
+    if (kind == kFdFile && fifo_gen_of(g->handle, 0, 0) == gen)
+      return g->handle;
+  }
+  return 0;
 }
 
 textwindows int64_t __fifo_write_handle_nt(struct Fd *f) {

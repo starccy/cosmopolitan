@@ -37,11 +37,13 @@ void __stat2cosmo(struct stat *restrict st, const union metastat *ms) {
       st->st_atim = ms->linux.st_atim;
       st->st_mtim = ms->linux.st_mtim;
       st->st_ctim = ms->linux.st_ctim;
-      st->st_birthtim = st->st_ctim;
+      struct timespec birth = st->st_ctim;
       if (st->st_atim.tv_sec < st->st_ctim.tv_sec)
-        st->st_birthtim = st->st_atim;
+        birth = st->st_atim;
       if (st->st_mtim.tv_sec < st->st_ctim.tv_sec)
-        st->st_birthtim = st->st_mtim;
+        birth = st->st_mtim;
+      st->st_birthtime = birth.tv_sec;
+      st->st_birthtimensec = birth.tv_nsec;
     } else if (IsXnu()) {
       st->st_dev = ms->xnu.st_dev;
       st->st_ino = ms->xnu.st_ino;
@@ -58,7 +60,8 @@ void __stat2cosmo(struct stat *restrict st, const union metastat *ms) {
       st->st_atim = ms->xnu.st_atim;
       st->st_mtim = ms->xnu.st_mtim;
       st->st_ctim = ms->xnu.st_ctim;
-      st->st_birthtim = ms->xnu.st_birthtim;
+      st->st_birthtime = ms->xnu.st_birthtim.tv_sec;
+      st->st_birthtimensec = ms->xnu.st_birthtim.tv_nsec;
     } else if (IsFreebsd()) {
       st->st_dev = ms->freebsd.st_dev;
       st->st_ino = ms->freebsd.st_ino;
@@ -75,7 +78,8 @@ void __stat2cosmo(struct stat *restrict st, const union metastat *ms) {
       st->st_atim = ms->freebsd.st_atim;
       st->st_mtim = ms->freebsd.st_mtim;
       st->st_ctim = ms->freebsd.st_ctim;
-      st->st_birthtim = ms->freebsd.st_birthtim;
+      st->st_birthtime = ms->freebsd.st_birthtim.tv_sec;
+      st->st_birthtimensec = ms->freebsd.st_birthtim.tv_nsec;
     } else if (IsOpenbsd()) {
       st->st_dev = ms->openbsd.st_dev;
       st->st_ino = ms->openbsd.st_ino;
@@ -92,7 +96,8 @@ void __stat2cosmo(struct stat *restrict st, const union metastat *ms) {
       st->st_atim = ms->openbsd.st_atim;
       st->st_mtim = ms->openbsd.st_mtim;
       st->st_ctim = ms->openbsd.st_ctim;
-      st->st_birthtim = ms->openbsd.st_ctim;
+      st->st_birthtime = ms->openbsd.st_ctim.tv_sec;
+      st->st_birthtimensec = ms->openbsd.st_ctim.tv_nsec;
     } else if (IsNetbsd()) {
       st->st_dev = ms->netbsd.st_dev;
       st->st_ino = ms->netbsd.st_ino;
@@ -109,7 +114,8 @@ void __stat2cosmo(struct stat *restrict st, const union metastat *ms) {
       st->st_atim = ms->netbsd.st_atim;
       st->st_mtim = ms->netbsd.st_mtim;
       st->st_ctim = ms->netbsd.st_ctim;
-      st->st_birthtim = ms->netbsd.st_birthtim;
+      st->st_birthtime = ms->netbsd.st_birthtim.tv_sec;
+      st->st_birthtimensec = ms->netbsd.st_birthtim.tv_nsec;
     }
   }
 }

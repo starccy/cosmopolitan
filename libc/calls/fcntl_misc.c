@@ -18,11 +18,18 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/dce.h"
+#include "libc/intrin/kprintf.h"
+#include "libc/runtime/runtime.h"
+#include "libc/limits.h"
+#include "libc/errno.h"
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/strace.h"
 #include "libc/sysv/consts/f.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/calls/fasync.internal.h"
 #include "libc/calls/internal.h"
+#include "libc/calls/state.internal.h"
+#include "libc/calls/pipesz.internal.h"
 #include "libc/nt/enum/filetype.h"
 #include "libc/nt/files.h"
 #include "libc/calls/calls.h"
@@ -38,29 +45,33 @@ int __fcntl_misc(int fd, int cmd, ...) {
   arg = va_arg(va, uintptr_t);
   va_end(va);
   if (IsWindows() && (cmd == F_GETPIPE_SZ || cmd == F_SETPIPE_SZ)) {
-    if (!__isfdopen(fd)) {
-      rc = ebadf();
-    } else if (!__isfdkind(fd, kFdFile) ||
-               GetFileType(__get_pib()->fds.p[fd].handle) != kNtFileTypePipe) {
-      rc = ebadf();
-    } else if (cmd == F_GETPIPE_SZ) {
-      rc = 65536;  // what pipe-nt.c makes them with
-    } else {
-      rc = eperm();  // a pipe's buffer is sized when it's made
-    }
+    rc = __pipe_fcntl_sz_nt(fd, cmd, arg);
   } else if (IsXnu() && (cmd == F_GETPIPE_SZ || cmd == F_SETPIPE_SZ)) {
-    // a pipe grows to 64kb for a big write and no further
+    // a pipe grows to 64kb for a big write and no further. a named fifo
+    // is a unix socket pair underneath and holds 8kb
     struct stat st;
     if (fstat(fd, &st) == -1) {
       rc = -1;
     } else if (!S_ISFIFO(st.st_mode)) {
       rc = ebadf();
-    } else if (cmd == F_GETPIPE_SZ || arg <= 65536) {
-      rc = 65536;
+    } else if (cmd == F_SETPIPE_SZ && arg > 1u << 31) {
+      rc = einval();  // past what linux rounds up to a power of two
     } else {
-      rc = eperm();
+      int cap = st.st_dev ? 8192 : 65536;
+      rc = cmd == F_GETPIPE_SZ || arg <= cap ? cap : eperm();
     }
+  } else if (IsWindows() && (cmd == F_SETOWN || cmd == F_GETOWN ||
+                             cmd == F_SETOWN_EX || cmd == F_GETOWN_EX ||
+                             cmd == F_SETSIG || cmd == F_GETSIG)) {
+    rc = __fasync_fcntl(fd, cmd, arg);
   } else if (IsWindows() || IsMetal()) {
+    rc = einval();
+  } else if (IsXnu() && (cmd == F_SETOWN || cmd == F_GETOWN ||
+                          cmd == F_SETOWN_EX || cmd == F_GETOWN_EX ||
+                          cmd == F_SETSIG || cmd == F_GETSIG)) {
+    rc = __fasync_fcntl_xnu(fd, cmd, arg);
+  } else if (!IsLinux() && (cmd == F_SETSIG || cmd == F_GETSIG ||
+                            cmd == F_SETOWN_EX || cmd == F_GETOWN_EX)) {
     rc = einval();
   } else {
     rc = __sys_fcntl(fd, cmd, arg);

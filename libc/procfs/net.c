@@ -3,6 +3,14 @@
 #include "libc/nt/thunk/msabi.h"
 #include "libc/procfs/internal.h"
 #include "libc/procfs/xnu.internal.h"
+#include "libc/calls/struct/stat.h"
+#include "libc/sock/internal.h"
+#include "libc/sock/sock.h"
+#include "libc/sock/struct/sockaddr.h"
+#include "libc/sock/struct/sockaddr6.h"
+#include "libc/sysv/consts/af.h"
+#include "libc/sysv/consts/sock.h"
+#include "libc/sysv/pib.h"
 
 // /proc/net/{tcp,tcp6,udp,udp6}, and the socket-ownership facts behind
 // /proc/<pid>/fd. NT keeps both in GetExtendedTcpTable/GetExtendedUdpTable,
@@ -166,9 +174,11 @@ static void *fetch(GetExtTableF f, uint32_t af, uint32_t cls) {
   return 0;
 }
 
-static void net_refresh_locked(void) {
+static void own_udp(void);
+
+static void net_refresh_locked(bool force) {
   int64_t t = pfs_now_ms();
-  if (g_net_ms && t - g_net_ms < NET_REFRESH_MS)
+  if (!force && g_net_ms && t - g_net_ms < NET_REFRESH_MS)
     return;
 
   GetExtTableF tcp =
@@ -209,7 +219,110 @@ static void net_refresh_locked(void) {
       add_row(1, 6, 0x07, r[i].pid, r[i].laddr, nt_port(r[i].lport), zero, 0);
     free(b);
   }
+  own_udp();
   g_net_ms = pfs_now_ms();
+}
+
+// an inet socket's two ends, as getsockname() and getpeername() say
+static void sock_ends(int fd, uint8_t laddr[16], uint16_t *lport,
+                      uint8_t raddr[16], uint16_t *rport) {
+  struct sockaddr_storage ss;
+  uint32_t sl;
+  memset(laddr, 0, 16);
+  memset(raddr, 0, 16);
+  *lport = *rport = 0;
+  for (int peer = 0; peer < 2; peer++) {
+    sl = sizeof ss;
+    if ((peer ? getpeername : getsockname)(fd, (struct sockaddr *)&ss, &sl))
+      continue;
+    uint8_t *a = peer ? raddr : laddr;
+    uint16_t *port = peer ? rport : lport;
+    if (ss.ss_family == AF_INET) {
+      struct sockaddr_in *in = (struct sockaddr_in *)&ss;
+      memcpy(a, &in->sin_addr, 4);
+      *port = ntohs(in->sin_port);
+    } else if (ss.ss_family == AF_INET6) {
+      struct sockaddr_in6 *in = (struct sockaddr_in6 *)&ss;
+      memcpy(a, &in->sin6_addr, 16);
+      *port = ntohs(in->sin6_port);
+    }
+  }
+}
+
+// the udp table has no remote end: this process's own sockets get theirs
+// from the descriptor, and a connected one shows established, as on linux
+static void own_udp(void) {
+  int e = errno;
+  uint32_t me = pfs_self_pid();
+  int n = __get_pib()->fds.n;
+  for (int fd = 0; fd < n; fd++) {
+    struct Fd *f = __get_pib()->fds.p + fd;
+    if (f->kind != kFdSocket || f->type != SOCK_DGRAM ||
+        (f->family != AF_INET && f->family != AF_INET6))
+      continue;
+    uint8_t family = f->family == AF_INET6 ? 6 : 4;
+    uint8_t laddr[16], raddr[16];
+    uint16_t lport, rport;
+    sock_ends(fd, laddr, &lport, raddr, &rport);
+    for (int i = 0; i < g_nrows; i++) {
+      struct row *r = &g_rows[i];
+      if (r->proto != 1 || r->family != family || r->pid != me ||
+          r->lport != lport || memcmp(r->laddr, laddr, family == 4 ? 4 : 16))
+        continue;
+      memcpy(r->raddr, raddr, 16);
+      r->rport = rport;
+      if (rport)
+        r->state = 0x01;
+      r->inode = pfs_net_inode(1, family, me, lport, rport, r->laddr, r->raddr);
+      break;
+    }
+  }
+  errno = e;
+}
+
+// linux pads the ipv4 lines of these files to a fixed width
+static void line_pad(struct pfs_buf *b, size_t start, size_t width) {
+  while (b->n - start < width)
+    pfs_put(b, " ", 1);
+}
+
+// /proc/net/unix: the unix sockets of this process, which is what the
+// descriptor table can see. linux's state is connected (it has a peer)
+// or not, whatever the type
+static void net_unix(struct pfs_buf *b) {
+  pfs_printf(b, "Num       RefCount Protocol Flags    Type St Inode Path\n");
+  int e = errno;
+  int n = __get_pib()->fds.n;
+  for (int fd = 0; fd < n; fd++) {
+    struct Fd *f = __get_pib()->fds.p + fd;
+    if (!((f->kind == kFdSocket && f->family == AF_UNIX) || __sockpair_nt(f)))
+      continue;
+    int type = f->type & 0xff;
+    struct sockaddr_un un;
+    uint32_t ul = sizeof(un);
+    bool named = !getsockname(fd, (struct sockaddr *)&un, &ul) &&
+                 ul > offsetof(struct sockaddr_un, sun_path);
+    struct sockaddr_storage peer;
+    uint32_t pl = sizeof(peer);
+    bool conn = __sockpair_nt(f) || !getpeername(fd, (struct sockaddr *)&peer, &pl);
+    bool listening = f->listening;
+    int st = conn && !listening ? 3 : 1;
+    struct stat s;
+    unsigned long long ino = !fstat(fd, &s) ? s.st_ino : 0;
+    pfs_printf(b, "%016llx: %08X %08X %08X %04X %02X %llu", ino,
+               listening ? 2 : 1, 0, listening ? 0x10000 : 0, type, st, ino);
+    if (named) {
+      size_t plen = ul - offsetof(struct sockaddr_un, sun_path);
+      if (un.sun_path[0]) {
+        pfs_printf(b, " %s", un.sun_path);
+      } else if (plen > 1) {
+        pfs_put(b, " @", 2);
+        pfs_put(b, un.sun_path + 1, strnlen(un.sun_path + 1, plen - 1));
+      }
+    }
+    pfs_put(b, "\n", 1);
+  }
+  errno = e;
 }
 
 // Linux prints an address as the %08X of each 4-byte group read in host
@@ -238,10 +351,8 @@ bool pfs_gen_net_file(struct pfs_buf *b, const char *name) {
     return gen_net_arp(b), true;
   if (!strcmp(name, "snmp"))
     return gen_net_snmp(b), true;
-  if (!strcmp(name, "unix"))  // header only: NT cannot enumerate these
-    return pfs_printf(b, "Num       RefCount Protocol Flags    Type St "
-                         "Inode Path\n"),
-           true;
+  if (!strcmp(name, "unix"))
+    return net_unix(b), true;
   if (!strcmp(name, "tcp"))
     proto = 0, family = 4;
   else if (!strcmp(name, "tcp6"))
@@ -253,37 +364,56 @@ bool pfs_gen_net_file(struct pfs_buf *b, const char *name) {
   else
     return false;
 
-  // the text of each of the four files is kept from one table refresh to
-  // the next: a thousand rows format in most of a millisecond
-  static struct pfs_buf text[4];
-  static int64_t text_ms[4];
-  int slot = proto * 2 + (family == 6);
+  // what this process just did is in the table: it's read again
   pthread_mutex_lock(&g_net_lock);
-  net_refresh_locked();
-  struct pfs_buf *t = &text[slot];
-  if (text_ms[slot] != g_net_ms || t->oom) {
-    pfs_buf_free(t);
+  net_refresh_locked(true);
+  struct pfs_buf text = {0}, *t = &text;
+  bool tcp = !proto, v6 = family == 6;
+  size_t start = t->n;
+  if (v6)
+    pfs_printf(t, "  sl  local_address                         remote_address"
+                  "                        st tx_queue rx_queue tr tm->when "
+                  "retrnsmt   uid  timeout inode%s",
+               tcp ? "" : " ref pointer drops");
+  else if (tcp)
     pfs_printf(t, "  sl  local_address rem_address   st tx_queue rx_queue "
-                  "tr tm->when retrnsmt   uid  timeout inode\n");
-    int sl = 0;
+                  "tr tm->when retrnsmt   uid  timeout inode");
+  else
+    pfs_printf(t, "   sl  local_address rem_address   st tx_queue rx_queue "
+                  "tr tm->when retrnsmt   uid  timeout inode ref pointer "
+                  "drops");
+  if (!v6)
+    line_pad(t, start, tcp ? 149 : 127);
+  pfs_put(t, "\n", 1);
+  uint32_t me = pfs_self_pid();
+  unsigned uid = geteuid();
+  int sl = 0;
+  // linux lists the listeners first
+  for (int pass = 0; pass < (tcp ? 2 : 1); pass++)
     for (int i = 0; i < g_nrows; i++) {
       struct row *r = &g_rows[i];
       if (r->proto != proto || r->family != family)
         continue;
-      pfs_printf(t, "%4d: ", sl++);
+      if (tcp && (pass == 0) != (r->state == 0x0a))
+        continue;
+      start = t->n;
+      pfs_printf(t, tcp ? "%4d: " : "%5d: ", sl++);
       emit_addr(t, r->laddr, family);
       pfs_printf(t, ":%04X ", r->lport);
       emit_addr(t, r->raddr, family);
       pfs_printf(t,
-                 ":%04X %02X 00000000:00000000 00:00000000 00000000     0"
-                 "        0 %llu 1 0000000000000000 0 0 0 0 0\n",
-                 r->rport, r->state, (unsigned long long)r->inode);
+                 ":%04X %02X 00000000:00000000 00:00000000 00000000 %5u"
+                 "        0 %llu 1 0000000000000000 0 0 0 0 0",
+                 r->rport, r->state, r->pid == me ? uid : 0,
+                 (unsigned long long)r->inode);
+      if (!v6)
+        line_pad(t, start, tcp ? 149 : 127);
+      pfs_put(t, "\n", 1);
     }
-    text_ms[slot] = g_net_ms;
-  }
   bool ok = !t->oom;
   if (ok)
     pfs_put(b, t->p, t->n);
+  pfs_buf_free(t);
   pthread_mutex_unlock(&g_net_lock);
   return ok;
 }
@@ -293,7 +423,7 @@ int pfs_net_fds_of(uint32_t pid, uint64_t **out) {
   if (IsXnuSilicon())
     return 0;  // no socket table source wired up yet
   pthread_mutex_lock(&g_net_lock);
-  net_refresh_locked();
+  net_refresh_locked(false);
   int n = 0;
   for (int i = 0; i < g_nrows; i++)
     if (g_rows[i].pid == pid)

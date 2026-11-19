@@ -1,5 +1,13 @@
 #include "libc/calls/calls.h"
+#include "libc/calls/struct/stat.h"
+#include "libc/intrin/fds.h"
+#include "libc/sock/internal.h"
+#include "libc/sysv/pib.h"
+#include "libc/intrin/maps.h"
+#include "libc/sysv/consts/prot.h"
+#include "libc/sysv/consts/map.h"
 #include "libc/procfs/internal.h"
+#include "libc/sysv/consts/pr.h"
 #include "libc/procfs/xnu.internal.h"
 #include "libc/sock/sock.h"
 #include "libc/sock/struct/sockaddr.h"
@@ -8,6 +16,11 @@
 #include "libc/sysv/consts/so.h"
 #include "libc/sysv/consts/sock.h"
 #include "libc/sysv/consts/sol.h"
+#include "libc/str/str.h"
+#include "libc/intrin/atomic.h"
+#include "libc/intrin/weaken.h"
+
+extern atomic_uint __tcp_snmp_xnu[5];
 
 // The XNU generators: the same files the NT ones emit, out of what
 // libSystem answers. Shapes and field positions mirror pid.c and
@@ -26,6 +39,7 @@ static uint64_t ns_jiffies(uint64_t ns) {
 // /proc/<pid>/*
 
 struct facts {
+  bool zombie;  // the kernel record says SZOMB, whatever libproc answers
   bool have_bsd, have_task, have_ru, have_vm;
   struct xnu_proc_bsdinfo bi;
   struct xnu_proc_taskinfo ti;
@@ -71,15 +85,22 @@ static void gather(uint32_t pid, struct facts *f) {
   f->have_bsd = pfs_xnu_bsdinfo(pid, &f->bi);
   f->have_task = pfs_xnu_taskinfo(pid, &f->ti);
   f->have_ru = pfs_xnu_rusage(pid, &f->ru);
+  f->zombie = pfs_xnu_zombie(pid);
   if (pid == pfs_self_pid())
     self_regions(f);
 }
 
 static char state_of(const struct facts *f) {
+  if (f->zombie)
+    return 'Z';
   if (!f->have_bsd)
     return 'S';
   switch (f->bi.pbi_status) {  // SRUN..SZOMB, <sys/proc.h>
     case 2:
+      // xnu keeps a process runnable whatever its threads do; linux
+      // calls it sleeping when none of them runs
+      if (f->have_task && f->ti.pti_numrunning == 0)
+        return 'S';
       return 'R';
     case 4:
       return 'T';
@@ -116,8 +137,8 @@ static void gen_stat(struct pfs_buf *b, uint32_t pid, const struct pfs_proc *p,
   uint32_t pgid = f->have_bsd ? f->bi.pbi_pgid : pid;
   int sid = getsid(pid);
   pfs_printf(b, "%u (%s) %c %u %u %u 0 -1 0 %u 0 0 0 ", pid, p->comm,
-             state_of(f), p->ppid, pgid, sid > 0 ? (uint32_t)sid : pid,
-             minflt);
+             p->zombie ? 'Z' : state_of(f), p->ppid, pgid,
+             sid > 0 ? (uint32_t)sid : pid, minflt);
   pfs_printf(b, "%llu %llu 0 0 20 0 %u 0 %llu %llu %llu ",
              (unsigned long long)utime, (unsigned long long)stime, threads,
              (unsigned long long)start_jiffies(f), (unsigned long long)vsize,
@@ -132,7 +153,7 @@ static void gen_status(struct pfs_buf *b, uint32_t pid,
   unsigned gid = f->have_bsd ? f->bi.pbi_gid : 0;
   uint64_t vsize = f->have_task ? f->ti.pti_virtual_size : 0;
   uint64_t rss = f->have_task ? f->ti.pti_resident_size : 0;
-  char st = state_of(f);
+  char st = p->zombie ? 'Z' : state_of(f);
   pfs_printf(b, "Name:\t%s\n", p->comm);
   pfs_printf(b, "Umask:\t0022\n");
   pfs_printf(b, "State:\t%c (%s)\n", st,
@@ -144,7 +165,18 @@ static void gen_status(struct pfs_buf *b, uint32_t pid,
   pfs_printf(b, "TracerPid:\t0\n");
   pfs_printf(b, "Uid:\t%u\t%u\t%u\t%u\n", uid, uid, uid, uid);
   pfs_printf(b, "Gid:\t%u\t%u\t%u\t%u\n", gid, gid, gid, gid);
-  pfs_printf(b, "FDSize:\t64\nGroups:\t%u\n", gid);
+  pfs_printf(b, "FDSize:\t64\nGroups:\t");
+  if (pid == pfs_self_pid()) {
+    unsigned groups[64];
+    int ng = getgroups(ARRAYLEN(groups), groups);
+    for (int i = 0; i < ng; i++)
+      pfs_printf(b, "%u ", (unsigned)groups[i]);
+    if (ng <= 0)
+      pfs_printf(b, "%u ", gid);
+  } else {
+    pfs_printf(b, "%u ", gid);
+  }
+  pfs_printf(b, "\n");
   pfs_printf(b, "VmPeak:\t%8llu kB\nVmSize:\t%8llu kB\n",
              (unsigned long long)(vsize / 1024),
              (unsigned long long)(vsize / 1024));
@@ -184,9 +216,11 @@ static void gen_status(struct pfs_buf *b, uint32_t pid,
              "ShdPnd:\t0000000000000000\nSigBlk:\t%016llx\n"
              "SigIgn:\t%016llx\nSigCgt:\t%016llx\n"
              "CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\n"
-             "CapEff:\t0000000000000000\n",
+             "CapEff:\t0000000000000000\n"
+             "NoNewPrivs:\t%d\n",
              (unsigned long long)blk, (unsigned long long)ign,
-             (unsigned long long)cgt);
+             (unsigned long long)cgt,
+             pid == pfs_self_pid() ? prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) : 0);
   // XNU counts switches, not why they happened
   pfs_printf(b,
              "voluntary_ctxt_switches:\t%llu\n"
@@ -214,14 +248,20 @@ static void gen_statm(struct pfs_buf *b, const struct facts *f) {
       (unsigned long long)(exe / pg), (unsigned long long)(data / pg));
 }
 
-static void gen_io(struct pfs_buf *b, const struct facts *f) {
+// our own calls are counted (thread.c); anyone else's bytes are the
+// kernel's disk figures
+static void gen_io(struct pfs_buf *b, uint32_t pid, const struct facts *f) {
   uint64_t rd = f->have_ru ? f->ru.ri_diskio_bytesread : 0;
   uint64_t wr = f->have_ru ? f->ru.ri_diskio_byteswritten : 0;
+  uint64_t io[4] = {rd, wr, 0, 0};
+  if (pid == pfs_self_pid())
+    pfs_self_io(io);
   pfs_printf(b,
-             "rchar: %llu\nwchar: %llu\nsyscr: 0\nsyscw: 0\n"
+             "rchar: %llu\nwchar: %llu\nsyscr: %llu\nsyscw: %llu\n"
              "read_bytes: %llu\nwrite_bytes: %llu\n"
              "cancelled_write_bytes: 0\n",
-             (unsigned long long)rd, (unsigned long long)wr,
+             (unsigned long long)io[0], (unsigned long long)io[1],
+             (unsigned long long)io[2], (unsigned long long)io[3],
              (unsigned long long)rd, (unsigned long long)wr);
 }
 
@@ -235,6 +275,9 @@ static void gen_cmdline(struct pfs_buf *b, uint32_t pid) {
       pfs_put(b, __argv[i], strlen(__argv[i]) + 1);
     return;
   }
+  // a zombie's is empty, its memory being gone
+  if (pfs_xnu_zombie(pid))
+    return;
   char *raw;
   size_t len;
   if (!pfs_xnu_procargs(pid, &raw, &len))
@@ -330,6 +373,8 @@ struct xregion {
   char path[512];  // empty for anonymous memory
   uint64_t ino;
   bool shared;     // mapped shared: the 's' of the perms column
+  bool rofile;     // a shared file mapping without write access, which
+                   // linux keeps as neither VM_SHARED nor VM_MAYWRITE
   bool objshared;  // backed by an object others may map too (a file, a
                    // copy-on-write parent), whose page counts are theirs
                    // as much as ours
@@ -360,7 +405,28 @@ static void walk_regions(xregion_fn fn, void *ctx) {
       r.perms[1] = 'w';
     if (r.info.protection & 4)
       r.perms[2] = 'x';
-    r.shared = r.info.share_mode == 4 /* SM_SHARED */ ||
+    // arm64 can't map memory write only, and xnu shows it readable;
+    // a region inside one mapping of ours shows what mmap() was asked
+    bool ownshared = false, rofile = false, sharedanon = false;
+    __maps_lock();
+    struct Map *m = __maps_floor((char *)(uintptr_t)a);
+    if (m && (uintptr_t)m->addr <= a &&
+        a + size <= (uintptr_t)m->addr +
+                         ((m->size + getpagesize() - 1) & -getpagesize())) {
+      r.perms[0] = m->prot & PROT_READ ? 'r' : '-';
+      r.perms[1] = m->prot & PROT_WRITE ? 'w' : '-';
+      r.perms[2] = m->prot & PROT_EXEC ? 'x' : '-';
+      if (m->flags & MAP_SHARED)
+        ownshared = true;
+      if ((m->flags & MAP_SHARED) && (m->flags & MAP_ANONYMOUS))
+        sharedanon = true;
+      if ((m->flags & MAP_SHARED) && !(m->flags & MAP_ANONYMOUS) &&
+          !(m->prot & PROT_WRITE))
+        rofile = true;
+    }
+    __maps_unlock();
+    r.rofile = rofile;
+    r.shared = ownshared || r.info.share_mode == 4 /* SM_SHARED */ ||
                r.info.share_mode == 5 /* SM_TRUESHARED */ ||
                r.info.share_mode == 7 /* SM_SHARED_ALIASED */;
     if (r.shared)
@@ -369,6 +435,10 @@ static void walk_regions(xregion_fn fn, void *ctx) {
                   r.info.share_mode == 3 /* SM_COW */;
     long pl = pfs_xnu_regionfile(a, r.path, sizeof r.path - 1);
     r.path[pl > 0 ? pl : 0] = 0;
+    if (pl <= 0 && sharedanon) {
+      strcpy(r.path, "/dev/zero (deleted)");
+      pl = strlen(r.path);
+    }
     r.ino = 0;
     if (pl > 0) {
       uint64_t ino = 0xcbf29ce484222325ull;
@@ -381,26 +451,71 @@ static void walk_regions(xregion_fn fn, void *ctx) {
   }
 }
 
+// the name column starts at 73 like linux pads it; an anonymous region
+// has no offset, and the one the main thread's stack is in is [stack]
 static void put_maps_line(struct pfs_buf *b, const struct xregion *r) {
+  size_t from = b->n;
   if (r->path[0]) {
-    pfs_printf(b, "%08llx-%08llx %s %08llx 08:01 %llu %s\n",
+    pfs_printf(b, "%08llx-%08llx %s %08llx 08:01 %llu ",
                (unsigned long long)r->a, (unsigned long long)(r->a + r->size),
                r->perms, (unsigned long long)r->info.offset,
-               (unsigned long long)r->ino, r->path);
-  } else {
-    pfs_printf(b, "%08llx-%08llx %s %08llx 00:00 0 \n",
-               (unsigned long long)r->a, (unsigned long long)(r->a + r->size),
-               r->perms, (unsigned long long)r->info.offset);
+               (unsigned long long)r->ino);
+    while (b->n - from < 73)
+      pfs_put(b, " ", 1);
+    pfs_printf(b, "%s\n", r->path);
+    return;
   }
+  pfs_printf(b, "%08llx-%08llx %s 00000000 00:00 0 ",
+             (unsigned long long)r->a, (unsigned long long)(r->a + r->size),
+             r->perms);
+  struct AddrSize stk = __get_main_stack();
+  uint64_t top = (uint64_t)(uintptr_t)stk.addr + stk.size;
+  if (stk.size && top > r->a && top <= r->a + r->size) {
+    while (b->n - from < 73)
+      pfs_put(b, " ", 1);
+    pfs_put(b, "[stack]", 7);
+  }
+  pfs_put(b, "\n", 1);
 }
 
 static void maps_cb(void *ctx, const struct xregion *r) {
   put_maps_line(ctx, r);
 }
 
+// another process's regions come from the kernel's per-process region
+// walk, without the names and sharing of our own
+static void gen_maps_other(struct pfs_buf *b, uint32_t pid) {
+  uint64_t addr = 0, size, off, ino;
+  if (pfs_xnu_zombie(pid))
+    return;
+  uint32_t prot;
+  bool shared;
+  static char path[512];  // under pc_lock
+  for (int guard = 0; guard < 100000; guard++) {
+    if (!pfs_xnu_region_other(pid, &addr, &size, &prot, &shared, &off, &ino,
+                              path, sizeof path))
+      break;
+    size_t from = b->n;
+    pfs_printf(b, "%08llx-%08llx %c%c%c%c %08llx %s %llu ",
+               (unsigned long long)addr, (unsigned long long)(addr + size),
+               prot & 1 ? 'r' : '-', prot & 2 ? 'w' : '-',
+               prot & 4 ? 'x' : '-', shared ? 's' : 'p',
+               (unsigned long long)(path[0] ? off : 0),
+               path[0] ? "08:01" : "00:00",
+               (unsigned long long)(path[0] ? ino : 0));
+    if (path[0]) {
+      while (b->n - from < 73)
+        pfs_put(b, " ", 1);
+      pfs_put(b, path, strlen(path));
+    }
+    pfs_put(b, "\n", 1);
+    addr += size;
+  }
+}
+
 static void gen_maps(struct pfs_buf *b, uint32_t pid) {
   if (pid != pfs_self_pid())
-    return;
+    return gen_maps_other(b, pid);
   walk_regions(maps_cb, b);
 }
 
@@ -519,9 +634,11 @@ static void smaps_cb(void *ctx, const struct xregion *r) {
   put_maps_line(b, r);
   region_ws(r, &c->sc, &w);
   put_smaps_fields(b, &w, r->size, false);
-  pfs_printf(b, "THPeligible:    0\nVmFlags: rd%s%s mr mw me%s\n",
-             r->perms[1] == 'w' ? " wr" : "", r->perms[2] == 'x' ? " ex" : "",
-             r->shared ? " sh ms" : " sd");
+  bool rofile = r->rofile;
+  pfs_printf(b, "THPeligible:    0\nVmFlags:%s%s%s mr%s me%s\n",
+             r->perms[0] == 'r' ? " rd" : "", r->perms[1] == 'w' ? " wr" : "",
+             r->perms[2] == 'x' ? " ex" : "", rofile ? "" : " mw",
+             !r->shared ? " sd" : rofile ? " ms" : " sh ms");
 }
 
 static void gen_smaps(struct pfs_buf *b, uint32_t pid) {
@@ -622,8 +739,15 @@ bool pfs_xnu_gen_pid_file(struct pfs_buf *b, uint32_t pid, const char *name) {
     return gen_mountinfo(b), true;
   if (!strcmp(name, "mounts"))
     return pfs_xnu_gen_top_file(b, "mounts");
-  if (!strcmp(name, "oom_score_adj") || !strcmp(name, "oom_score"))
+  if (!strcmp(name, "oom_score_adj"))
+    return pfs_printf(b, "%d\n", pid == pfs_self_pid() ? __oom_score_adj : 0),
+           true;
+  if (!strcmp(name, "oom_score"))
     return pfs_printf(b, "0\n"), true;
+  if (!strcmp(name, "coredump_filter"))
+    return pfs_printf(b, "%08x\n",
+                      pid == pfs_self_pid() ? __coredump_filter : 0x33u),
+           true;
 
   struct facts f;
   gather(pid, &f);
@@ -634,7 +758,7 @@ bool pfs_xnu_gen_pid_file(struct pfs_buf *b, uint32_t pid, const char *name) {
   if (!strcmp(name, "statm"))
     return gen_statm(b, &f), true;
   if (!strcmp(name, "io"))
-    return gen_io(b, &f), true;
+    return gen_io(b, pid, &f), true;
   return false;
 }
 
@@ -645,12 +769,17 @@ bool pfs_xnu_gen_pid_volatile(uint32_t pid, struct pfs_buf out[4],
     return false;
   struct facts f;
   gather(pid, &f);
-  if (starttime)
+  if (starttime) {
     *starttime = start_jiffies(&f);
+    // an exited child has no bsdinfo to take a start time from, and zero
+    // is how the pid cache says a process isn't there
+    if (!*starttime && p->zombie)
+      *starttime = 1;
+  }
   gen_stat(&out[0], pid, p, &f);
   gen_status(&out[1], pid, p, &f);
   gen_statm(&out[2], &f);
-  gen_io(&out[3], &f);
+  gen_io(&out[3], pid, &f);
   return true;
 }
 
@@ -751,6 +880,23 @@ static void gen_meminfo(struct pfs_buf *b) {
       b, "Inactive:       %8llu kB\n",
       (unsigned long long)(have_vm ? (uint64_t)vm.inactive_count * pg / 1024
                                    : 0));
+  // the file-backed pages are the external ones; active first
+  uint64_t active = have_vm ? vm.active_count : 0;
+  uint64_t inactive = have_vm ? vm.inactive_count : 0;
+  uint64_t file = have_vm ? vm.external_page_count : 0;
+  uint64_t afile = file < active ? file : active;
+  uint64_t ifile = file - afile < inactive ? file - afile : inactive;
+  pfs_printf(b, "Active(anon):   %8llu kB\n",
+             (unsigned long long)((active - afile) * pg / 1024));
+  pfs_printf(b, "Inactive(anon): %8llu kB\n",
+             (unsigned long long)((inactive - ifile) * pg / 1024));
+  pfs_printf(b, "Active(file):   %8llu kB\n",
+             (unsigned long long)(afile * pg / 1024));
+  pfs_printf(b, "Inactive(file): %8llu kB\n",
+             (unsigned long long)(ifile * pg / 1024));
+  pfs_printf(b, "Unevictable:    %8llu kB\n",
+             (unsigned long long)(have_vm ? vm.wire_count * pg / 1024 : 0));
+  pfs_printf(b, "Mlocked:               0 kB\n");
   pfs_printf(b, "SwapTotal:      %8llu kB\n",
              (unsigned long long)(sw.xsu_total / 1024));
   pfs_printf(b, "SwapFree:       %8llu kB\n",
@@ -758,6 +904,11 @@ static void gen_meminfo(struct pfs_buf *b) {
   pfs_printf(b, "Dirty:                 0 kB\nWriteback:             0 kB\n"
                 "Mapped:                0 kB\nShmem:                 0 kB\n"
                 "Slab:                  0 kB\n");
+  // the anonymous pages are the ones with no file behind them
+  pfs_printf(b, "AnonPages:      %8llu kB\n",
+             (unsigned long long)(have_vm ? (uint64_t)vm.internal_page_count *
+                                                pg / 1024
+                                          : 0));
   pfs_printf(b, "CommitLimit:    %8llu kB\n",
              (unsigned long long)((mem + sw.xsu_total) / 1024));
   pfs_printf(b, "Committed_AS:   %8llu kB\n",
@@ -765,6 +916,16 @@ static void gen_meminfo(struct pfs_buf *b) {
                                              vm.wire_count) *
                                                 pg / 1024
                                           : 0));
+  pfs_printf(b, "KernelStack:           0 kB\nPageTables:            0 kB\n"
+                "SecPageTables:         0 kB\nNFS_Unstable:          0 kB\n"
+                "Bounce:                0 kB\nWritebackTmp:          0 kB\n"
+                "SReclaimable:          0 kB\nSUnreclaim:            0 kB\n"
+                "KReclaimable:          0 kB\nPercpu:                0 kB\n"
+                "ShmemHugePages:        0 kB\nShmemPmdMapped:        0 kB\n"
+                "CmaTotal:              0 kB\nCmaFree:               0 kB\n"
+                "HugePages_Total:       0\nHugePages_Free:        0\n"
+                "HugePages_Rsvd:        0\nHugePages_Surp:        0\n"
+                "Hugepagesize:       2048 kB\nHugetlb:               0 kB\n");
   pfs_printf(b, "VmallocTotal:          0 kB\nVmallocUsed:           0 kB\n"
                 "VmallocChunk:          0 kB\n");
 }
@@ -806,7 +967,8 @@ static void gen_stat_top(struct pfs_buf *b) {
   int nproc = pfs_xnu_procs(&p);
   pfs_printf(b,
              "intr 0\nctxt 0\nbtime %llu\nprocesses %d\n"
-             "procs_running 1\nprocs_blocked 0\n",
+             "procs_running 1\nprocs_blocked 0\n"
+             "softirq 0 0 0 0 0 0 0 0 0 0 0\n",
              (unsigned long long)pfs_xnu_boottime(), nproc > 0 ? nproc : 1);
 }
 
@@ -903,7 +1065,10 @@ static void gen_cpuinfo(struct pfs_buf *b) {
     pfs_printf(b, "BogoMIPS\t: 0.00\n");
     pfs_xnu_features(b);
     pfs_printf(b, "CPU implementer\t: 0x61\n");  // Apple
-    pfs_printf(b, "CPU architecture: 8\n\n");
+    pfs_printf(b, "CPU architecture: 8\n");
+    pfs_printf(b, "CPU variant\t: 0x0\n");
+    pfs_printf(b, "CPU part\t: 0x000\n");
+    pfs_printf(b, "CPU revision\t: 0\n\n");
   }
 }
 
@@ -981,6 +1146,8 @@ static void put_addr(struct pfs_buf *b, bool v6, const uint8_t *a,
   }
 }
 
+static void line_pad(struct pfs_buf *b, size_t start, size_t width);
+
 // Every socket of one protocol's pcb list, with its Linux state.
 typedef void (*pcb_fn)(void *ctx, const struct xnu_xinpcb64 *inp, int state);
 
@@ -1026,16 +1193,44 @@ static void pcb_walk(bool tcp, pcb_fn fn, void *ctx) {
   free(raw);
 }
 
+struct port_ctx {
+  uint16_t port;
+  bool seen, busy;
+};
+
+static void port_cb(void *ctx, const struct xnu_xinpcb64 *inp, int state) {
+  struct port_ctx *c = ctx;
+  if (ntohs(inp->inp_lport) != c->port)
+    return;
+  c->seen = true;
+  if (state != 6)  // linux TCP_TIME_WAIT
+    c->busy = true;
+}
+
+/**
+ * Whether tcp port `port` (host order) is held by connections in
+ * TIME_WAIT alone, which linux's bind() to port 0 hands out again;
+ * false when nothing or something else has it. For sock/bind.c.
+ */
+bool __tcp_port_timewait_only_xnu(uint16_t port) {
+  struct port_ctx c = {port};
+  pcb_walk(true, port_cb, &c);
+  return c.seen && !c.busy;
+}
+
 struct table_ctx {
   struct pfs_buf *b;
   bool tcp, v6;
   int sl;
+  int pass;  // tcp: 0 the listeners, 1 the rest, which linux lists after
 };
 
 static void table_row(void *ctx, const struct xnu_xinpcb64 *inp, int state) {
   struct table_ctx *t = ctx;
   struct pfs_buf *b = t->b;
   bool tcp = t->tcp, v6 = t->v6;
+  if (tcp && (t->pass == 0) != (state == 10))
+    return;
   {
     bool row6 = (inp->inp_vflag & 2) != 0;  // INP_IPV6
     if (row6 != v6)
@@ -1052,23 +1247,95 @@ static void table_row(void *ctx, const struct xnu_xinpcb64 *inp, int state) {
     }
     uint64_t inode =
         pfs_net_inode(tcp ? 0 : 1, v6 ? 6 : 4, 0, lport, rport, laddr, raddr);
-    pfs_printf(b, "%4d: ", t->sl++);
+    // a connected udp socket shows established on linux
+    static const uint8_t zero[16];
+    if (!tcp && (rport || memcmp(raddr, zero, 16)))
+      state = 1;
+    size_t start = b->n;
+    pfs_printf(b, tcp ? "%4d: " : "%5d: ", t->sl++);
     put_addr(b, v6, laddr, lport);
     pfs_put(b, " ", 1);
     put_addr(b, v6, raddr, rport);
     pfs_printf(b,
                " %02X %08X:%08X 00:00000000 00000000 %5u        0 "
-               "%llu 1 0000000000000000 0 0 0 0 0\n",
+               "%llu 1 0000000000000000 0 0 0 0 0",
                state, inp->xi_socket.so_snd.sb_cc, inp->xi_socket.so_rcv.sb_cc,
                inp->xi_socket.so_uid, (unsigned long long)inode);
+    if (!v6)
+      line_pad(b, start, tcp ? 149 : 127);
+    pfs_put(b, "\n", 1);
   }
+}
+
+// linux pads the ipv4 lines of these files to a fixed width
+static void line_pad(struct pfs_buf *b, size_t start, size_t width) {
+  while (b->n - start < width)
+    pfs_put(b, " ", 1);
 }
 
 static void net_table(struct pfs_buf *b, const char *name) {
   struct table_ctx t = {b, name[0] == 't', strchr(name, '6') != 0, 0};
-  pfs_printf(b, "  sl  local_address rem_address   st tx_queue rx_queue "
-                "tr tm->when retrnsmt   uid  timeout inode\n");
+  size_t start = b->n;
+  if (t.v6)
+    pfs_printf(b, "  sl  local_address                         remote_address"
+                  "                        st tx_queue rx_queue tr tm->when "
+                  "retrnsmt   uid  timeout inode%s",
+               t.tcp ? "" : " ref pointer drops");
+  else if (t.tcp)
+    pfs_printf(b, "  sl  local_address rem_address   st tx_queue rx_queue "
+                  "tr tm->when retrnsmt   uid  timeout inode");
+  else
+    pfs_printf(b, "   sl  local_address rem_address   st tx_queue rx_queue "
+                  "tr tm->when retrnsmt   uid  timeout inode ref pointer "
+                  "drops");
+  if (!t.v6)
+    line_pad(b, start, t.tcp ? 149 : 127);
+  pfs_put(b, "\n", 1);
   pcb_walk(t.tcp, table_row, &t);
+  if (t.tcp) {
+    t.pass = 1;
+    pcb_walk(t.tcp, table_row, &t);
+  }
+}
+
+// /proc/net/unix: the unix sockets of this process, which is what the
+// descriptor table can see. linux's state is connected (it has a peer)
+// or not, whatever the type
+static void net_unix(struct pfs_buf *b) {
+  pfs_printf(b, "Num       RefCount Protocol Flags    Type St Inode Path\n");
+  int e = errno;
+  int n = __get_pib()->fds.n;
+  for (int fd = 0; fd < n; fd++) {
+    if (__xnu_sock_type(fd) == -1 || !__xnu_unix_family(fd))
+      continue;
+    int type = 0;
+    uint32_t len = sizeof(type);
+    getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len);
+    struct sockaddr_un un;
+    uint32_t ul = sizeof(un);
+    bool named = !getsockname(fd, (struct sockaddr *)&un, &ul) &&
+                 ul > offsetof(struct sockaddr_un, sun_path);
+    struct sockaddr_storage peer;
+    uint32_t pl = sizeof(peer);
+    bool conn = !getpeername(fd, (struct sockaddr *)&peer, &pl);
+    bool listening = __get_pib()->fds.p[fd].listening;
+    int st = conn && !listening ? 3 : 1;
+    struct stat s;
+    unsigned long long ino = !fstat(fd, &s) ? s.st_ino : 0;
+    pfs_printf(b, "%016llx: %08X %08X %08X %04X %02X %llu", ino,
+               listening ? 2 : 1, 0, listening ? 0x10000 : 0, type, st, ino);
+    if (named) {
+      size_t plen = ul - offsetof(struct sockaddr_un, sun_path);
+      if (un.sun_path[0]) {
+        pfs_printf(b, " %s", un.sun_path);
+      } else if (plen > 1) {
+        pfs_put(b, " @", 2);
+        pfs_put(b, un.sun_path + 1, strnlen(un.sun_path + 1, plen - 1));
+      }
+    }
+    pfs_put(b, "\n", 1);
+  }
+  errno = e;
 }
 
 static void count_estab(void *ctx, const struct xnu_xinpcb64 *inp, int state) {
@@ -1366,9 +1633,15 @@ static void net_snmp(struct pfs_buf *b) {
   pfs_printf(b, "Tcp: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens "
                 "PassiveOpens AttemptFails EstabResets CurrEstab InSegs "
                 "OutSegs RetransSegs InErrs OutRsts InCsumErrors\n");
-  pfs_printf(b, "Tcp: 1 200 120000 -1 %u %u %u %u %d %u %u %u %u 0 %u\n",
-             TCP(0), TCP(1), TCP(4), TCP(3), estab, TCP(25), TCP(15), TCP(18),
-             TCP(28) + TCP(29) + TCP(31), TCP(28));
+  unsigned own[5] = {0};
+  if (_weaken(__tcp_snmp_xnu))
+    for (int i = 0; i < 5; i++)
+      own[i] = atomic_load_explicit(&(*_weaken(__tcp_snmp_xnu))[i],
+                                    memory_order_relaxed);
+  pfs_printf(b, "Tcp: 1 200 120000 -1 %u %u %u %u %d %u %u %u %u %u %u\n",
+             TCP(0) + own[0], TCP(1) + own[1], TCP(4) + own[2],
+             TCP(3) + own[3], estab, TCP(25), TCP(15), TCP(18),
+             TCP(28) + TCP(29) + TCP(31), own[4], TCP(28));
 
   // udpstat: ipackets hdrops badsum badlen noport noportbcast fullsock
   // pcbcachemiss pcbhashmiss opackets ...
@@ -1487,9 +1760,7 @@ bool pfs_xnu_gen_net_file(struct pfs_buf *b, const char *name) {
       !strcmp(name, "udp6"))
     return net_table(b, name), true;
   if (!strcmp(name, "unix"))
-    return pfs_printf(b, "Num       RefCount Protocol Flags    Type St "
-                         "Inode Path\n"),
-           true;
+    return net_unix(b), true;
   if (!strcmp(name, "dev"))
     return net_dev(b), true;
   if (!strcmp(name, "route"))
@@ -1511,14 +1782,19 @@ bool pfs_xnu_gen_net_file(struct pfs_buf *b, const char *name) {
 #define XNU_FDTYPE_KQUEUE 5
 #define XNU_FDTYPE_PIPE   6
 
-static void xnu_socket_text(int fd, char *out, size_t n) {
+// the inode an inet socket of this process has in /proc/net, which its
+// fstat() reports too; 0 for any other descriptor
+uint64_t __xnu_socket_inode(int fd) {
   uint8_t laddr[16] = {0}, raddr[16] = {0};
   uint16_t lport = 0, rport = 0;
   uint8_t family = 4;
   uint8_t proto = 0;
   struct sockaddr_storage ss;
   uint32_t sl = sizeof ss;
+  int e = errno;
+  bool inet = false;
   if (!getsockname(fd, (struct sockaddr *)&ss, &sl)) {
+    inet = ss.ss_family == AF_INET || ss.ss_family == AF_INET6;
     if (ss.ss_family == AF_INET) {
       const struct sockaddr_in *a = (const void *)&ss;
       memcpy(laddr, &a->sin_addr, 4);
@@ -1547,8 +1823,15 @@ static void xnu_socket_text(int fd, char *out, size_t n) {
   getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &sl);
   if (type == SOCK_DGRAM)
     proto = 1;
-  uint64_t inode = pfs_net_inode(proto, family, 0, lport, rport, laddr, raddr);
-  snprintf(out, n, "socket:[%llu]", (unsigned long long)inode);
+  errno = e;
+  if (!inet)
+    return 0;
+  return pfs_net_inode(proto, family, 0, lport, rport, laddr, raddr);
+}
+
+static void xnu_socket_text(int fd, char *out, size_t n) {
+  snprintf(out, n, "socket:[%llu]",
+           (unsigned long long)__xnu_socket_inode(fd));
 }
 
 // A socket in another process, through the kernel's per-descriptor answer;

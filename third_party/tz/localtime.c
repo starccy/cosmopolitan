@@ -20,8 +20,9 @@
 #include "libc/runtime/runtime.h"
 #include "libc/stdckdint.h"
 #include "libc/time.h"
-#include "libc/nt/struct/timezoneinformation.h"
-#include "libc/nt/time.h"
+#include "libc/calls/nttimezone.internal.h"
+#include "libc/intrin/weaken.h"
+#include "libc/procfs/procfs.internal.h"
 #include "libc/dce.h"
 
 /* Convert timestamp from time_t to struct tm.  */
@@ -101,8 +102,6 @@ __static_yoink("usr/share/zoneinfo/America/Mexico_City"); // Mexico
 __static_yoink("usr/share/zoneinfo/America/Santiago"); // Chile
 __static_yoink("usr/share/zoneinfo/America/Sao_Paulo"); // Brazil
 #ifdef EMBED_EVERY_TIME_ZONE
-__static_yoink("usr/share/zoneinfo/America/Adak");
-__static_yoink("usr/share/zoneinfo/America/Araguaina");
 __static_yoink("usr/share/zoneinfo/America/Argentina/Catamarca");
 __static_yoink("usr/share/zoneinfo/America/Argentina/Cordoba");
 __static_yoink("usr/share/zoneinfo/America/Argentina/Jujuy");
@@ -114,8 +113,6 @@ __static_yoink("usr/share/zoneinfo/America/Argentina/San_Juan");
 __static_yoink("usr/share/zoneinfo/America/Argentina/San_Luis");
 __static_yoink("usr/share/zoneinfo/America/Argentina/Tucuman");
 __static_yoink("usr/share/zoneinfo/America/Argentina/Ushuaia");
-__static_yoink("usr/share/zoneinfo/America/Asuncion");
-__static_yoink("usr/share/zoneinfo/America/Bahia");
 __static_yoink("usr/share/zoneinfo/America/Bahia_Banderas");
 __static_yoink("usr/share/zoneinfo/America/Barbados");
 __static_yoink("usr/share/zoneinfo/America/Belem");
@@ -124,13 +121,8 @@ __static_yoink("usr/share/zoneinfo/America/Boa_Vista");
 __static_yoink("usr/share/zoneinfo/America/Boise");
 __static_yoink("usr/share/zoneinfo/America/Cambridge_Bay");
 __static_yoink("usr/share/zoneinfo/America/Campo_Grande");
-__static_yoink("usr/share/zoneinfo/America/Cancun");
-__static_yoink("usr/share/zoneinfo/America/Caracas");
-__static_yoink("usr/share/zoneinfo/America/Cayenne");
-__static_yoink("usr/share/zoneinfo/America/Chihuahua");
 __static_yoink("usr/share/zoneinfo/America/Ciudad_Juarez");
 __static_yoink("usr/share/zoneinfo/America/Costa_Rica");
-__static_yoink("usr/share/zoneinfo/America/Cuiaba");
 __static_yoink("usr/share/zoneinfo/America/Danmarkshavn");
 __static_yoink("usr/share/zoneinfo/America/Dawson");
 __static_yoink("usr/share/zoneinfo/America/Dawson_Creek");
@@ -142,14 +134,10 @@ __static_yoink("usr/share/zoneinfo/America/Fort_Nelson");
 __static_yoink("usr/share/zoneinfo/America/Fortaleza");
 __static_yoink("usr/share/zoneinfo/America/Glace_Bay");
 __static_yoink("usr/share/zoneinfo/America/Goose_Bay");
-__static_yoink("usr/share/zoneinfo/America/Grand_Turk");
-__static_yoink("usr/share/zoneinfo/America/Guatemala");
 __static_yoink("usr/share/zoneinfo/America/Guayaquil");
 __static_yoink("usr/share/zoneinfo/America/Guyana");
-__static_yoink("usr/share/zoneinfo/America/Havana");
 __static_yoink("usr/share/zoneinfo/America/Hermosillo");
 __static_yoink("usr/share/zoneinfo/America/Indiana/");
-__static_yoink("usr/share/zoneinfo/America/Indiana/Indianapolis");
 __static_yoink("usr/share/zoneinfo/America/Indiana/Knox");
 __static_yoink("usr/share/zoneinfo/America/Indiana/Marengo");
 __static_yoink("usr/share/zoneinfo/America/Indiana/Petersburg");
@@ -164,7 +152,6 @@ __static_yoink("usr/share/zoneinfo/America/Juneau");
 __static_yoink("usr/share/zoneinfo/America/Kentucky/");
 __static_yoink("usr/share/zoneinfo/America/Kentucky/Louisville");
 __static_yoink("usr/share/zoneinfo/America/Kentucky/Monticello");
-__static_yoink("usr/share/zoneinfo/America/La_Paz");
 __static_yoink("usr/share/zoneinfo/America/Maceio");
 __static_yoink("usr/share/zoneinfo/America/Managua");
 __static_yoink("usr/share/zoneinfo/America/Manaus");
@@ -174,27 +161,21 @@ __static_yoink("usr/share/zoneinfo/America/Mazatlan");
 __static_yoink("usr/share/zoneinfo/America/Menominee");
 __static_yoink("usr/share/zoneinfo/America/Merida");
 __static_yoink("usr/share/zoneinfo/America/Metlakatla");
-__static_yoink("usr/share/zoneinfo/America/Miquelon");
 __static_yoink("usr/share/zoneinfo/America/Moncton");
 __static_yoink("usr/share/zoneinfo/America/Monterrey");
-__static_yoink("usr/share/zoneinfo/America/Montevideo");
 __static_yoink("usr/share/zoneinfo/America/Nome");
 __static_yoink("usr/share/zoneinfo/America/Noronha");
 __static_yoink("usr/share/zoneinfo/America/North_Dakota/");
 __static_yoink("usr/share/zoneinfo/America/North_Dakota/Beulah");
 __static_yoink("usr/share/zoneinfo/America/North_Dakota/Center");
 __static_yoink("usr/share/zoneinfo/America/North_Dakota/New_Salem");
-__static_yoink("usr/share/zoneinfo/America/Nuuk");
 __static_yoink("usr/share/zoneinfo/America/Ojinaga");
 __static_yoink("usr/share/zoneinfo/America/Panama");
 __static_yoink("usr/share/zoneinfo/America/Paramaribo");
-__static_yoink("usr/share/zoneinfo/America/Port-au-Prince");
 __static_yoink("usr/share/zoneinfo/America/Porto_Velho");
 __static_yoink("usr/share/zoneinfo/America/Puerto_Rico");
-__static_yoink("usr/share/zoneinfo/America/Punta_Arenas");
 __static_yoink("usr/share/zoneinfo/America/Rankin_Inlet");
 __static_yoink("usr/share/zoneinfo/America/Recife");
-__static_yoink("usr/share/zoneinfo/America/Regina");
 __static_yoink("usr/share/zoneinfo/America/Resolute");
 __static_yoink("usr/share/zoneinfo/America/Rio_Branco");
 __static_yoink("usr/share/zoneinfo/America/Santarem");
@@ -204,10 +185,8 @@ __static_yoink("usr/share/zoneinfo/America/Sitka");
 __static_yoink("usr/share/zoneinfo/America/Swift_Current");
 __static_yoink("usr/share/zoneinfo/America/Tegucigalpa");
 __static_yoink("usr/share/zoneinfo/America/Thule");
-__static_yoink("usr/share/zoneinfo/America/Tijuana");
 __static_yoink("usr/share/zoneinfo/America/Toronto");
 __static_yoink("usr/share/zoneinfo/America/Vancouver");
-__static_yoink("usr/share/zoneinfo/America/Whitehorse");
 __static_yoink("usr/share/zoneinfo/America/Winnipeg");
 __static_yoink("usr/share/zoneinfo/America/Yakuatt");
 #endif
@@ -219,29 +198,17 @@ __static_yoink("usr/share/zoneinfo/Europe/Dublin"); // Ireland
 __static_yoink("usr/share/zoneinfo/Europe/Istanbul"); // Turkey
 #ifdef EMBED_EVERY_TIME_ZONE
 __static_yoink("usr/share/zoneinfo/Europe/Andorra");
-__static_yoink("usr/share/zoneinfo/Europe/Astrakhan");
 __static_yoink("usr/share/zoneinfo/Europe/Athens");
 __static_yoink("usr/share/zoneinfo/Europe/Belgrade");
-__static_yoink("usr/share/zoneinfo/Europe/Berlin");
-__static_yoink("usr/share/zoneinfo/Europe/Budapest");
-__static_yoink("usr/share/zoneinfo/Europe/Chisinau");
 __static_yoink("usr/share/zoneinfo/Europe/Gibraltar");
 __static_yoink("usr/share/zoneinfo/Europe/Helsinki");
-__static_yoink("usr/share/zoneinfo/Europe/Kaliningrad");
 __static_yoink("usr/share/zoneinfo/Europe/Kirov");
-__static_yoink("usr/share/zoneinfo/Europe/Kyiv");
 __static_yoink("usr/share/zoneinfo/Europe/Lisbon");
-__static_yoink("usr/share/zoneinfo/Europe/London");
 __static_yoink("usr/share/zoneinfo/Europe/Madrid");
 __static_yoink("usr/share/zoneinfo/Europe/Malta");
-__static_yoink("usr/share/zoneinfo/Europe/Minsk");
-__static_yoink("usr/share/zoneinfo/Europe/Moscow");
-__static_yoink("usr/share/zoneinfo/Europe/Paris");
 __static_yoink("usr/share/zoneinfo/Europe/Prague");
 __static_yoink("usr/share/zoneinfo/Europe/Riga");
 __static_yoink("usr/share/zoneinfo/Europe/Rome");
-__static_yoink("usr/share/zoneinfo/Europe/Samara");
-__static_yoink("usr/share/zoneinfo/Europe/Saratov");
 __static_yoink("usr/share/zoneinfo/Europe/Simferopol");
 __static_yoink("usr/share/zoneinfo/Europe/Sofia");
 __static_yoink("usr/share/zoneinfo/Europe/Tallinn");
@@ -249,8 +216,6 @@ __static_yoink("usr/share/zoneinfo/Europe/Tirane");
 __static_yoink("usr/share/zoneinfo/Europe/Ulyanovsk");
 __static_yoink("usr/share/zoneinfo/Europe/Vienna");
 __static_yoink("usr/share/zoneinfo/Europe/Vilnius");
-__static_yoink("usr/share/zoneinfo/Europe/Volgograd");
-__static_yoink("usr/share/zoneinfo/Europe/Warsaw");
 __static_yoink("usr/share/zoneinfo/Europe/Zurich");
 #endif
 
@@ -272,65 +237,33 @@ __static_yoink("usr/share/zoneinfo/Asia/Karachi"); // Pakistan
 __static_yoink("usr/share/zoneinfo/Asia/Kabul"); // Afghanistan
 __static_yoink("usr/share/zoneinfo/Asia/Dhaka"); // Bangladesh
 #ifdef EMBED_EVERY_TIME_ZONE
-__static_yoink("usr/share/zoneinfo/Asia/Almaty");
-__static_yoink("usr/share/zoneinfo/Asia/Amman");
 __static_yoink("usr/share/zoneinfo/Asia/Anadyr");
 __static_yoink("usr/share/zoneinfo/Asia/Aqtau");
 __static_yoink("usr/share/zoneinfo/Asia/Aqtobe");
 __static_yoink("usr/share/zoneinfo/Asia/Ashgabat");
 __static_yoink("usr/share/zoneinfo/Asia/Atyrau");
-__static_yoink("usr/share/zoneinfo/Asia/Baghdad");
-__static_yoink("usr/share/zoneinfo/Asia/Baku");
-__static_yoink("usr/share/zoneinfo/Asia/Barnaul");
-__static_yoink("usr/share/zoneinfo/Asia/Beirut");
 __static_yoink("usr/share/zoneinfo/Asia/Bishkek");
-__static_yoink("usr/share/zoneinfo/Asia/Chita");
 __static_yoink("usr/share/zoneinfo/Asia/Choibalsan");
-__static_yoink("usr/share/zoneinfo/Asia/Colombo");
-__static_yoink("usr/share/zoneinfo/Asia/Damascus");
 __static_yoink("usr/share/zoneinfo/Asia/Dili");
 __static_yoink("usr/share/zoneinfo/Asia/Dushanbe");
 __static_yoink("usr/share/zoneinfo/Asia/Famagusta");
 __static_yoink("usr/share/zoneinfo/Asia/Gaza");
-__static_yoink("usr/share/zoneinfo/Asia/Hebron");
 __static_yoink("usr/share/zoneinfo/Asia/Ho_Chi_Minh");
-__static_yoink("usr/share/zoneinfo/Asia/Hovd");
-__static_yoink("usr/share/zoneinfo/Asia/Irkutsk");
 __static_yoink("usr/share/zoneinfo/Asia/Jayapura");
-__static_yoink("usr/share/zoneinfo/Asia/Kamchatka");
-__static_yoink("usr/share/zoneinfo/Asia/Kathmandu");
 __static_yoink("usr/share/zoneinfo/Asia/Khandyga");
-__static_yoink("usr/share/zoneinfo/Asia/Krasnoyarsk");
 __static_yoink("usr/share/zoneinfo/Asia/Kuching");
 __static_yoink("usr/share/zoneinfo/Asia/Macau");
-__static_yoink("usr/share/zoneinfo/Asia/Magadan");
 __static_yoink("usr/share/zoneinfo/Asia/Makassar");
 __static_yoink("usr/share/zoneinfo/Asia/Nicosia");
 __static_yoink("usr/share/zoneinfo/Asia/Novokuznetsk");
-__static_yoink("usr/share/zoneinfo/Asia/Novosibirsk");
-__static_yoink("usr/share/zoneinfo/Asia/Omsk");
 __static_yoink("usr/share/zoneinfo/Asia/Oral");
 __static_yoink("usr/share/zoneinfo/Asia/Pontianak");
-__static_yoink("usr/share/zoneinfo/Asia/Pyongyang");
 __static_yoink("usr/share/zoneinfo/Asia/Qatar");
 __static_yoink("usr/share/zoneinfo/Asia/Qostanay");
-__static_yoink("usr/share/zoneinfo/Asia/Qyzylorda");
-__static_yoink("usr/share/zoneinfo/Asia/Riyadh");
-__static_yoink("usr/share/zoneinfo/Asia/Sakhalin");
 __static_yoink("usr/share/zoneinfo/Asia/Samarkand");
-__static_yoink("usr/share/zoneinfo/Asia/Srednekolymsk");
-__static_yoink("usr/share/zoneinfo/Asia/Tashkent");
-__static_yoink("usr/share/zoneinfo/Asia/Tbilisi");
 __static_yoink("usr/share/zoneinfo/Asia/Thimphu");
-__static_yoink("usr/share/zoneinfo/Asia/Tomsk");
-__static_yoink("usr/share/zoneinfo/Asia/Ulaanbaatar");
 __static_yoink("usr/share/zoneinfo/Asia/Urumqi");
 __static_yoink("usr/share/zoneinfo/Asia/Ust-Nera");
-__static_yoink("usr/share/zoneinfo/Asia/Vladivostok");
-__static_yoink("usr/share/zoneinfo/Asia/Yakutsk");
-__static_yoink("usr/share/zoneinfo/Asia/Yangon");
-__static_yoink("usr/share/zoneinfo/Asia/Yekaterinburg");
-__static_yoink("usr/share/zoneinfo/Asia/Yerevan");
 #endif
 
 __static_yoink("usr/share/zoneinfo/Pacific/");
@@ -341,22 +274,15 @@ __static_yoink("usr/share/zoneinfo/Pacific/Chatham"); // New Zealand
 __static_yoink("usr/share/zoneinfo/Pacific/Fiji"); // Fiji
 __static_yoink("usr/share/zoneinfo/Pacific/Port_Moresby"); // Papua New Guinea
 #ifdef EMBED_EVERY_TIME_ZONE
-__static_yoink("usr/share/zoneinfo/Pacific/Apia");
-__static_yoink("usr/share/zoneinfo/Pacific/Bougainville");
-__static_yoink("usr/share/zoneinfo/Pacific/Easter");
 __static_yoink("usr/share/zoneinfo/Pacific/Efate");
 __static_yoink("usr/share/zoneinfo/Pacific/Fakaofo");
 __static_yoink("usr/share/zoneinfo/Pacific/Galapagos");
 __static_yoink("usr/share/zoneinfo/Pacific/Gambier");
-__static_yoink("usr/share/zoneinfo/Pacific/Guadalcanal");
 __static_yoink("usr/share/zoneinfo/Pacific/Kanton");
-__static_yoink("usr/share/zoneinfo/Pacific/Kiritimati");
 __static_yoink("usr/share/zoneinfo/Pacific/Kosrae");
 __static_yoink("usr/share/zoneinfo/Pacific/Kwajalein");
-__static_yoink("usr/share/zoneinfo/Pacific/Marquesas");
 __static_yoink("usr/share/zoneinfo/Pacific/Nauru");
 __static_yoink("usr/share/zoneinfo/Pacific/Niue");
-__static_yoink("usr/share/zoneinfo/Pacific/Norfolk");
 __static_yoink("usr/share/zoneinfo/Pacific/Noumea");
 __static_yoink("usr/share/zoneinfo/Pacific/Pago_Pago");
 __static_yoink("usr/share/zoneinfo/Pacific/Palau");
@@ -364,7 +290,6 @@ __static_yoink("usr/share/zoneinfo/Pacific/Pitcairn");
 __static_yoink("usr/share/zoneinfo/Pacific/Rarotonga");
 __static_yoink("usr/share/zoneinfo/Pacific/Tahiti");
 __static_yoink("usr/share/zoneinfo/Pacific/Tarawa");
-__static_yoink("usr/share/zoneinfo/Pacific/Tongatapu");
 #endif
 
 __static_yoink("usr/share/zoneinfo/Africa/");
@@ -374,20 +299,13 @@ __static_yoink("usr/share/zoneinfo/Africa/Algiers"); // Algeria
 __static_yoink("usr/share/zoneinfo/Africa/Johannesburg"); // South Africa
 __static_yoink("usr/share/zoneinfo/Africa/Nairobi"); // Kenya
 #ifdef EMBED_EVERY_TIME_ZONE
-__static_yoink("usr/share/zoneinfo/Africa/Casablanca");
-__static_yoink("usr/share/zoneinfo/Africa/Abidjan");
 __static_yoink("usr/share/zoneinfo/Africa/Bissau");
 __static_yoink("usr/share/zoneinfo/Africa/Ceuta");
 __static_yoink("usr/share/zoneinfo/Africa/El_Aaiun");
-__static_yoink("usr/share/zoneinfo/Africa/Juba");
-__static_yoink("usr/share/zoneinfo/Africa/Khartoum");
 __static_yoink("usr/share/zoneinfo/Africa/Maputo");
 __static_yoink("usr/share/zoneinfo/Africa/Monrovia");
 __static_yoink("usr/share/zoneinfo/Africa/Ndjamena");
-__static_yoink("usr/share/zoneinfo/Africa/Sao_Tome");
-__static_yoink("usr/share/zoneinfo/Africa/Tripoli");
 __static_yoink("usr/share/zoneinfo/Africa/Tunis");
-__static_yoink("usr/share/zoneinfo/Africa/Windhoek");
 #endif
 
 __static_yoink("usr/share/zoneinfo/Australia/");
@@ -398,19 +316,13 @@ __static_yoink("usr/share/zoneinfo/Australia/Perth");
 __static_yoink("usr/share/zoneinfo/Australia/Adelaide");
 #ifdef EMBED_EVERY_TIME_ZONE
 __static_yoink("usr/share/zoneinfo/Australia/Broken_Hill");
-__static_yoink("usr/share/zoneinfo/Australia/Darwin");
-__static_yoink("usr/share/zoneinfo/Australia/Eucla");
-__static_yoink("usr/share/zoneinfo/Australia/Hobart");
 __static_yoink("usr/share/zoneinfo/Australia/Lindeman");
-__static_yoink("usr/share/zoneinfo/Australia/Lord_Howe");
 #endif
 
 #ifdef EMBED_EVERY_TIME_ZONE
 __static_yoink("usr/share/zoneinfo/Atlantic/");
 __static_yoink("usr/share/zoneinfo/Atlantic/Canary");
-__static_yoink("usr/share/zoneinfo/Atlantic/Azores");
 __static_yoink("usr/share/zoneinfo/Atlantic/Bermuda");
-__static_yoink("usr/share/zoneinfo/Atlantic/Cape_Verde");
 __static_yoink("usr/share/zoneinfo/Atlantic/Faroe");
 __static_yoink("usr/share/zoneinfo/Atlantic/Madeira");
 __static_yoink("usr/share/zoneinfo/Atlantic/South_Georgia");
@@ -421,7 +333,6 @@ __static_yoink("usr/share/zoneinfo/Atlantic/Stanley");
 __static_yoink("usr/share/zoneinfo/Indian/");
 __static_yoink("usr/share/zoneinfo/Indian/Chagos");
 __static_yoink("usr/share/zoneinfo/Indian/Maldives");
-__static_yoink("usr/share/zoneinfo/Indian/Mauritius");
 #endif
 
 #ifdef EMBED_EVERY_TIME_ZONE
@@ -436,191 +347,115 @@ __static_yoink("usr/share/zoneinfo/Antarctica/Troll");
 __static_yoink("usr/share/zoneinfo/Antarctica/Vostok");
 #endif
 
-#define ABS(X) ((X) >= 0 ? (X) : -(X))
-
-static const struct {
-	const char *const wname;
-	const char *const zname;
-} kWindowsZones[] = {
-	{"AUS Eastern Standard Time", "Australia/Sydney"}, // +1000 AEST
-	{"Afghanistan Standard Time", "Asia/Kabul"}, // +0430 +0430
-	{"Alaskan Standard Time", "America/Anchorage"}, // -0800 AKDT
-	{"Arabian Standard Time", "Asia/Dubai"}, // +0400 +04
-	{"Argentina Standard Time", "America/Argentina/Buenos_Aires"}, // -0300 -03
-	{"Bangladesh Standard Time", "Asia/Dhaka"}, // +0600 +06
-	{"Cen. Australia Standard Time", "Australia/Adelaide"}, // +0930 ACST
-	{"Central Standard Time", "America/Chicago"}, // -0500 CDT
-	{"Central Standard Time (Mexico)", "America/Mexico_City"}, // -0600 CST
-	{"China Standard Time", "Asia/Shanghai"}, // +0800 CST
-	{"Dateline Standard Time", "Etc/GMT+12"}, // -1200 -12
-	{"E. Africa Standard Time", "Africa/Nairobi"}, // +0300 EAT
-	{"E. Australia Standard Time", "Australia/Brisbane"}, // +1000 AEST
-	{"E. South America Standard Time", "America/Sao_Paulo"}, // -0300 -03
-	{"Eastern Standard Time", "America/New_York"}, // -0400 EDT
-	{"Egypt Standard Time", "Africa/Cairo"}, // +0300 EEST
-	{"Fiji Standard Time", "Pacific/Fiji"}, // +1200 +12
-	{"GTB Standard Time", "Europe/Bucharest"}, // +0300 EEST
-	{"Hawaiian Standard Time", "Pacific/Honolulu"}, // -1000 HST
-	{"India Standard Time", "Asia/Kolkata"}, // +0530 IST
-	{"Iran Standard Time", "Asia/Tehran"}, // +0330 +0330
-	{"Israel Standard Time", "Asia/Jerusalem"}, // +0300 IDT
-	{"Korea Standard Time", "Asia/Seoul"}, // +0900 KST
-	{"Mid-Atlantic Standard Time", "Etc/GMT+2"}, // -0200 -02
-	{"Mountain Standard Time", "America/Denver"}, // -0600 MDT
-	{"New Zealand Standard Time", "Pacific/Auckland"}, // +1200 NZST
-	{"Pacific SA Standard Time", "America/Santiago"}, // -0400 -04
-	{"Pacific Standard Time", "America/Los_Angeles"}, // -0700 PDT
-	{"Pakistan Standard Time", "Asia/Karachi"}, // +0500 PKT
-	{"SA Pacific Standard Time", "America/Bogota"}, // -0500 -05
-	{"SE Asia Standard Time", "Asia/Bangkok"}, // +0700 +07
-	{"Singapore Standard Time", "Asia/Singapore"}, // +0800 +08
-	{"South Africa Standard Time", "Africa/Johannesburg"}, // +0200 SAST
-	{"Taipei Standard Time", "Asia/Taipei"}, // +0800 CST
-	{"Tokyo Standard Time", "Asia/Tokyo"}, // +0900 JST
-	{"Turkey Standard Time", "Europe/Istanbul"}, // +0300 +03
-	{"US Mountain Standard Time", "America/Phoenix"}, // -0700 MST
-	{"UTC", "Etc/UTC"}, // +0000 UTC
-	{"UTC+12", "Etc/GMT-12"}, // +1200 +12
-	{"UTC-02", "Etc/GMT+2"}, // -0200 -02
-	{"UTC-08", "Etc/GMT+8"}, // -0800 -08
-	{"UTC-09", "Etc/GMT+9"}, // -0900 -09
-	{"UTC-11", "Etc/GMT+11"}, // -1100 -11
-	{"W. Australia Standard Time", "Australia/Perth"}, // +0800 AWST
-	{"W. Central Africa Standard Time", "Africa/Lagos"}, // +0100 WAT
-	{"West Pacific Standard Time", "Pacific/Port_Moresby"}, // +1000 +10
-#ifdef EMBED_EVERY_TIME_ZONE
-	{"AUS Central Standard Time", "Australia/Darwin"}, // +0930 ACST
-	{"Aleutian Standard Time", "America/Adak"}, // -0900 HDT
-	{"Altai Standard Time", "Asia/Barnaul"}, // +0700 +07
-	{"Arab Standard Time", "Asia/Riyadh"}, // +0300 +03
-	{"Arabic Standard Time", "Asia/Baghdad"}, // +0300 +03
-	{"Astrakhan Standard Time", "Europe/Astrakhan"}, // +0400 +04
-	{"Atlantic Standard Time", "America/Halifax"}, // -0300 ADT
-	{"Aus Central W. Standard Time", "Australia/Eucla"}, // +0845 +0845
-	{"Azerbaijan Standard Time", "Asia/Baku"}, // +0400 +04
-	{"Azores Standard Time", "Atlantic/Azores"}, // +0000 +00
-	{"Bahia Standard Time", "America/Bahia"}, // -0300 -03
-	{"Belarus Standard Time", "Europe/Minsk"}, // +0300 +03
-	{"Bougainville Standard Time", "Pacific/Bougainville"}, // +1100 +11
-	{"Canada Central Standard Time", "America/Regina"}, // -0600 CST
-	{"Cape Verde Standard Time", "Atlantic/Cape_Verde"}, // -0100 -01
-	{"Caucasus Standard Time", "Asia/Yerevan"}, // +0400 +04
-	{"Central America Standard Time", "America/Guatemala"}, // -0600 CST
-	{"Central Asia Standard Time", "Asia/Almaty"}, // +0500 +05
-	{"Central Brazilian Standard Time", "America/Cuiaba"}, // -0400 -04
-	{"Central Europe Standard Time", "Europe/Budapest"}, // +0200 CEST
-	{"Central European Standard Time", "Europe/Warsaw"}, // +0200 CEST
-	{"Central Pacific Standard Time", "Pacific/Guadalcanal"}, // +1100 +11
-	{"Chatham Islands Standard Time", "Pacific/Chatham"}, // +1245 +1245
-	{"Cuba Standard Time", "America/Havana"}, // -0400 CDT
-	{"E. Europe Standard Time", "Europe/Chisinau"}, // +0300 EEST
-	{"Easter Island Standard Time", "Pacific/Easter"}, // -0600 -06
-	{"Eastern Standard Time (Mexico)", "America/Cancun"}, // -0500 EST
-	{"Ekaterinburg Standard Time", "Asia/Yekaterinburg"}, // +0500 +05
-	{"FLE Standard Time", "Europe/Kiev"}, // +0300 EEST
-	{"GMT Standard Time", "Europe/London"}, // +0100 BST
-	{"Georgian Standard Time", "Asia/Tbilisi"}, // +0400 +04
-	{"Greenland Standard Time", "America/Godthab"}, // -0100 -01
-	{"Greenwich Standard Time", "Atlantic/Reykjavik"}, // +0000 GMT
-	{"Haiti Standard Time", "America/Port-au-Prince"}, // -0400 EDT
-	{"Jordan Standard Time", "Asia/Amman"}, // +0300 +03
-	{"Kaliningrad Standard Time", "Europe/Kaliningrad"}, // +0200 EET
-	{"Kamchatka Standard Time", "Asia/Kamchatka"}, // +1200 +12
-	{"Libya Standard Time", "Africa/Tripoli"}, // +0200 EET
-	{"Line Islands Standard Time", "Pacific/Kiritimati"}, // +1400 +14
-	{"Lord Howe Standard Time", "Australia/Lord_Howe"}, // +1030 +1030
-	{"Magadan Standard Time", "Asia/Magadan"}, // +1100 +11
-	{"Marquesas Standard Time", "Pacific/Marquesas"}, // -0930 -0930
-	{"Mauritius Standard Time", "Indian/Mauritius"}, // +0400 +04
-	{"Middle East Standard Time", "Asia/Beirut"}, // +0300 EEST
-	{"Montevideo Standard Time", "America/Montevideo"}, // -0300 -03
-	{"Morocco Standard Time", "Africa/Casablanca"}, // +0100 +01
-	{"Mountain Standard Time (Mexico)", "America/Chihuahua"}, // -0600 CST
-	{"Myanmar Standard Time", "Asia/Yangon"}, // +0630 +0630
-	{"N. Central Asia Standard Time", "Asia/Novosibirsk"}, // +0700 +07
-	{"Namibia Standard Time", "Africa/Windhoek"}, // +0200 CAT
-	{"Nepal Standard Time", "Asia/Kathmandu"}, // +0545 +0545
-	{"Newfoundland Standard Time", "America/St_Johns"}, // -0230 NDT
-	{"Norfolk Standard Time", "Pacific/Norfolk"}, // +1100 +11
-	{"North Asia East Standard Time", "Asia/Irkutsk"}, // +0800 +08
-	{"North Asia Standard Time", "Asia/Krasnoyarsk"}, // +0700 +07
-	{"North Korea Standard Time", "Asia/Pyongyang"}, // +0900 KST
-	{"Omsk Standard Time", "Asia/Omsk"}, // +0600 +06
-	{"Pacific Standard Time (Mexico)", "America/Tijuana"}, // -0700 PDT
-	{"Paraguay Standard Time", "America/Asuncion"}, // -0400 -04
-	{"Romance Standard Time", "Europe/Paris"}, // +0200 CEST
-	{"Russia Time Zone 10", "Asia/Srednekolymsk"}, // +1100 +11
-	{"Russia Time Zone 11", "Asia/Kamchatka"}, // +1200 +12
-	{"Russia Time Zone 3", "Europe/Samara"}, // +0400 +04
-	{"Russian Standard Time", "Europe/Moscow"}, // +0300 MSK
-	{"SA Eastern Standard Time", "America/Cayenne"}, // -0300 -03
-	{"SA Western Standard Time", "America/La_Paz"}, // -0400 -04
-	{"Saint Pierre Standard Time", "America/Miquelon"}, // -0200 -02
-	{"Sakhalin Standard Time", "Asia/Sakhalin"}, // +1100 +11
-	{"Samoa Standard Time", "Pacific/Apia"}, // +1300 +13
-	{"Sri Lanka Standard Time", "Asia/Colombo"}, // +0530 +0530
-	{"Syria Standard Time", "Asia/Damascus"}, // +0300 +03
-	{"Tasmania Standard Time", "Australia/Hobart"}, // +1000 AEST
-	{"Tocantins Standard Time", "America/Araguaina"}, // -0300 -03
-	{"Tomsk Standard Time", "Asia/Tomsk"}, // +0700 +07
-	{"Tonga Standard Time", "Pacific/Tongatapu"}, // +1300 +13
-	{"Transbaikal Standard Time", "Asia/Chita"}, // +0900 +09
-	{"Turks And Caicos Standard Time", "America/Grand_Turk"}, // -0400 EDT
-	{"US Eastern Standard Time", "America/Indiana/Indianapolis"}, // -0400 EDT
-	{"Ulaanbaatar Standard Time", "Asia/Ulaanbaatar"}, // +0800 +08
-	{"Venezuela Standard Time", "America/Caracas"}, // -0400 -04
-	{"Vladivostok Standard Time", "Asia/Vladivostok"}, // +1000 +10
-	{"W. Europe Standard Time", "Europe/Berlin"}, // +0200 CEST
-	{"W. Mongolia Standard Time", "Asia/Hovd"}, // +0700 +07
-	{"West Asia Standard Time", "Asia/Tashkent"}, // +0500 +05
-	{"West Bank Standard Time", "Asia/Hebron"}, // +0300 EEST
-	{"Yakutsk Standard Time", "Asia/Yakutsk"}, // +0900 +09
-#endif
-};
-
-static int
-strcmp168(const char16_t *l, const char *r)
-{
-	int i = 0;
-	while (l[i] == r[i] && r[i])
-		++i;
-	return l[i] - r[i];
-}
+// the zones windows can be set to (libc/calls/nttimezone.c), so a
+// windows host gets its local time without a database of its own
+__static_yoink("usr/share/zoneinfo/Africa/Abidjan");
+__static_yoink("usr/share/zoneinfo/Africa/Casablanca");
+__static_yoink("usr/share/zoneinfo/Africa/Juba");
+__static_yoink("usr/share/zoneinfo/Africa/Khartoum");
+__static_yoink("usr/share/zoneinfo/Africa/Sao_Tome");
+__static_yoink("usr/share/zoneinfo/Africa/Tripoli");
+__static_yoink("usr/share/zoneinfo/Africa/Windhoek");
+__static_yoink("usr/share/zoneinfo/America/Adak");
+__static_yoink("usr/share/zoneinfo/America/Araguaina");
+__static_yoink("usr/share/zoneinfo/America/Asuncion");
+__static_yoink("usr/share/zoneinfo/America/Bahia");
+__static_yoink("usr/share/zoneinfo/America/Cancun");
+__static_yoink("usr/share/zoneinfo/America/Caracas");
+__static_yoink("usr/share/zoneinfo/America/Cayenne");
+__static_yoink("usr/share/zoneinfo/America/Chihuahua");
+__static_yoink("usr/share/zoneinfo/America/Cuiaba");
+__static_yoink("usr/share/zoneinfo/America/Grand_Turk");
+__static_yoink("usr/share/zoneinfo/America/Guatemala");
+__static_yoink("usr/share/zoneinfo/America/Havana");
+__static_yoink("usr/share/zoneinfo/America/Indiana/Indianapolis");
+__static_yoink("usr/share/zoneinfo/America/La_Paz");
+__static_yoink("usr/share/zoneinfo/America/Miquelon");
+__static_yoink("usr/share/zoneinfo/America/Montevideo");
+__static_yoink("usr/share/zoneinfo/America/Nuuk");
+__static_yoink("usr/share/zoneinfo/America/Port-au-Prince");
+__static_yoink("usr/share/zoneinfo/America/Punta_Arenas");
+__static_yoink("usr/share/zoneinfo/America/Regina");
+__static_yoink("usr/share/zoneinfo/America/Tijuana");
+__static_yoink("usr/share/zoneinfo/America/Whitehorse");
+__static_yoink("usr/share/zoneinfo/Asia/Almaty");
+__static_yoink("usr/share/zoneinfo/Asia/Amman");
+__static_yoink("usr/share/zoneinfo/Asia/Baghdad");
+__static_yoink("usr/share/zoneinfo/Asia/Baku");
+__static_yoink("usr/share/zoneinfo/Asia/Barnaul");
+__static_yoink("usr/share/zoneinfo/Asia/Beirut");
+__static_yoink("usr/share/zoneinfo/Asia/Chita");
+__static_yoink("usr/share/zoneinfo/Asia/Colombo");
+__static_yoink("usr/share/zoneinfo/Asia/Damascus");
+__static_yoink("usr/share/zoneinfo/Asia/Hebron");
+__static_yoink("usr/share/zoneinfo/Asia/Hovd");
+__static_yoink("usr/share/zoneinfo/Asia/Irkutsk");
+__static_yoink("usr/share/zoneinfo/Asia/Kamchatka");
+__static_yoink("usr/share/zoneinfo/Asia/Kathmandu");
+__static_yoink("usr/share/zoneinfo/Asia/Krasnoyarsk");
+__static_yoink("usr/share/zoneinfo/Asia/Magadan");
+__static_yoink("usr/share/zoneinfo/Asia/Novosibirsk");
+__static_yoink("usr/share/zoneinfo/Asia/Omsk");
+__static_yoink("usr/share/zoneinfo/Asia/Pyongyang");
+__static_yoink("usr/share/zoneinfo/Asia/Qyzylorda");
+__static_yoink("usr/share/zoneinfo/Asia/Riyadh");
+__static_yoink("usr/share/zoneinfo/Asia/Sakhalin");
+__static_yoink("usr/share/zoneinfo/Asia/Srednekolymsk");
+__static_yoink("usr/share/zoneinfo/Asia/Tashkent");
+__static_yoink("usr/share/zoneinfo/Asia/Tbilisi");
+__static_yoink("usr/share/zoneinfo/Asia/Tomsk");
+__static_yoink("usr/share/zoneinfo/Asia/Ulaanbaatar");
+__static_yoink("usr/share/zoneinfo/Asia/Vladivostok");
+__static_yoink("usr/share/zoneinfo/Asia/Yakutsk");
+__static_yoink("usr/share/zoneinfo/Asia/Yangon");
+__static_yoink("usr/share/zoneinfo/Asia/Yekaterinburg");
+__static_yoink("usr/share/zoneinfo/Asia/Yerevan");
+__static_yoink("usr/share/zoneinfo/Atlantic/Azores");
+__static_yoink("usr/share/zoneinfo/Atlantic/Cape_Verde");
+__static_yoink("usr/share/zoneinfo/Australia/Darwin");
+__static_yoink("usr/share/zoneinfo/Australia/Eucla");
+__static_yoink("usr/share/zoneinfo/Australia/Hobart");
+__static_yoink("usr/share/zoneinfo/Australia/Lord_Howe");
+__static_yoink("usr/share/zoneinfo/Europe/Astrakhan");
+__static_yoink("usr/share/zoneinfo/Europe/Berlin");
+__static_yoink("usr/share/zoneinfo/Europe/Budapest");
+__static_yoink("usr/share/zoneinfo/Europe/Chisinau");
+__static_yoink("usr/share/zoneinfo/Europe/Kaliningrad");
+__static_yoink("usr/share/zoneinfo/Europe/Kyiv");
+__static_yoink("usr/share/zoneinfo/Europe/London");
+__static_yoink("usr/share/zoneinfo/Europe/Minsk");
+__static_yoink("usr/share/zoneinfo/Europe/Moscow");
+__static_yoink("usr/share/zoneinfo/Europe/Paris");
+__static_yoink("usr/share/zoneinfo/Europe/Samara");
+__static_yoink("usr/share/zoneinfo/Europe/Saratov");
+__static_yoink("usr/share/zoneinfo/Europe/Volgograd");
+__static_yoink("usr/share/zoneinfo/Europe/Warsaw");
+__static_yoink("usr/share/zoneinfo/Indian/Mauritius");
+__static_yoink("usr/share/zoneinfo/Pacific/Apia");
+__static_yoink("usr/share/zoneinfo/Pacific/Bougainville");
+__static_yoink("usr/share/zoneinfo/Pacific/Easter");
+__static_yoink("usr/share/zoneinfo/Pacific/Guadalcanal");
+__static_yoink("usr/share/zoneinfo/Pacific/Kiritimati");
+__static_yoink("usr/share/zoneinfo/Pacific/Marquesas");
+__static_yoink("usr/share/zoneinfo/Pacific/Norfolk");
+__static_yoink("usr/share/zoneinfo/Pacific/Tongatapu");
 
 static textwindows dontinline void
 localtime_windows_init(void)
 {
-	int i;
+	char buf[64];
+	const char *name;
 	if (getenv("TZ"))
 		return;
-	struct NtTimeZoneInformation tzi;
-	GetTimeZoneInformation(&tzi);
-	if (!tzi.Bias)
-		return;
-	for (i = 0; i < sizeof(kWindowsZones) / sizeof(kWindowsZones[0]); ++i) {
-		if (!strcmp168(tzi.StandardName, kWindowsZones[i].wname)) {
-			setenv("TZ", kWindowsZones[i].zname, true);
+	if ((name = __nt_zone_name())) {
+		// with the /etc emulation linked in, TZDEFAULT is a link to this
+		// zone's file (libc/procfs/etc.c) and TZ stays unset like on linux
+		if (_weaken(__procfs_open))
 			return;
-		}
+		setenv("TZ", name, true);
+	} else if (__nt_zone_posix(buf)) {
+		setenv("TZ", buf, true);
 	}
-	int hours = ABS(tzi.Bias) / 60 % 24;
-	int minutes = ABS(tzi.Bias) % 60;
-	char buf[16];
-	buf[0] = '<';
-	buf[1] = tzi.Bias > 0 ? '-' : '+';
-	buf[2] = '0' + hours / 10;
-	buf[4] = '0' + hours % 10;
-	buf[5] = '0' + minutes / 10;
-	buf[6] = '0' + minutes % 10;
-	buf[7] = '>';
-	buf[8] = tzi.Bias > 0 ? '+' : '-';
-	buf[9] = '0' + hours / 10;
-	buf[10] = '0' + hours % 10;
-	buf[11] = ':';
-	buf[12] = '0' + minutes / 10;
-	buf[13] = '0' + minutes % 10;
-	buf[14] = 0;
-	setenv("TZ", buf, true);
 }
 
 __attribute__((__constructor__(80)))

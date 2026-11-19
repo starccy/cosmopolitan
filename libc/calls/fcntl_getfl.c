@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/internal.h"
+#include "libc/calls/struct/stat.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/dce.h"
 #include "libc/intrin/describeflags.h"
@@ -41,6 +42,8 @@ static int __unxoflags(int flags) {
     flags2 |= O_NONBLOCK;
   if (flags & 8)
     flags2 |= O_APPEND;
+  if (flags & 0x40)
+    flags2 |= O_ASYNC;
   if (flags & 128)
     flags2 |= O_SYNC;
   if (flags & (IsXnu()       ? 0x00400000
@@ -57,23 +60,76 @@ static int __unxoflags(int flags) {
                : IsNetbsd()  ? 0x00400000
                              : 0))
     flags2 |= O_CLOEXEC;
+  if (IsXnu() && (flags & 0x00040000))
+    flags2 |= O_DIRECT;  // FNOCACHE, which F_NOCACHE sets
   if (IsXnu() && (flags & 0x00008000))
     flags2 |= _O_PATH;  // O_EVTONLY is what xoflags() made of O_PATH
   return flags2;
 }
 
+// a pidfd or signalfd on xnu, whose kqueue has no flags: the table
+// keeps them
+struct Fd *__kqfd_xnu(int fd) {
+  struct Fds *fds = &__get_pib()->fds;
+  if (!IsXnuSilicon() || fd < 0 || fd >= fds->n ||
+      (!fds->p[fd].xnupidfd && !fds->p[fd].xnusigfd))
+    return 0;
+  return fds->p + fd;
+}
+
+// O_PATH on xnu is O_EVTONLY, which reads, maps and ioctls like an
+// O_RDONLY descriptor. the table marks it, with the open's O_NOFOLLOW
+// (2) and O_DIRECTORY (4) for F_GETFL
+int __opath_xnu(int fd) {
+  struct Fds *fds = &__get_pib()->fds;
+  if (!IsXnu() || fd < 0 || fd >= fds->n)
+    return 0;
+  return fds->p[fd].xnuopath;
+}
+
+/**
+ * Whether `fd` was opened for neither reading nor writing on xnu, which
+ * reads and writes refuse the way linux does.
+ */
+bool __noaccess_xnu(int fd) {
+  return (__opath_xnu(fd) & 8) != 0;
+}
+
 int __fcntl_getfl(int fd) {
   int rc;
-  if (__isfdkind(fd, kFdZip) || __isfdkind(fd, kFdProc)) {
+  struct Fd *kq;
+  int opath;
+  if ((kq = __kqfd_xnu(fd))) {
+    rc = kq->flags & (O_ACCMODE | O_NONBLOCK | O_ASYNC);
+  } else if ((opath = __opath_xnu(fd)) & 1) {
+    rc = _O_PATH | (opath & 2 ? O_NOFOLLOW : 0) | (opath & 4 ? O_DIRECTORY : 0);
+  } else if (opath & 8) {
+    rc = __sys_fcntl(fd, F_GETFL, 0);
+    if (rc != -1)
+      rc = (__unxoflags(rc) & ~O_ACCMODE) | O_ACCMODE;
+  } else if (__isfdkind(fd, kFdZip) || __isfdkind(fd, kFdProc)) {
     goto WindowsImpl;
   } else if (!IsWindows()) {
     rc = __sys_fcntl(fd, F_GETFL, 0);
     if (rc != -1 && !IsLinux())
       rc = __unxoflags(rc);
+    // linux's open() adds O_LARGEFILE: a file, a directory, a device or
+    // a named fifo has it, a pipe, a socket or a kqueue (no device) not
+    struct stat st;
+    if (rc != -1 && IsXnu() && !fstat(fd, &st) && st.st_dev)
+      rc |= O_LARGEFILE;
+    if (rc != -1 && IsXnu() && fd < __get_pib()->fds.n &&
+        __get_pib()->fds.p[fd].xnurdonly)
+      rc = (rc & ~O_ACCMODE) | O_RDONLY;
   } else if (__isfdopen(fd)) {
   WindowsImpl:
-    rc = __get_pib()->fds.p[fd].flags &
-         (O_ACCMODE | O_APPEND | O_DIRECT | O_NONBLOCK | _O_PATH);
+    rc = __get_pib()->fds.p[fd].flags;
+    if (rc & _O_PATH) {
+      rc &= _O_PATH | O_NOFOLLOW | O_DIRECTORY;
+    } else {
+      rc &= O_ACCMODE | O_APPEND | O_DIRECT | O_NONBLOCK | O_SYNC | O_DSYNC |
+            O_NOATIME | O_ASYNC | O_LARGEFILE;
+    }
   } else {
     rc = ebadf();
   }

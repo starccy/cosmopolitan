@@ -49,7 +49,10 @@ int sigsuspend(const sigset_t *ignore) {
   int rc;
   BEGIN_CANCELATION_POINT;
 
-  if (IsXnu() || IsOpenbsd()) {
+  if (IsXnuSilicon()) {
+    sigset_t none = 0;
+    rc = __rtsig_suspend_xnu(ignore ? ignore : &none);
+  } else if (IsXnu() || IsOpenbsd()) {
     // openbsd and xnu use a 32 signal register convention
     rc = sys_sigsuspend(
         ignore ? (void *)(intptr_t)(uint32_t)__linux2mask(*ignore) : 0, 8);

@@ -25,6 +25,8 @@
 #include "libc/nt/enum/fileinfobyhandleclass.h"
 #include "libc/nt/files.h"
 #include "libc/nt/struct/filebasicinfo.h"
+#include "libc/sysv/consts/o.h"
+#include "libc/sysv/consts/s.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
 
@@ -35,6 +37,15 @@ textwindows bool32 sys_fchmod_nt_handle(intptr_t handle, uint32_t mode) {
   if (!GetFileInformationByHandleEx(handle, kNtFileBasicInfo, &fbi,
                                     sizeof(fbi)))
     return false;
+
+  // the mode itself, for stat() to report, see lxmode-nt.c. a read-only
+  // file takes no extended attributes, so it goes in while the file is
+  // writable
+  uint32_t lxmode =
+      (fbi.FileAttributes & kNtFileAttributeDirectory ? S_IFDIR : S_IFREG) |
+      (mode & 07777);
+  if (~mode & 0200)
+    __lxmode_put_nt(handle, lxmode);
 
   // change attributes
   if (mode & 0200) {
@@ -64,12 +75,15 @@ textwindows bool32 sys_fchmod_nt_handle(intptr_t handle, uint32_t mode) {
     if (!RestrictFileWin32(handle, dwDenyMask))
       return false;
 
+  if (mode & 0200)
+    __lxmode_put_nt(handle, lxmode);
+
   // all good
   return true;
 }
 
 textwindows int sys_fchmod_nt(int fd, uint32_t mode) {
-  if (!__isfdkind(fd, kFdFile))
+  if (!__isfdkind(fd, kFdFile) || (__get_pib()->fds.p[fd].flags & _O_PATH))
     return ebadf();
   if (!sys_fchmod_nt_handle(__get_pib()->fds.p[fd].handle, mode))
     return __winerr();

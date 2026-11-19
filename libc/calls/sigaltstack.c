@@ -46,6 +46,10 @@ static void sigaltstack2bsd(struct sigaltstack_bsd *bsd,
   if (flags & SS_DISABLE)
     bsd->ss_flags |= __host_SS_DISABLE;
   bsd->ss_size = size;
+  // the sigaltstack() of xnu's libc says ENOMEM for a small size even
+  // when disabling, where its kernel doesn't look
+  if (IsXnuSilicon() && (flags & SS_DISABLE) && size < 32768)
+    bsd->ss_size = 32768;
 }
 
 static void sigaltstack2linux(struct sigaltstack *linux,
@@ -76,20 +80,25 @@ static textwindows int sigaltstack_cosmo(const struct sigaltstack *neu,
                                          struct sigaltstack *old) {
   struct CosmoTib *tib = __get_tls();
   char *bp = __builtin_frame_address(0);
+  // the old stack is reported before the new one goes in: a thread
+  // that never had one reads back as disabled, which it can hand back
+  // to restore that state
+  bool onstack = tib->tib_sigstack_size &&
+                 tib->tib_sigstack_addr <= bp &&
+                 bp <= tib->tib_sigstack_addr + tib->tib_sigstack_size;
   if (old) {
     old->ss_sp = tib->tib_sigstack_addr;
     old->ss_size = tib->tib_sigstack_size;
     old->ss_flags = tib->tib_sigstack_flags & ~SS_ONSTACK;
+    if (!tib->tib_sigstack_size)
+      old->ss_flags = SS_DISABLE;
+    if (onstack)
+      old->ss_flags |= SS_ONSTACK;
   }
   sigaltstack_setnew(neu);
-  if (tib->tib_sigstack_addr <= bp &&
-      bp <= tib->tib_sigstack_addr + tib->tib_sigstack_size) {
-    if (old)
-      old->ss_flags |= SS_ONSTACK;
+  if (onstack) {
     tib->tib_sigstack_flags = SS_ONSTACK;  // can't disable if on it
   } else if (!tib->tib_sigstack_size) {
-    if (old)
-      old->ss_flags = SS_DISABLE;
     tib->tib_sigstack_flags = SS_DISABLE;
   }
   return 0;
@@ -115,8 +124,17 @@ static int sigaltstack_bsd(const struct sigaltstack *neu,
   }
   if (rc == -1)
     return -1;
-  if (old)
+  if (old) {
     sigaltstack2linux(old, oldp);
+    if (IsXnu()) {
+      // xnu says SS_ONSTACK only inside a handler it put there, linux
+      // goes by where the stack pointer is
+      char *bp = __builtin_frame_address(0);
+      if (!(old->ss_flags & SS_DISABLE) && (char *)old->ss_sp < bp &&
+          bp <= (char *)old->ss_sp + old->ss_size)
+        old->ss_flags |= SS_ONSTACK;
+    }
+  }
   return 0;
 }
 
@@ -128,7 +146,7 @@ static int sigaltstack_impl(const struct sigaltstack *neu,
   if (neu && !(neu->ss_flags & SS_DISABLE) &&
       neu->ss_size < __get_minsigstksz())
     return enomem();
-  if (neu && (SupportsWindows() || SupportsNetbsd())) {
+  if (neu && (SupportsWindows() || SupportsNetbsd() || IsXnu())) {
     struct CosmoTib *tib = __get_tls();
     char *bp = __builtin_frame_address(0);
     if (tib->tib_sigstack_addr <= bp &&

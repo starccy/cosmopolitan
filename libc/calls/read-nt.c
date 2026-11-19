@@ -52,7 +52,10 @@
 #include "libc/nt/enum/wait.h"
 #include "libc/nt/errors.h"
 #include "libc/nt/events.h"
+#include "libc/nt/enum/memflags.h"
+#include "libc/nt/enum/pageflags.h"
 #include "libc/nt/memory.h"
+#include "libc/nt/struct/memorybasicinformation.h"
 #include "libc/nt/runtime.h"
 #include "libc/nt/struct/inputrecord.h"
 #include "libc/nt/synchronization.h"
@@ -1180,13 +1183,30 @@ textwindows static ssize_t ReadFromConsole(struct Fd *f, void *data,
   return got;
 }
 
+// a buffer bzero() is about to fill has to be committed and writable
+// all the way, which a kernel copy would find out page by page
+textwindows static bool IsWritableMemory(const void *p, size_t n) {
+  struct NtMemoryBasicInformation mbi;
+  const char *b = p, *e = b + n;
+  while (b < e) {
+    if (VirtualQuery(b, &mbi, sizeof(mbi)) != sizeof(mbi) ||
+        mbi.State != kNtMemCommit ||
+        !(mbi.Protect & (kNtPageReadwrite | kNtPageWritecopy |
+                         kNtPageExecuteReadwrite | kNtPageExecuteWritecopy)))
+      return false;
+    b = (const char *)mbi.BaseAddress + mbi.RegionSize;
+  }
+  return true;
+}
+
 textwindows static ssize_t ReadBuffer(int fd, void *data, size_t size,
                                       int64_t offset, sigset_t waitmask) {
 
   // switch to terminal polyfill if reading from win32 console
   struct Fd *f = __get_pib()->fds.p + fd;
 
-  if ((f->flags & O_ACCMODE) == O_WRONLY || (f->flags & _O_PATH))
+  if ((f->flags & O_ACCMODE) == O_WRONLY ||
+      (f->flags & O_ACCMODE) == O_ACCMODE || (f->flags & _O_PATH))
     return ebadf();
 
   if (f->kind == kFdDevNull)
@@ -1195,6 +1215,8 @@ textwindows static ssize_t ReadBuffer(int fd, void *data, size_t size,
   if (f->kind == kFdDevRandom) {
     if (f->devdir)
       return eisdir();
+    if (size && !IsWritableMemory(data, size))
+      return efault();
     if (f->devzero || f->devfull)
       bzero(data, size);
     else
@@ -1205,20 +1227,19 @@ textwindows static ssize_t ReadBuffer(int fd, void *data, size_t size,
   if (f->kind == kFdConsole)
     return ReadFromConsole(f, data, size, waitmask);
 
-  // a pty master ends when the slaves are gone, not when conhost is
-  if (f->pty && f->ptymaster && _weaken(__pty_wait_readable)) {
-    int st = _weaken(__pty_wait_readable)(f, !!(f->flags & O_NONBLOCK));
-    if (st <= 0)
-      return st;
+  if (f->pty) {
+    if (offset != -1)
+      return espipe();
+    return __pty_read_nt(f, data, size, waitmask);
   }
 
-  // perform heavy lifting
   ssize_t rc;
-  if (f->type == kFifoMark && offset == -1 && _weaken(__fifo_read_nt))
+  if (f->type == kFifoMark && offset == -1 && _weaken(__fifo_read_nt)) {
     rc = _weaken(__fifo_read_nt)(fd, data, size, waitmask);
-  else
+  } else {
     rc = sys_readwrite_nt(fd, data, size, offset, f->handle, waitmask,
                           ReadFile);
+  }
   if (rc != -2)
     return rc;
 

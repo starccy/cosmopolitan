@@ -23,6 +23,7 @@
 #include "libc/dce.h"
 #include "libc/intrin/strace.h"
 #include "libc/intrin/weaken.h"
+#include "libc/procfs/procfs.internal.h"
 #include "libc/runtime/zipos.internal.h"
 #include "libc/sysv/errfuns.h"
 
@@ -34,7 +35,6 @@
  * @raise EACCES if search permission was denied on directory
  * @raise ENOTDIR if `dirfd` doesn't refer to a directory
  * @raise EBADF if `dirfd` isn't a valid file descriptor
- * @raise ENOTSUP if `dirfd` refers to a `/proc` directory
  * @see open(path, O_DIRECTORY)
  * @asyncsignalsafe
  */
@@ -43,7 +43,8 @@ int fchdir(int dirfd) {
   if (__isfdkind(dirfd, kFdZip)) {
     rc = _weaken(__zipos_fchdir) ? _weaken(__zipos_fchdir)(dirfd) : enotsup();
   } else if (__isfdkind(dirfd, kFdProc)) {
-    rc = enotsup();
+    rc = _weaken(__procfs_fchdir) ? _weaken(__procfs_fchdir)(dirfd)
+                                  : enotsup();
   } else {
     if (!IsWindows()) {
       rc = sys_fchdir(dirfd);

@@ -21,7 +21,11 @@
 #include "libc/dce.h"
 #include "libc/nt/enum/fileflagandattributes.h"
 #include "libc/nt/enum/filetype.h"
+#include "libc/nt/enum/accessmask.h"
+#include "libc/nt/enum/filesharemode.h"
+#include "libc/nt/errors.h"
 #include "libc/nt/files.h"
+#include "libc/nt/runtime.h"
 #include "libc/nt/struct/byhandlefileinformation.h"
 #include "libc/sysv/consts/o.h"
 #include "libc/sysv/errfuns.h"
@@ -49,7 +53,22 @@ textwindows int sys_fdatasync_nt(int fd, bool fake) {
     return 0;
   // TODO(jart): Call FlushViewOfFile() on memory maps?
   //             See also msync() call added to SQLite.
-  return FlushFileBuffers(__get_pib()->fds.p[fd].handle) ? 0 : __winerr();
+  int64_t h = __get_pib()->fds.p[fd].handle;
+  if (FlushFileBuffers(h))
+    return 0;
+  if (GetLastError() != kNtErrorAccessDenied)
+    return __winerr();
+  // linux syncs a file open for reading too; flushing wants a handle
+  // that may write, and one that can't be had leaves what others wrote
+  int64_t w = ReOpenFile(h, kNtGenericWrite,
+                         kNtFileShareRead | kNtFileShareWrite |
+                             kNtFileShareDelete,
+                         0);
+  if (w == -1)
+    return 0;
+  bool ok = FlushFileBuffers(w);
+  CloseHandle(w);
+  return ok ? 0 : __winerr();
 }
 
 #endif /* __x86_64__ */

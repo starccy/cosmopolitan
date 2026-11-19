@@ -19,14 +19,18 @@
 #include "libc/calls/calls.h"
 #include "libc/calls/cp.internal.h"
 #include "libc/calls/internal.h"
+#include "libc/calls/struct/stat.h"
 #include "libc/calls/syscall-nt.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/dce.h"
 #include "libc/errno.h"
 #include "libc/intrin/strace.h"
 #include "libc/sysv/consts/o.h"
+#include "libc/sysv/consts/s.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
+#include "libc/intrin/weaken.h"
+#include "libc/sysv/consts/in.h"
 
 /**
  * Changes size of open file.
@@ -63,6 +67,11 @@
  * @cancelationpoint
  * @asyncsignalsafe
  */
+static bool IsFifo(int fd) {
+  struct stat st;
+  return !fstat(fd, &st) && S_ISFIFO(st.st_mode);
+}
+
 int ftruncate(int fd, int64_t length) {
   int rc;
   BEGIN_CANCELATION_POINT;
@@ -73,14 +82,25 @@ int ftruncate(int fd, int64_t length) {
     rc = erofs();
   } else if (IsMetal()) {
     rc = enosys();
+  } else if ((IsXnu() || IsWindows()) && __memfd_sealed &&
+             __memfd_truncate(fd, length)) {
+    rc = -1;
+  } else if (IsXnu() && IsFifo(fd)) {
+    rc = einval();  // xnu says yes to a named one
   } else if (!IsWindows()) {
     rc = sys_ftruncate(fd, length, length);
+    if (!rc && __inotify_watching && _weaken(__ino_fd))
+      _weaken(__ino_fd)(fd, IN_MODIFY | __INO_INODE_LEVEL);
     if (IsNetbsd() && rc == -1 && errno == ENOSPC)
       errno = EFBIG;  // POSIX doesn't specify ENOSPC for ftruncate()
   } else if (!__isfdopen(fd) || (__get_pib()->fds.p[fd].flags & _O_PATH)) {
     rc = ebadf();
+  } else if (__get_pib()->fds.p[fd].pty) {
+    rc = einval();
   } else if (__isfdopen(fd)) {
     rc = sys_ftruncate_nt(__get_pib()->fds.p[fd].handle, length);
+    if (!rc && __inotify_watching && _weaken(__ino_fd))
+      _weaken(__ino_fd)(fd, IN_MODIFY | __INO_INODE_LEVEL);
   } else {
     rc = ebadf();
   }

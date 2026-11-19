@@ -21,18 +21,23 @@
 #include "libc/calls/syscall-nt.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/dce.h"
+#include "libc/limits.h"
+#include "libc/calls/internal.h"
 #include "libc/errno.h"
 #include "libc/fmt/itoa.h"
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/strace.h"
 #include "libc/intrin/weaken.h"
+#include "libc/procfs/procfs.internal.h"
+#include "libc/str/str.h"
 #include "libc/mem/alloca.h"
 #include "libc/runtime/zipos.internal.h"
 #include "libc/sysv/consts/at.h"
 #include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/consts/s.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/sysv/consts/in.h"
 
 static const char *DescribeUnlinkatFlags(char buf[12], int flags) {
   if (!flags)
@@ -85,10 +90,29 @@ int unlinkat(int dirfd, const char *path, int flags) {
   } else if (_weaken(__zipos_notat) &&
              (rc = __zipos_notat(dirfd, path)) == -1) {
     rc = erofs();
+  } else if (_weaken(__procfs_stat) && !strncmp(path, "/proc", 5) &&
+             (!path[5] || path[5] == '/') &&
+             (rc = _weaken(__procfs_stat)(AT_FDCWD, path, &(struct stat){0},
+                                          AT_SYMLINK_NOFOLLOW)) != -2) {
+    // the tree's entries are the kernel's, not the caller's to remove
+    if (!rc)
+      rc = eacces();
+  } else if (IsXnu() && !strcmp(path, "/")) {
+    rc = ebusy();
   } else if (!IsWindows()) {
+    char devshm[PATH_MAX];
+    path = __xnu_devshm(path, devshm, sizeof(devshm));
+    struct stat was;
+    bool known = _weaken(__ino_before) && _weaken(__ino_before)(dirfd, path, &was);
     rc = sys_unlinkat(__dirfd2host(dirfd), path, hflags);
+    if (!rc && known && _weaken(__ino_gone))
+      _weaken(__ino_gone)(dirfd, path, &was);
   } else {
+    struct stat was;
+    bool known = _weaken(__ino_before) && _weaken(__ino_before)(dirfd, path, &was);
     rc = sys_unlinkat_nt(dirfd, path, flags);
+    if (!rc && known && _weaken(__ino_gone))
+      _weaken(__ino_gone)(dirfd, path, &was);
   }
 
   // POSIX.1 says unlink(directory) raises EPERM but on Linux

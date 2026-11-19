@@ -16,6 +16,10 @@ int sethostname(const char *name, size_t len) {
   int rc;
   if (IsWindows()) {
     rc = enosys();
+  } else if (IsXnu()) {
+    // no system call of its own; the sysctl wants root like linux does
+    int mib[2] = {1 /* CTL_KERN */, 10 /* KERN_HOSTNAME */};
+    rc = getuid() ? eperm() : sysctl(mib, 2, 0, 0, (void *)name, len);
   } else {
     rc = sys_sethostname(name, len);
   }

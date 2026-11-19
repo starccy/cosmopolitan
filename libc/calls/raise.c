@@ -17,11 +17,14 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/calls.h"
+#include "libc/calls/internal.h"
+#include "libc/calls/struct/sigset.h"
 #include "libc/calls/sig.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/calls/syscall_support-sysv.internal.h"
 #include "libc/dce.h"
 #include "libc/intrin/strace.h"
+#include "libc/intrin/weaken.h"
 #include "libc/runtime/syslib.internal.h"
 #include "libc/sysv/consts/sicode.h"
 #include "libc/sysv/errfuns.h"
@@ -46,8 +49,15 @@
  */
 int raise(int sig) {
   int rc;
-  if (IsXnuSilicon()) {
+  if (IsXnuSilicon() && sig >= 33 && sig <= 64) {
+    rc = __rtsig_send_xnu(getpid(), gettid(), sig, SI_TKILL, getpid(),
+                          getuid(), (union sigval){0});
+  } else if (IsXnuSilicon()) {
     rc = _sysret(__syslib->__raise(__linux2sig(sig)));
+    sigset_t pending;
+    if (!rc && sig > 0 && _weaken(__signalfd_kick_xnu) &&
+        !sigpending(&pending) && (pending & (1ull << (sig - 1))))
+      _weaken(__signalfd_kick_xnu)(sig);
   } else if (IsWindows()) {
     if (0 <= sig && sig <= 64) {
       __sig_raise(sig, SI_TKILL);
@@ -55,6 +65,10 @@ int raise(int sig) {
     } else {
       rc = einval();
     }
+  } else if (IsLinux()) {
+    // the kernel is asked for the thread id: the one in the thread block
+    // is the parent's in a child made by a raw clone()
+    rc = sys_tkill(sys_gettid(), sig, 0);
   } else {
     rc = sys_tkill(gettid(), __linux2sig(sig), 0);
   }

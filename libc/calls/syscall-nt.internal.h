@@ -1,6 +1,8 @@
 #ifndef COSMOPOLITAN_LIBC_CALLS_SYSCALL_NT_INTERNAL_H_
 #define COSMOPOLITAN_LIBC_CALLS_SYSCALL_NT_INTERNAL_H_
 COSMOPOLITAN_C_START_
+struct PosixThread;
+struct sched_param;
 
 bool32 sys_isatty(int);
 int sys_chdir_nt(const char *);
@@ -26,7 +28,7 @@ int sys_getppid_nt(void);
 int sys_getppid_nt_win32(void);
 int sys_getpriority_nt(int, unsigned);
 int sys_kill_nt(int, int);
-int sys_linkat_nt(int, const char *, int, const char *);
+int sys_linkat_nt(int, const char *, int, const char *, int);
 int sys_posix_madvise_nt(char *, size_t, int);
 int __madvise_nt(char *, size_t, int, bool);
 int sys_mkdirat_nt(int, const char *, uint32_t);
@@ -36,6 +38,15 @@ int sys_pipe_nt(int[hasatleast 2], unsigned);
 int sys_renameat_nt(int, const char *, int, const char *);
 int sys_renameat2_nt(int, const char *, int, const char *, unsigned);
 int sys_sched_yield_nt(void);
+int sys_sched_setscheduler_nt(int, int, const struct sched_param *);
+int sys_sched_getscheduler_nt(int);
+int sys_sched_setparam_nt(int, const struct sched_param *);
+int sys_sched_getparam_nt(int, struct sched_param *);
+int __pthread_reschedule_nt(struct PosixThread *);
+int __sched_setnice_nt(int, int);
+int __sched_getnice_nt(int, int *);
+int __nice2nt(int);
+int __nt2nice(int);
 int sys_setpriority_nt(int, unsigned, int);
 int sys_symlinkat_nt(const char *, int, const char *);
 int sys_sync_nt(void);

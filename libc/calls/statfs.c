@@ -122,8 +122,13 @@ int statfs(const char *path, struct statfs *sf) {
     if (!rc)
       _weaken(__procfs_statfs)(path, sf);
   } else if (!IsWindows()) {
-    if ((rc = sys_statfs(path, &m)) != -1) {
+    const char *p = path;
+    if (IsXnu())
+      p = __xnu_devshm(path, alloca(1024), 1024);
+    if ((rc = sys_statfs(p, &m)) != -1) {
       statfs2cosmo(sf, &m);
+      if (p != path)
+        sf->f_type = 0x01021994;  // TMPFS_MAGIC
     }
   } else {
     rc = sys_statfs_nt(path, sf);

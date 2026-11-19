@@ -2119,7 +2119,9 @@ static int LuaUnixStatCtim(lua_State *L) {
 // unix.Stat:birthtim()
 //     └─→ unixts:int, nanos:int
 static int LuaUnixStatBirthtim(lua_State *L) {
-  return ReturnTimespec(L, &GetUnixStat(L)->st_birthtim);
+  struct stat *st = GetUnixStat(L);
+  return ReturnTimespec(
+      L, &(struct timespec){st->st_birthtime, st->st_birthtimensec});
 }
 
 // unix.Stat:gen()

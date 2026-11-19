@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/sched-sysv.internal.h"
+#include "libc/calls/syscall-nt.internal.h"
 #include "libc/calls/struct/sched_param.h"
 #include "libc/calls/struct/sched_param.internal.h"
 #include "libc/dce.h"
@@ -33,7 +34,11 @@ int sched_getparam(int pid, struct sched_param *param) {
   int rc;
   struct sched_param p;
   if (!param) {
-    rc = efault();
+    rc = einval();
+  } else if (IsWindows()) {
+    rc = sys_sched_getparam_nt(pid, param);
+  } else if (IsXnu()) {
+    rc = sys_sched_getparam_xnu(pid, param);
   } else if (IsNetbsd()) {
     if (!(rc = sys_sched_getscheduler_netbsd(pid, &p))) {
       *param = p;

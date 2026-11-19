@@ -89,9 +89,9 @@ int pselect(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
   fd_set *old_exceptfds_ptr = 0;
 
   BEGIN_CANCELATION_POINT;
-  // the kernels take sets wider than fd_set, up to the open file limit,
-  // and so does the windows emulation, which walks the bits up to nfds
-  if (nfds < 0 || nfds > ~__get_pib()->rlimit[RLIMIT_NOFILE].rlim_cur) {
+  // the kernels take sets wider than fd_set, and so does the windows
+  // emulation, which walks the bits up to nfds
+  if (nfds < 0) {
     rc = einval();
   } else {
     // a caller's set may hold only the bits up to nfds, as the kernel

@@ -24,6 +24,8 @@
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/fds.h"
 #include "libc/intrin/strace.h"
+#include "libc/intrin/weaken.h"
+#include "libc/calls/fasync.internal.h"
 #include "libc/sysv/consts/f.h"
 #include "libc/sysv/consts/o.h"
 #include "libc/sysv/errfuns.h"
@@ -35,16 +37,46 @@ int __fcntl_setfl(int fd, ...) {
   va_start(va, fd);
   arg = va_arg(va, int);
   va_end(va);
-  if (__isfdkind(fd, kFdZip) || __isfdkind(fd, kFdProc)) {
+  struct Fd *kq;
+  if ((kq = __kqfd_xnu(fd))) {
+    kq->flags = (kq->flags & O_ACCMODE) | (arg & (O_NONBLOCK | O_ASYNC));
+    rc = 0;
+  } else if ((__opath_xnu(fd) & 1)) {
+    rc = ebadf();
+  } else if (__isfdkind(fd, kFdZip) || __isfdkind(fd, kFdProc)) {
     if (arg & O_APPEND) {
       rc = einval();
     } else {
       rc = 0;
     }
+  } else if (IsXnu()) {
+    // linux changes only these, xnu's F_SETFL also takes O_SYNC. O_DIRECT
+    // is xnu's F_NOCACHE, and O_ASYNC is told to fasync-xnu.c, as the
+    // kernel never knows an owner
+    int old = __sys_fcntl(fd, F_GETFL, 0);
+    int flags = __xoflags(arg & (O_APPEND | O_NONBLOCK | O_DIRECT | O_NOATIME |
+                                 O_ASYNC));
+    if (old == -1 || flags == -1) {
+      rc = -1;
+    } else if ((rc = __sys_fcntl(fd, F_SETFL, flags | (old & 0x80))) != -1) {
+      if (((old >> 6) ^ (flags >> 6)) & 1 && _weaken(__fasync_toggle_xnu))
+        _weaken(__fasync_toggle_xnu)(fd, flags & 0x40);
+      if (!(old & 0x40000) != !(arg & O_DIRECT))
+        __sys_fcntl(fd, 48 /* F_NOCACHE */, !!(arg & O_DIRECT));
+      if (__isfdkind(fd, kFdEvent)) {
+        struct Fd *f = __get_pib()->fds.p + fd;
+        f->flags = (f->flags & ~O_NONBLOCK) | (arg & O_NONBLOCK);
+      }
+    }
   } else if (!IsWindows()) {
     int flags = __xoflags(arg);
     if (flags != -1) {
       rc = __sys_fcntl(fd, F_SETFL, flags);
+      // the inotify read path takes the entry's word for it
+      if (rc != -1 && __isfdkind(fd, kFdEvent)) {
+        struct Fd *f = __get_pib()->fds.p + fd;
+        f->flags = (f->flags & ~O_NONBLOCK) | (arg & O_NONBLOCK);
+      }
     } else {
       rc = -1;
     }

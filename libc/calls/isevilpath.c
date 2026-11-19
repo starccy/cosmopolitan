@@ -42,6 +42,8 @@ bool __is_evil_path(const char *p) {
     if (b == '/')
       break;
   }
+  if (c < e && *c == '/')
+    ++c;
 
   // sys_open() on xnu doesn't allow malformed utf-8. the other kernels
   // take any byte string, and a name they accept is one we create, so
@@ -50,21 +52,11 @@ bool __is_evil_path(const char *p) {
     if (!isutf8(c, e - c))
       return true;
 
-  // on Windows if you try to CreateFile("foo . . . ") then the way
-  // normalization works is it'll succeed and a file named "foo" will
-  // pop up on your computer. now obviously "." are ".." are fine as
-  // last components, since everyone agrees on their normalization.
-  // it's also worth noting that windows hates control characters.
-  // however they forgot to hate the DEL (0177) character somehow.
-  // checking here also helps us raise EILSEQ instead of EINVAL.
+  // windows hates control characters, though it forgot to hate the
+  // DEL (0177) character somehow. checking here raises EILSEQ instead
+  // of EINVAL. a trailing dot or space is stored under another
+  // character, see ntname.c
   if (IsWindows()) {
-    if (e - c == 1 && *c == '.')
-      return false;
-    if (e - c == 2 && c[0] == '.' && c[1] == '.')
-      return false;
-    if (e > c)
-      if (e[-1] == '.' || e[-1] == ' ')
-        return true;
     while (c < e)
       if ((*c++ & 255) < 32)
         return true;

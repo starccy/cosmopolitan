@@ -4,6 +4,8 @@
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/calls/syscall_support-sysv.internal.h"
 #include "libc/dce.h"
+#include "libc/limits.h"
+#include "libc/calls/internal.h"
 #include "libc/errno.h"
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/strace.h"
@@ -13,6 +15,7 @@
 #include "libc/sysv/consts/s.h"
 #include "libc/str/str.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/sysv/consts/in.h"
 
 /**
  * Creates filesystem inode relative to directory.
@@ -24,21 +27,33 @@
  */
 int mknodat(int dirfd, const char *path, uint32_t mode, uint64_t dev) {
   int rc;
+  char devshm[PATH_MAX];
+  if (!kisdangerous(path))
+    path = __xnu_devshm(path, devshm, sizeof(devshm));
   if (kisdangerous(path)) {
     rc = efault();
   } else if (__is_evil_path(path)) {
     rc = eilseq();
   } else if ((mode & S_IFMT) == S_IFREG) {
+    // made with open(), which isn't an open to inotify
+    __inotify_busy = true;
     rc = openat(dirfd, path, O_WRONLY | O_CREAT | O_EXCL, mode & ~S_IFMT);
     if (rc != -1) {
       close(rc);
       rc = 0;
     }
+    __inotify_busy = false;
+    if (!rc && __inotify_watching && _weaken(__ino_path))
+      _weaken(__ino_path)(dirfd, path, IN_CREATE, true);
   } else if ((mode & S_IFMT) == S_IFDIR) {
     rc = mkdirat(dirfd, path, mode & ~S_IFMT);
   } else if (!IsWindows()) {
     int e = errno;
-    rc = sys_mknodat(__dirfd2host(dirfd), path, mode, dev);
+    // xnu's mknod() wants root for a fifo too; mkfifo() doesn't
+    bool fifo = IsXnu() && (mode & S_IFMT) == S_IFIFO;
+    rc = fifo ? -1 : sys_mknodat(__dirfd2host(dirfd), path, mode, dev);
+    if (fifo)
+      errno = ENOSYS;
     // xnu has only mknod(): a relative path is put after the directory
     // the descriptor names
     if (rc == -1 && errno == ENOSYS) {
@@ -56,7 +71,13 @@ int mknodat(int dirfd, const char *path, uint32_t mode, uint64_t dev) {
         p = full;
       }
       errno = e;
-      rc = sys_mknod(p, mode, dev);
+      if (fifo)
+        rc = sys_mkfifo(p, mode & 07777);
+      else if (IsXnu() && (mode & S_IFMT) == S_IFSOCK &&
+               _weaken(__mknod_socket_xnu))
+        rc = _weaken(__mknod_socket_xnu)(p, mode);
+      else
+        rc = sys_mknod(p, mode, dev);
     }
   } else if ((mode & S_IFMT) == S_IFIFO) {
     rc = __mkfifo_nt(dirfd, path, mode);

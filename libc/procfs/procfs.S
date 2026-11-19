@@ -8,6 +8,9 @@
 	.yoink	__procfs_stat
 	.yoink	__procfs_access
 	.yoink	__procfs_readlink
+	.yoink	__procfs_rename
+	.yoink	__procfs_chdir
+	.yoink	__procfs_fchdir
 	.yoink	__procfs_read
 	.yoink	__procfs_seek
 	.yoink	__procfs_fstat

@@ -1,5 +1,6 @@
 #ifndef COSMOPOLITAN_LIBC_CALLS_SCHED_SYSV_INTERNAL_H_
 #define COSMOPOLITAN_LIBC_CALLS_SCHED_SYSV_INTERNAL_H_
+#include "libc/calls/struct/cpuset.h"
 #include "libc/calls/struct/sched_param.h"
 
 #define MAXCPUS_NETBSD  256
@@ -38,6 +39,19 @@ int sys_sched_setaffinity_freebsd(
     const void *mask) asm("sys_sched_setaffinity");
 int sys_sched_getaffinity_freebsd(int level, int which, int id, size_t setsize,
                                   void *mask) asm("sys_sched_getaffinity");
+
+struct PosixThread;
+int __pthread_reschedule_xnu(struct PosixThread *);
+int sys_sched_getscheduler_xnu(int);
+int sys_sched_setscheduler_xnu(int, int, const struct sched_param *);
+int sys_sched_getparam_xnu(int, struct sched_param *);
+int sys_sched_setparam_xnu(int, const struct sched_param *);
+int __ioprio_xnu(int, int);
+int __ioprio_nt(int, int);
+int __affinity_cpu_xnu(int);
+extern cpu_set_t __affinity_xnu;
+extern bool __affinity_set_xnu;
+extern bool __affinity_pinned_nt;
 
 COSMOPOLITAN_C_END_
 #endif /* COSMOPOLITAN_LIBC_CALLS_SCHED_SYSV_INTERNAL_H_ */

@@ -28,7 +28,9 @@
 #include "libc/runtime/zipos.internal.h"
 #include "libc/sysv/consts/at.h"
 #include "libc/sysv/consts/host.internal.h"
+#include "libc/procfs/procfs.internal.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/str/str.h"
 
 /**
  * Renames files relative to directories.
@@ -60,6 +62,7 @@
  * @raise ELOOP if symlink loop was detected resolving either path
  * @raise ENOTEMPTY if `newpath` names a non-empty directory
  * @raise EROFS if either path is under /zip/...
+ * @raise EBUSY if last component of either path is "." or ".."
  */
 int renameat(int olddirfd, const char *oldpath, int newdirfd,
              const char *newpath) {
@@ -72,6 +75,15 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd,
              ((rc = __zipos_notat(olddirfd, oldpath)) == -1 ||
               (rc = __zipos_notat(newdirfd, newpath)) == -1)) {
     rc = erofs();
+  } else if (_weaken(__procfs_rename) &&
+             (rc = _weaken(__procfs_rename)(olddirfd, oldpath, newdirfd,
+                                            newpath)) != -2) {
+    // the /proc emulation answered
+  } else if (IsXnu() && (!strcmp(oldpath, "/") || !strcmp(newpath, "/"))) {
+    rc = ebusy();
+  } else if (!IsLinux() &&
+             (__path_ends_in_dot(oldpath) || __path_ends_in_dot(newpath))) {
+    rc = ebusy();
   } else if (!IsWindows()) {
     rc = sys_renameat(__dirfd2host(olddirfd), oldpath, __dirfd2host(newdirfd),
                       newpath);

@@ -25,6 +25,7 @@
 #include "libc/nt/enum/filesharemode.h"
 #include "libc/nt/enum/io.h"
 #include "libc/nt/files.h"
+#include "libc/nt/process.h"
 #include "libc/nt/runtime.h"
 #include "libc/nt/struct/byhandlefileinformation.h"
 #include "libc/nt/struct/win32finddata.h"
@@ -258,7 +259,11 @@ textwindows static int __normdospath(int64_t dirhand, const char *path,
   // the room it means, and the directory goes in front of the result
   char16_t *p = path16;
   int n;
-  if (path[0] != '/' && path[0] != '\\' && !(isalpha(path[0]) && path[1] == ':')) {
+  // "c:" and "c:/x" name a drive; "c:x" is a file name, as on linux,
+  // not a drive relative path
+  bool drivelike = isalpha(path[0]) && path[1] == ':' &&
+                   (!path[2] || path[2] == '/' || path[2] == '\\');
+  if (path[0] != '/' && path[0] != '\\' && !drivelike) {
     if ((n = __collapserelpath(path, p)) == -1)
       return -1;
   } else {
@@ -273,12 +278,12 @@ textwindows static int __normdospath(int64_t dirhand, const char *path,
       p[i] = '/';
 
   // forbid dos drive relative paths
-  if (isalpha(p[0]) && p[1] == ':' && p[2] != '/')
+  if (drivelike && p[2] != '/')
     return enotsup();
 
   // a spelled out drive letter always means that drive, whereas "/c"
   // below only does when drive c exists
-  bool spelled_drive = isalpha(p[0]) && p[1] == ':';
+  bool spelled_drive = drivelike;
 
   // don't do anything to new technology paths
   if (p[0] == '/' && p[1] == '?' && p[2] == '?' && p[3] == '/')
@@ -301,7 +306,7 @@ textwindows static int __normdospath(int64_t dirhand, const char *path,
   }
 
   // turn "c:/foo" into "/c/foo"
-  if (isalpha(p[0]) && p[1] == ':' && p[2] == '/') {
+  if (drivelike && p[2] == '/') {
     p[1] = p[0];
     p[0] = '/';
   }
@@ -435,9 +440,20 @@ textwindows static int __normdospath(int64_t dirhand, const char *path,
   // windows requires that unc paths be properly normalized!
   // on a network share ".." must not climb out of the share
   int root = __uncrootlen(file, filelen);
+  bool drive = !root && filelen >= 7 && file[0] == '/' && file[1] == '/' &&
+               file[2] == '?' && file[3] == '/' && isalpha(file[4]) &&
+               file[5] == ':' && file[6] == '/';
+  // and ".." doesn't climb out of a drive's root either, which is its
+  // own parent on unix
+  if (drive)
+    root = 6;
   if (root < 2)
     root = 2;
   filelen = root + __normunixpath(file + root, filelen - root);
+  if (drive && filelen == 6) {
+    file[filelen++] = '/';
+    file[filelen] = 0;
+  }
 
   // then turn back to dos
   for (int i = 0; i < filelen; ++i)
@@ -448,15 +464,25 @@ textwindows static int __normdospath(int64_t dirhand, const char *path,
   return filelen;
 }
 
+static char16_t __tmpdir16[PATH_MAX];
+
 // the host's temp directory as a unix path with a trailing slash, from
-// GetTempPath() (%TMP%, %TEMP%, %USERPROFILE%, the windows directory)
+// GetTempPath() (%TMP%, %TEMP%, %USERPROFILE%, the windows directory).
+// a program exec'd by a cosmo process with neither %TMP% nor %TEMP% in
+// its environment takes the parent's directory from $_COSMO_TMPDIR, so
+// "/tmp" names the same place on both sides, see execve-nt.c
 textwindows static const char *__tmpdirpath(size_t *len) {
   static char dir[PATH_MAX];
   static size_t dirlen;
   if (!atomic_load_explicit(&dirlen, memory_order_acquire)) {
     char16_t dir16[PATH_MAX];
     char tmp[PATH_MAX];
-    uint32_t n = GetTempPath(PATH_MAX, dir16);
+    uint32_t n = 0;
+    if (!GetEnvironmentVariable(u"TMP", dir16, PATH_MAX) &&
+        !GetEnvironmentVariable(u"TEMP", dir16, PATH_MAX))
+      n = GetEnvironmentVariable(u"_COSMO_TMPDIR", dir16, PATH_MAX);
+    if (!n || n >= PATH_MAX)
+      n = GetTempPath(PATH_MAX, dir16);
     if (!n || n >= PATH_MAX)
       return 0;
     int m = __mkunixpath_raw(dir16, tmp);
@@ -466,10 +492,21 @@ textwindows static const char *__tmpdirpath(size_t *len) {
       tmp[m++] = '/', tmp[m] = 0;
     for (int i = 0; i <= m; ++i)
       dir[i] = tmp[i];
+    for (uint32_t i = 0; i <= n; ++i)
+      __tmpdir16[i] = dir16[i];
     atomic_store_explicit(&dirlen, m, memory_order_release);
   }
   *len = dirlen;
   return dir;
+}
+
+// the host's temp directory the way win32 spells it, for handing to a
+// process we exec
+textwindows const char16_t *__tmpdirpath_nt(void) {
+  size_t len;
+  if (!__tmpdirpath(&len))
+    return 0;
+  return __tmpdir16;
 }
 
 // the inverse of __tmpfixpath(): a unix path `p` of length `n` that's
@@ -500,17 +537,29 @@ textwindows int __tmpunfixpath(char p[static PATH_MAX], int n) {
 
 // "/tmp" and everything under it is the host's temp directory, which
 // is where programs written against unix expect a writable scratch
-// directory to be; the cosmos drive has no /tmp of its own
+// directory to be; the cosmos drive has no /tmp of its own. "/var/tmp"
+// goes to the same place: the unix scratch directory that survives a
+// reboot, which programs pick when /tmp might be a ram disk
 textwindows static int __tmpfixpath(const char *path, char *out,
                                     size_t outsz) {
-  if (path[0] != '/' || path[1] != 't' || path[2] != 'm' || path[3] != 'p' ||
-      (path[4] && path[4] != '/' && path[4] != '\\'))
+  // byte compares: WinMain() gets here before the ifunc'd str*() have
+  // their targets
+  const char *rest = 0;
+  if (path[0] == '/' && path[1] == 't' && path[2] == 'm' && path[3] == 'p' &&
+      (!path[4] || path[4] == '/' || path[4] == '\\')) {
+    rest = path + 4;
+  } else if (path[0] == '/' && path[1] == 'v' && path[2] == 'a' &&
+             path[3] == 'r' && path[4] == '/' && path[5] == 't' &&
+             path[6] == 'm' && path[7] == 'p' &&
+             (!path[8] || path[8] == '/' || path[8] == '\\')) {
+    rest = path + 8;
+  } else {
     return 0;
+  }
   size_t dirlen;
   const char *dir = __tmpdirpath(&dirlen);
   if (!dir)
     return 0;
-  const char *rest = path + 4;
   while (*rest == '/' || *rest == '\\')
     rest++;
   size_t restlen = strlen(rest);
@@ -758,6 +807,73 @@ textwindows const char *__rewriteunixpath(const char *path, char *buf) {
   return __rewritepath(path, buf);
 }
 
+// a relative path with ".." in it is joined to the unix working
+// directory and normalized, and taken that way when it lands in the
+// "/tmp" alias: win32 resolves it against its own working directory,
+// where climbing into C:\tmp finds nothing. a path that never leaves
+// the alias is left alone, win32 agrees with it and its dots get the
+// checks of __resolvedots(). returns whether out is it
+textwindows static bool __intmpalias(const char *p, int n) {
+  return (n >= 4 && !memcmp(p, "/tmp", 4) && (n == 4 || p[4] == '/')) ||
+         (n >= 8 && !memcmp(p, "/var/tmp", 8) && (n == 8 || p[8] == '/'));
+}
+
+textwindows static bool __tmprelpath(const char *path, char out[PATH_MAX]) {
+  bool dots = false;
+  for (const char *s = path; *s; ++s)
+    if (s[0] == '.' && s[1] == '.' && (s == path || s[-1] == '/') &&
+        (!s[2] || s[2] == '/')) {
+      dots = true;
+      break;
+    }
+  if (!dots)
+    return false;
+  struct CosmoPib *pib = __get_pib();
+  if (pib->cwd[0] != '/')
+    return false;
+  size_t n = strlen(pib->cwd);
+  size_t m = strlen(path);
+  if (n + 1 + m + 1 > PATH_MAX)
+    return false;
+  char buf[PATH_MAX];
+  memcpy(buf, pib->cwd, n);
+  buf[n] = '/';
+  memcpy(buf + n + 1, path, m + 1);
+  int o = 0;
+  bool left = false;
+  char *rel = buf + n + 1;
+  out[o++] = '/';
+  for (char *s = buf; *s;) {
+    if (s >= rel && !__intmpalias(out, o))
+      left = true;
+    while (*s == '/')
+      ++s;
+    char *b = s;
+    while (*s && *s != '/')
+      ++s;
+    size_t k = s - b;
+    if (!k)
+      break;
+    if (k == 1 && b[0] == '.')
+      continue;
+    if (k == 2 && b[0] == '.' && b[1] == '.') {
+      while (o > 1 && out[o - 1] != '/')
+        --o;
+      if (o > 1)
+        --o;
+      continue;
+    }
+    if (o > 1)
+      out[o++] = '/';
+    memcpy(out + o, b, k);
+    o += k;
+  }
+  if (m && path[m - 1] == '/' && o > 1)
+    out[o++] = '/';
+  out[o] = 0;
+  return left && __intmpalias(out, o - (o > 1 && out[o - 1] == '/'));
+}
+
 textwindows int __mkntpathath(int64_t dirhand, const char *path,
                               char16_t file[static PATH_MAX],
                               bool used_explicit_drive_letter) {
@@ -767,6 +883,10 @@ textwindows int __mkntpathath(int64_t dirhand, const char *path,
   if (strlen(path) >= LINUX_PATH_MAX)
     return enametoolong();
   char rewritten[PATH_MAX];
+  char joined[PATH_MAX];
+  if (dirhand == AT_FDCWD && path[0] && path[0] != '/' && path[0] != '\\' &&
+      __tmprelpath(path, joined))
+    path = joined;
   if (!(path = __rewritepath(path, rewritten)))
     return -1;
   if (__hasinnerdots(path) &&
@@ -783,6 +903,16 @@ textwindows int __mkntpathath(int64_t dirhand, const char *path,
   if ((len = __normdospath(dirhand, path, file, used_explicit_drive_letter)) ==
       -1)
     return -1;
+
+  // names win32 would refuse or change are stored under other characters
+  if (len >= 7 && file[0] == '\\' && file[1] == '\\' && file[2] == '?' &&
+      file[3] == '\\') {
+    if (isalpha(file[4]) && file[5] == ':' && file[6] == '\\')
+      __ntname_map(file, len, 7);
+    else if (file[4] == 'U' && file[5] == 'N' && file[6] == 'C' &&
+             file[7] == '\\')
+      __ntname_map(file, len, 8);
+  }
 
   // UNC paths break some software so we don't use the magic \\?\ prefix
   // unless we're 100% certain it's necessary. For example look at this:
@@ -921,9 +1051,13 @@ textwindows int __mkntpathat(int dirfd, const char *path,
                              char16_t path16[static PATH_MAX]) {
   int64_t dirhand;
   bool used_explicit_drive_letter;
-  if (dirfd == AT_FDCWD) {
+  // linux looks at no directory for an absolute path, and finds an
+  // empty one missing before it looks
+  if (dirfd == AT_FDCWD || (path && *path == '/')) {
     dirhand = AT_FDCWD;
     used_explicit_drive_letter = false;
+  } else if (path && !*path && !__isfdkind(dirfd, kFdFile)) {
+    return enoent();
   } else if (__isfdkind(dirfd, kFdFile)) {
     dirhand = __get_pib()->fds.p[dirfd].handle;
     used_explicit_drive_letter =

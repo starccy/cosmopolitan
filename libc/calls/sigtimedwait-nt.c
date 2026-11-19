@@ -51,6 +51,7 @@ textwindows static int sys_sigtimedwait_nt_check(sigset_t syncsigs,
         opt_info->si_code = SI_TKILL;
         opt_info->si_uid = sys_getuid_nt();
         opt_info->si_pid = getpid();
+        __sig_take_value(sig, opt_info);
       }
       return sig;
     }
@@ -99,9 +100,15 @@ textwindows int sys_sigtimedwait_nt(const sigset_t *set, siginfo_t *opt_info,
     deadline = timespec_max;
   }
   syncsigs = *set & ~(1ull << (SIGTHR - 1));  // internal to pthreads
+  for (int sig = 1; sig <= 64; ++sig)
+    if ((syncsigs & (1ull << (sig - 1))) && !(_SigMask & (1ull << (sig - 1))) &&
+        __sig_ignored(sig))
+      syncsigs &= ~(1ull << (sig - 1));
   waitmask = ~syncsigs & _SigMask;
   if ((sev = __interruptible_start(waitmask))) {
+    _pthread_self()->pt_sigwait = true;
     rc = sys_sigtimedwait_nt_impl(syncsigs, opt_info, deadline, waitmask, sev);
+    _pthread_self()->pt_sigwait = false;
     __interruptible_end();
   } else {
     rc = __winerr();

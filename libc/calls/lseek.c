@@ -17,6 +17,9 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/calls.h"
+#include "libc/calls/struct/stat.h"
+#include "libc/errno.h"
+#include "libc/sysv/consts/s.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/syscall-nt.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
@@ -24,12 +27,22 @@
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/strace.h"
 #include "libc/intrin/weaken.h"
+
+void __getdents_forget_xnu(int);
 #include "libc/log/backtrace.internal.h"
 #include "libc/runtime/zipos.internal.h"
 #include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
 #include "libc/procfs/procfs.internal.h"
+
+static bool IsDirectory(int fd) {
+  struct stat st;
+  int e = errno;
+  bool r = !fstat(fd, &st) && S_ISDIR(st.st_mode);
+  errno = e;
+  return r;
+}
 
 /**
  * Changes current position of file descriptor, e.g.
@@ -89,10 +102,37 @@ int64_t lseek(int fd, int64_t offset, int whence) {
     rc = einval();
   } else if (__isfdkind(fd, kFdProc)) {
     rc = _weaken(__procfs_seek)((struct ProcfsHandle *)(intptr_t)__get_pib()->fds.p[fd].handle, offset, whence);
+  } else if (IsXnu() && fd < __get_pib()->fds.n &&
+             (__get_pib()->fds.p[fd].devzero || __get_pib()->fds.p[fd].devfull ||
+              __get_pib()->fds.p[fd].devnull)) {
+    // the character devices have no position, like on linux
+    rc = 0;
+  } else if (IsXnu() && hwhence == 2 /* SEEK_END */ && IsDirectory(fd)) {
+    // a directory has no end to seek to on most of linux's filesystems
+    rc = einval();
   } else if (IsLinux() || IsXnu() || IsFreebsd() || IsOpenbsd()) {
     rc = sys_lseek(fd, offset, hwhence, 0);
+    if (rc == -1 && IsXnu() && errno == EOVERFLOW)
+      errno = EINVAL;
+    // a directory listing kept for getdents64(), see dirstream.c
+    if (rc != -1 && IsXnu() && _weaken(__getdents_forget_xnu))
+      _weaken(__getdents_forget_xnu)(fd);
+    // a character device has no position on linux, where xnu refuses
+    // to move one
+    if (rc == -1 && IsXnu() && errno != EBADF) {
+      struct stat st;
+      int e = errno;
+      if (!fstat(fd, &st) && S_ISCHR(st.st_mode))
+        rc = 0;
+      else
+        errno = e;
+    }
   } else if (IsNetbsd()) {
     rc = sys_lseek(fd, offset, offset, hwhence);
+  } else if (IsWindows() && (__isfdkind(fd, kFdDevNull) ||
+                             __isfdkind(fd, kFdDevRandom))) {
+    // the character devices have no position, like on linux
+    rc = 0;
   } else if (IsWindows()) {
     rc = sys_lseek_nt(fd, offset, whence);
   } else {

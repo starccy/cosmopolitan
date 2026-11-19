@@ -1,4 +1,12 @@
+#include "libc/atomic.h"
+#include "libc/calls/calls.h"
+#include "libc/calls/struct/stat.h"
+#include "libc/dce.h"
+#include "libc/intrin/atomic.h"
+#include "libc/str/str.h"
+#include "libc/sysv/consts/s.h"
 #include "libc/procfs/internal.h"
+#include "libc/runtime/zipos.internal.h"
 
 // The path model: what a /proc path names, which of them are directories,
 // links and content files, and how a caller's spelling (absolute, or
@@ -32,6 +40,7 @@ void pc_parse(const char *sub, struct node *n) {
     return;
   }
   char first[64];
+  bool ts = false;
   size_t len = comp(sub, first, sizeof first);
   const char *rest = sub + len;
   while (*rest == '/')
@@ -40,11 +49,28 @@ void pc_parse(const char *sub, struct node *n) {
   if (!strcmp(first, "self")) {
     n->was_self = true;
     n->pid = pfs_self_pid();
+  } else if (!strcmp(first, "thread-self")) {
+    // linux's link to <pid>/task/<tid>, the calling thread's directory
+    ts = true;
+    n->was_self = true;
+    n->pid = pfs_self_pid();
+    n->tid = (uint32_t)gettid();
+    if (n->tid == (uint32_t)getpid())
+      n->tid = 0;
+    if (!*rest) {
+      n->kind = K_PID_SUB;
+      strcpy(n->name, "task");
+      snprintf(n->rest, sizeof n->rest, "%u", (unsigned)gettid());
+      return;
+    }
   } else if (first[0] >= '0' && first[0] <= '9') {
     n->pid = (uint32_t)strtoul(first, 0, 10);
-    // the spoofed cosmo pid (see pfs_self_pid) is an alias of ourselves
-    if (n->pid == (uint32_t)getpid()) {
+    // the spoofed cosmo pid (see pfs_self_pid) is an alias of ourselves,
+    // and so is a thread id of ours: linux has /proc/<tid> for a task
+    if (n->pid == (uint32_t)getpid() || pfs_tid_is_ours(n->pid)) {
       n->was_self = true;
+      if (n->pid != (uint32_t)getpid() && n->pid != pfs_self_pid())
+        n->tid = n->pid;
       n->pid = pfs_self_pid();
     }
   } else if (!strcmp(first, "net")) {
@@ -75,6 +101,64 @@ void pc_parse(const char *sub, struct node *n) {
   while (*deeper == '/')
     deeper++;
   snprintf(n->rest, sizeof n->rest, "%s", deeper);
+  if (ts) {
+    // thread-self/<more>, where a thread has no task/ of its own
+    n->thread = true;
+    if (!strcmp(n->name, "task"))
+      n->kind = K_OTHER;
+    return;
+  }
+  // a thread's directory mirrors the process's, so task/<tid>/<more> is
+  // the process's <more> with the thread remembered; a thread of ours
+  // that isn't is nothing
+  if (!strcmp(n->name, "task") && n->rest[0]) {
+    char *slash = strchr(n->rest, '/');
+    char tidstr[24];
+    size_t tl = slash ? (size_t)(slash - n->rest) : strlen(n->rest);
+    if (tl >= sizeof tidstr)
+      tl = sizeof tidstr - 1;
+    memcpy(tidstr, n->rest, tl);
+    tidstr[tl] = 0;
+    uint32_t tid = (uint32_t)strtoul(tidstr, 0, 10);
+    if (n->was_self && tid != (uint32_t)getpid() && tid != n->pid &&
+        !pfs_tid_is_ours(tid)) {
+      n->kind = K_OTHER;
+      return;
+    }
+    if (slash) {
+      const char *more = slash;
+      while (*more == '/')
+        more++;
+      char tmp[200];
+      snprintf(tmp, sizeof tmp, "%s", more);
+      size_t ml = comp(tmp, n->name, sizeof n->name);
+      const char *d = tmp + ml;
+      while (*d == '/')
+        d++;
+      snprintf(n->rest, sizeof n->rest, "%s", d);
+      n->tid = tid == (uint32_t)getpid() || tid == n->pid ? 0 : tid;
+      n->thread = true;
+      // a thread has no task/ of its own
+      if (!strcmp(n->name, "task"))
+        n->kind = K_OTHER;
+    }
+  }
+}
+
+// Whether `sub` is spelled "thread-self" and nothing more: the symlink.
+bool pc_spelled_thread_self(const char *sub) {
+  while (*sub == '/')
+    sub++;
+  return !strncmp(sub, "thread-self", 11) && !sub[11];
+}
+
+// The pid a path of the tree is under, 0 for none.
+uint32_t pc_vpath_pid(const char *vpath) {
+  if (!pc_is_proc(vpath))
+    return 0;
+  struct node n;
+  pc_parse(vpath + 5, &n);
+  return n.kind == K_PID_DIR || n.kind == K_PID_SUB ? n.pid : 0;
 }
 
 // Whether `sub` (what follows "/proc") is spelled with the "self" alias.
@@ -92,6 +176,11 @@ bool pc_spelled_self(const char *sub) {
 const char *pc_link_name(const struct node *n) {
   if (n->kind != K_PID_SUB)
     return 0;
+  // the namespace links, ns/<name>
+  if (!strcmp(n->name, "ns") && n->rest[0] && !strchr(n->rest, '/')) {
+    char tmp[64];
+    return pfs_ns_link(n->rest, tmp, sizeof tmp) > 0 ? "ns" : 0;
+  }
   const char *name = n->name;
   if (!strcmp(name, "task")) {
     name = strchr(n->rest, '/');
@@ -113,6 +202,13 @@ unsigned pc_link_mode(const char *vpath) {
     return 0;
   struct node n;
   pc_parse(vpath + 5, &n);
+  if (pc_spelled_thread_self(vpath + 5))
+    return 0777;
+  // /proc/mounts points at self/mounts, /proc/net at self/net
+  if (n.kind == K_TOP && !strcmp(n.name, "mounts"))
+    return 0777;
+  if (n.kind == K_NET_DIR)
+    return 0777;
   if (n.kind == K_PID_DIR && pc_spelled_self(vpath + 5)) {
     // /proc/self itself, and only spelled with that one component
     const char *after = vpath + 5;
@@ -142,7 +238,7 @@ bool pc_is_dir_node(const struct node *n) {
       return true;
     case K_PID_SUB:
       if (!strcmp(n->name, "fd") || !strcmp(n->name, "net") ||
-          !strcmp(n->name, "fdinfo"))
+          !strcmp(n->name, "fdinfo") || !strcmp(n->name, "ns"))
         return !n->rest[0];
       if (!strcmp(n->name, "task"))
         return !n->rest[0] || !strchr(n->rest, '/');
@@ -160,15 +256,25 @@ bool pc_is_dir_node(const struct node *n) {
   }
 }
 
+// /proc/<pid>/mem, which windows serves from a process handle rather
+// than generated text
+bool pc_is_mem_node(const struct node *n) {
+  return n->kind == K_PID_SUB && !strcmp(n->name, "mem") && !n->rest[0];
+}
+
 // Whether a parsed path names a content file that exists right now.
 bool pc_content_exists(const struct node *n) {
   switch (n->kind) {
     case K_TOP:
+      if (!strcmp(n->name, "devices"))
+        return true;
       for (int i = 0; pfs_top_files[i]; i++)
         if (!strcmp(pfs_top_files[i], n->name))
           return true;
       return false;
     case K_NET_FILE:
+      if (!strcmp(n->name, "if_inet6") || !strcmp(n->name, "netstat"))
+        return true;
       for (int i = 0; pfs_net_files[i]; i++)
         if (!strcmp(pfs_net_files[i], n->name))
           return true;
@@ -189,6 +295,8 @@ bool pc_content_exists(const struct node *n) {
         if (f && !strchr(f + 1, '/'))
           file = f + 1;
       } else if (!strcmp(n->name, "net") && !strchr(n->rest, '/')) {
+        if (!strcmp(n->rest, "if_inet6") || !strcmp(n->rest, "netstat"))
+          return true;
         for (int i = 0; pfs_net_files[i]; i++)
           if (!strcmp(pfs_net_files[i], n->rest))
             return true;
@@ -201,6 +309,11 @@ bool pc_content_exists(const struct node *n) {
       }
       if (!file)
         return false;
+      if (!strcmp(file, "children"))
+        return !strcmp(n->name, "task") || n->thread;
+      if (!strcmp(file, "auxv") || !strcmp(file, "uid_map") ||
+          !strcmp(file, "gid_map"))
+        return true;
       for (int i = 0; pfs_pid_volatile[i]; i++)
         if (!strcmp(pfs_pid_volatile[i], file))
           return true;
@@ -274,6 +387,32 @@ static bool normalize(const char *in, char *out, size_t outsz) {
   return true;
 }
 
+// whether path names something under /proc or /sys relative to a
+// descriptor of the root directory, which the kernel has no /proc for
+static bool at_root(int dirfd, const char *path) {
+  size_t n;
+  if (!strncmp(path, "proc", 4))
+    n = 4;
+  else if (!strncmp(path, "sys", 3))
+    n = 3;
+  else
+    return false;
+  if (path[n] && path[n] != '/')
+    return false;
+  struct stat st, root;
+  if (fstat(dirfd, &st) || !S_ISDIR(st.st_mode))
+    return false;
+  static struct stat cached;
+  static _Atomic(int) known;
+  if (!atomic_load_explicit(&known, memory_order_acquire)) {
+    if (stat("/", &root))
+      return false;
+    cached = root;
+    atomic_store_explicit(&known, 1, memory_order_release);
+  }
+  return st.st_dev == cached.st_dev && st.st_ino == cached.st_ino;
+}
+
 int pc_resolve(int dirfd, const char *path, char *out, size_t outsz) {
   if (!PC_HOSTED() || pc_busy || !path)
     return 0;
@@ -281,9 +420,21 @@ int pc_resolve(int dirfd, const char *path, char *out, size_t outsz) {
   const char *p;
   if (path[0] == '/') {
     p = path;
+  } else if (dirfd == AT_FDCWD) {
+    if (!_weaken(__zipos_incwd) || !*_weaken(__zipos_incwd) ||
+        !_weaken(__zipos_cwdjoin))
+      return 0;
+    if (!_weaken(__zipos_cwdjoin)(path, joined, sizeof joined))
+      return -1;
+    p = joined;
+  } else if (at_root(dirfd, path)) {
+    joined[0] = '/';
+    if (strlcpy(joined + 1, path, sizeof joined - 1) >= sizeof joined - 1)
+      return enametoolong();
+    p = joined;
   } else {
     char base[PC_PATH_MAX];
-    if (dirfd == AT_FDCWD || !pc_fd_vpath(dirfd, base, sizeof base))
+    if (!pc_fd_vpath(dirfd, base, sizeof base))
       return 0;
     if (!path[0]) {
       p = base;

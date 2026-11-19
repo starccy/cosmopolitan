@@ -17,6 +17,8 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/calls.h"
+#include "libc/calls/exesuffix.internal.h"
+#include "libc/limits.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/syscall-nt.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
@@ -80,6 +82,17 @@ static char *_DescribeAccessMode(char buf[13], int amode) {
  * @asyncsignalsafe
  */
 int faccessat(int dirfd, const char *path, int amode, int flags) {
+  int rc = __faccessat_plain(dirfd, path, amode, flags);
+  if (rc == -1 && IsWindows() && errno == ENOENT) {
+    char buf[PATH_MAX];
+    if (__exe_suffix_nt(dirfd, path, buf, __exe_miss_dir_nt()))
+      rc = __faccessat_plain(dirfd, buf, amode, flags);
+  }
+  return rc;
+}
+
+// faccessat() without the executable suffix retry
+int __faccessat_plain(int dirfd, const char *path, int amode, int flags) {
   int e, rc;
   struct ZiposUri zipname;
   int zr;

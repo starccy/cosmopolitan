@@ -29,6 +29,8 @@
 #include "libc/sysv/consts/at.h"
 #include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/calls/internal.h"
+#include "libc/sysv/consts/in.h"
 
 /**
  * Creates directory a.k.a. folder.
@@ -69,8 +71,12 @@ int mkdirat(int dirfd, const char *path, unsigned mode) {
     rc = erofs();
   } else if (!IsWindows()) {
     rc = sys_mkdirat(__dirfd2host(dirfd), path, mode);
+    if (!rc && __inotify_watching && _weaken(__ino_path))
+      _weaken(__ino_path)(dirfd, path, IN_CREATE, true);
   } else {
     rc = sys_mkdirat_nt(dirfd, path, mode);
+    if (!rc && __inotify_watching && _weaken(__ino_path))
+      _weaken(__ino_path)(dirfd, path, IN_CREATE, true);
   }
   STRACE("mkdirat(%s, %#s, %#o) → %d% m", DescribeDirfd(dirfd), path, mode, rc);
   return rc;

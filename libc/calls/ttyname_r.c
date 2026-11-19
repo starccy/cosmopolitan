@@ -19,6 +19,8 @@
 #include "libc/assert.h"
 #include "libc/calls/calls.h"
 #include "libc/calls/internal.h"
+#include "libc/calls/pty.internal.h"
+#include "libc/intrin/weaken.h"
 #include "libc/calls/struct/stat.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/dce.h"
@@ -39,6 +41,16 @@
 static textwindows errno_t sys_ttyname_nt(int fd, char *buf, size_t size) {
   if (fd + 0u >= __get_pib()->fds.n)
     return EBADF;
+  if (__get_pib()->fds.p[fd].pty && _weaken(__pty_name_nt)) {
+    if (__get_pib()->fds.p[fd].ptymaster) {
+      if (strlcpy(buf, "/dev/ptmx", size) >= size)
+        return ERANGE;
+      return 0;
+    }
+    if (_weaken(__pty_name_nt)(__get_pib()->fds.p + fd, buf, size) == -1)
+      return errno;
+    return 0;
+  }
   if (__get_pib()->fds.p[fd].kind != kFdConsole)
     return ENOTTY;
   if (strlcpy(buf, "/dev/tty", size) >= size)

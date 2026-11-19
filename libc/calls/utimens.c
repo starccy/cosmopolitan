@@ -26,14 +26,49 @@
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/strace.h"
 #include "libc/intrin/weaken.h"
+#include "libc/procfs/procfs.internal.h"
+#include "libc/calls/struct/stat.h"
+#include "libc/str/str.h"
 #include "libc/runtime/zipos.internal.h"
 #include "libc/sysv/consts/at.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/sysv/pib.h"
+#include "libc/sysv/consts/utime.h"
+#include "libc/sysv/consts/o.h"
+#include "libc/intrin/fds.h"
 
 int __utimens(int fd, const char *path, const struct timespec ts[2],
               int flags) {
   int rc;
   struct ZiposUri zipname;
+  struct stat pst;
+  if (flags & AT_EMPTY_PATH) {
+    if (path && !*path)
+      path = 0;
+    flags &= ~AT_EMPTY_PATH;
+  }
+  // linux with no path: the descriptor, which must be one, and may
+  // not be O_PATH
+  if ((IsXnu() || IsWindows()) && !path) {
+    if (fd == AT_FDCWD)
+      return efault();
+    if (IsXnu() && (__opath_xnu(fd) & 1))
+      return ebadf();
+    if (IsWindows() && __isfdopen(fd) &&
+        (__get_pib()->fds.p[fd].flags & _O_PATH))
+      return ebadf();
+  }
+  // linux checks the nanoseconds first, and does nothing at all when
+  // both times are UTIME_OMIT, not even look the path up
+  if (!IsLinux() && ts) {
+    for (int i = 0; i < 2; ++i)
+      if (ts[i].tv_nsec != UTIME_NOW && ts[i].tv_nsec != UTIME_OMIT &&
+          (ts[i].tv_nsec < 0 || ts[i].tv_nsec >= 1000000000))
+        return einval();
+    if (ts[0].tv_nsec == UTIME_OMIT && ts[1].tv_nsec == UTIME_OMIT &&
+        !(flags & ~AT_SYMLINK_NOFOLLOW))
+      return 0;
+  }
   if (IsMetal()) {
     rc = enosys();
   } else if ((flags & ~AT_SYMLINK_NOFOLLOW)) {
@@ -42,6 +77,19 @@ int __utimens(int fd, const char *path, const struct timespec ts[2],
              (path && (_weaken(__zipos_parseuri) &&
                        _weaken(__zipos_parseuri)(path, &zipname) != -1))) {
     rc = erofs();
+  } else if (path && _weaken(__procfs_stat) && !strncmp(path, "/proc", 5) &&
+             (!path[5] || path[5] == '/') &&
+             (rc = _weaken(__procfs_stat)(AT_FDCWD, path, &pst, 0)) != -2) {
+    // the tree's entries are the kernel's, not the caller's to change
+    char target[PATH_MAX];
+    if (rc) {
+    } else if (!(flags & AT_SYMLINK_NOFOLLOW) &&
+               _weaken(__procfs_target)(path, target, sizeof(target))) {
+      rc = __utimens(AT_FDCWD, target, ts, flags);
+    } else {
+      int who = _weaken(__procfs_owner)(path);
+      rc = who == 2 ? 0 : who == 1 ? eperm() : eacces();
+    }
   } else if (IsXnu()) {
     rc = sys_utimensat_xnu(fd, path, ts, flags);
   } else if (IsLinux() && !__is_linux_2_6_23()) {
@@ -55,5 +103,7 @@ int __utimens(int fd, const char *path, const struct timespec ts[2],
   } else {
     rc = enosys();
   }
+  if (!rc && __inotify_watching && _weaken(__ino_utimes))
+    _weaken(__ino_utimes)(fd, path, ts, !!(flags & AT_SYMLINK_NOFOLLOW));
   return rc;
 }

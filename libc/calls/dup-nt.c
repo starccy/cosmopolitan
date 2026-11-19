@@ -27,6 +27,7 @@
 #include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/errno.h"
 #include "libc/intrin/fds.h"
+#include "libc/intrin/peer.internal.h"
 #include "libc/intrin/hostlibc.h"
 #include "libc/intrin/weaken.h"
 #include "libc/nt/files.h"
@@ -40,6 +41,9 @@
 #include "libc/procfs/procfs.internal.h"
 
 // Implements dup(), dup2(), dup3(), and F_DUPFD for Windows.
+// under the fd table's lock
+static unsigned g_twinid;
+
 textwindows static int sys_dup_nt_impl(int oldfd, int newfd, int flags,
                                        int start) {
   int64_t handle;
@@ -99,30 +103,36 @@ textwindows static int sys_dup_nt_impl(int oldfd, int newfd, int flags,
   }
 
   // track fd to file descriptors table
+  if (__get_pib()->fds.p[oldfd].kind == kFdSocket) {
+    __get_pib()->fds.p[oldfd].twin = true;
+    if (!__get_pib()->fds.p[oldfd].twinid)
+      __get_pib()->fds.p[oldfd].twinid = ++g_twinid;
+    if (_weaken(__epoll_twin))
+      _weaken(__epoll_twin)(oldfd);
+  }
   __get_pib()->fds.p[newfd] = __get_pib()->fds.p[oldfd];
   __get_pib()->fds.p[newfd].scm = 0;
+  atomic_store_explicit(&__get_pib()->fds.p[newfd].inflight, 0,
+                        memory_order_relaxed);
   if (__get_pib()->fds.p[newfd].udg && _weaken(__udg_ref_nt))
     _weaken(__udg_ref_nt)(__get_pib()->fds.p + newfd);
-  if (__get_pib()->fds.p[newfd].pty) {
-    struct Pty *pty = __get_pib()->fds.p[newfd].pty;
-    ++pty->refs;
-    if (__get_pib()->fds.p[newfd].ptymaster)
-      ++pty->mrefs;
-    else
-      ++pty->srefs;
-  }
   __get_pib()->fds.p[newfd].handle = handle;
   __get_pib()->fds.p[newfd].was_created_during_vfork = __vforked;
   if (__get_pib()->fds.p[newfd].kind == kFdFile &&
       __get_pib()->fds.p[newfd].type == kFifoMark && _weaken(__fifo_dup_nt))
     _weaken(__fifo_dup_nt)(__get_pib()->fds.p + newfd);
   __cursor_ref(__get_pib()->fds.p[newfd].cursor);
+  __peer_ref_nt(__get_pib()->fds.p + newfd);
   if (__get_pib()->fds.p[newfd].kind == kFdEpoll && _weaken(__epoll_ref))
     _weaken(__epoll_ref)(__get_pib()->fds.p + newfd);
   if (__get_pib()->fds.p[newfd].kind == kFdEvent &&
       (__get_pib()->fds.p[newfd].evflags & __EFD_INOTIFY) &&
       _weaken(__inotify_ref))
     _weaken(__inotify_ref)(__get_pib()->fds.p + newfd);
+  if (__get_pib()->fds.p[newfd].kind == kFdEvent &&
+      (__get_pib()->fds.p[newfd].evflags & __EFD_MQUEUE) &&
+      _weaken(__mq_ref_xnu))
+    _weaken(__mq_ref_xnu)(__get_pib()->fds.p + newfd);
   if (flags & O_CLOEXEC) {
     __get_pib()->fds.p[newfd].flags |= O_CLOEXEC;
   } else {

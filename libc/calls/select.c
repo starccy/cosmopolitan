@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/sock/select.h"
+#include "libc/sysv/errfuns.h"
 #include "libc/calls/struct/timespec.h"
 #include "libc/calls/struct/timeval.h"
 #include "libc/cosmotime.h"
@@ -49,10 +50,23 @@ int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
   struct timespec ts;
   struct timespec *tsp;
   if (timeout) {
+    if (timeout->tv_sec < 0 || timeout->tv_usec < 0)
+      return einval();
     ts = timeval_totimespec(*timeout);
     tsp = &ts;
   } else {
     tsp = 0;
   }
-  return pselect(nfds, readfds, writefds, exceptfds, tsp, 0);
+  // linux writes the time left back into the timeout
+  struct timespec start = timespec_mono();
+  int rc = pselect(nfds, readfds, writefds, exceptfds, tsp, 0);
+  if (timeout) {
+    struct timespec spent = timespec_sub(timespec_mono(), start);
+    if (timespec_cmp(spent, ts) < 0) {
+      *timeout = timespec_totimeval(timespec_sub(ts, spent));
+    } else {
+      *timeout = (struct timeval){0};
+    }
+  }
+  return rc;
 }

@@ -36,7 +36,6 @@
 #define kNtPurgeTxabort 1
 #define kNtPurgeRxabort 2
 
-#define TCXONC    0x0000540A  // linux
 #define TIOCSTOP  0x2000746f  // bsd
 #define TIOCSTART 0x2000746e  // bsd
 #define TIOCIXON  0x20007481  // xnu

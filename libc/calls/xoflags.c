@@ -29,7 +29,7 @@ int __xoflags(int flags) {
   if (flags & ~(O_ACCMODE | O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_APPEND |
                 O_NONBLOCK | O_DSYNC | O_DIRECT | O_LARGEFILE | O_DIRECTORY |
                 O_NOFOLLOW | O_NOATIME | O_CLOEXEC | O_SYNC | O_RSYNC |
-                _O_PATH | _O_TMPFILE))
+                O_ASYNC | _O_PATH | _O_TMPFILE))
     return einval();
 
   if (IsLinux()) {
@@ -65,6 +65,8 @@ int __xoflags(int flags) {
       flags2 |= 8;
     if (flags & O_NONBLOCK)
       flags2 |= 4;
+    if (flags & O_ASYNC)
+      flags2 |= 0x40;
     if (flags & O_DSYNC) {
       if (IsXnu()) {
         flags2 |= 0x00400000;
@@ -83,6 +85,8 @@ int __xoflags(int flags) {
         flags2 |= 0x00010000;
       } else if (IsNetbsd()) {
         flags2 |= 0x00080000;
+      } else if (IsXnu()) {
+        // F_NOCACHE, set once the file is open
       } else {
         return einval();
       }

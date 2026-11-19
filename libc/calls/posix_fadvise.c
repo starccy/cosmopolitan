@@ -67,7 +67,9 @@ errno_t posix_fadvise(int fd, int64_t offset, int64_t len, int advice) {
   } else if (IsXnu()) {
     // nothing to pass on, so only what linux would refuse is
     struct stat st;
-    if (fstat(fd, &st) == -1) {
+    if ((__opath_xnu(fd) & 1)) {
+      rc = ebadf();
+    } else if (fstat(fd, &st) == -1) {
       rc = -1;
     } else if (S_ISFIFO(st.st_mode)) {
       rc = espipe();

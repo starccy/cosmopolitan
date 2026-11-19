@@ -22,6 +22,7 @@
 #include "libc/calls/struct/timespec.h"
 #include "libc/calls/struct/timespec.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
+#include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/cosmotime.h"
 #include "libc/dce.h"
 #include "libc/errno.h"
@@ -30,42 +31,35 @@
 #include "libc/nt/ntdll.h"
 #include "libc/nt/thunk/msabi.h"
 #include "libc/nt/winmm.h"
+#include "libc/sysv/consts/clock.h"
 #if SupportsWindows()
-
-// timeBeginPeriod(1) gets the scheduler tick down to 1ms, and a waitable
-// timer only fires on a tick, so a 1ms sleep took 1.9ms on average. The
-// kernel can tick twice as fast when asked through ntdll. That is asked
-// for while somebody sleeps, and given back when nobody does. Leaving it
-// on between sleeps measures worse (1.4ms), so it really is per sleep.
-static atomic_int g_sleepers;
-
-textwindows void __nt_fast_tick(bool enter) {
-  uint32_t coarsest, finest, current;
-  if (enter) {
-    atomic_fetch_add(&g_sleepers, 1);
-    if (!NtQueryTimerResolution(&coarsest, &finest, &current))
-      NtSetTimerResolution(MIN(coarsest, finest), true, &current);
-  } else if (atomic_fetch_sub(&g_sleepers, 1) == 1) {
-    NtSetTimerResolution(0, false, &current);
-  }
-}
 
 static textwindows int sys_clock_nanosleep_nt_impl(int clock,
                                                    struct timespec abs,
                                                    sigset_t waitmask) {
   int rc;
   struct timespec now, wall;
-  sys_clock_gettime_nt(0, &wall);
-  if (sys_clock_gettime_nt(clock, &now))
-    return -1;
-  if (timespec_cmp(abs, now) > 0)
-    wall = timespec_add(wall, timespec_sub(abs, now));
-  // not from sys_clock_nanosleep_nt_init(): ntdll imports are bound
-  // lazily and WinMain() calls that before they can be
-  __nt_fast_tick(true);
-  rc = _park_norestart(wall, waitmask);
-  __nt_fast_tick(false);
-  return rc;
+  // the wait ends by the timer's own clock, which may still be short of
+  // the deadline by the one asked for: a cpu clock read in scheduler
+  // ticks, or the precise wall clock while windows slews the system
+  // time (tens of microseconds over seconds); it's waited for again
+  for (bool first = true;; first = false) {
+    sys_clock_gettime_nt(0, &wall);
+    if (sys_clock_gettime_nt(clock, &now))
+      return -1;
+    if (timespec_cmp(abs, now) > 0) {
+      wall = timespec_add(wall, timespec_sub(abs, now));
+    } else if (!first) {
+      return 0;
+    }
+    // not from sys_clock_nanosleep_nt_init(): ntdll imports are bound
+    // lazily and WinMain() calls that before they can be
+    __nt_fast_tick(true);
+    rc = _park_norestart(wall, waitmask);
+    __nt_fast_tick(false);
+    if (rc)
+      return rc;
+  }
 }
 
 textwindows int sys_clock_nanosleep_nt(int clock, int flags,

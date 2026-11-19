@@ -22,6 +22,10 @@
 #include "libc/calls/cp.internal.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/struct/sigset.h"
+#include "libc/calls/struct/stat.h"
+#include "libc/sysv/consts/f.h"
+#include "libc/sysv/consts/o.h"
+#include "libc/sysv/consts/s.h"
 #include "libc/calls/struct/sigset.internal.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/cosmo.h"
@@ -181,6 +185,46 @@ ssize_t __copy_fd_range(int infd, int64_t *inoff, int outfd, int64_t *outoff,
  * @see splice() for fd ↔ pipe
  * @cancelationpoint
  */
+// what the system call refuses before moving anything, for the copy
+// that stands in for it
+static int copy_file_range_check(int infd, int64_t *inoff, int outfd,
+                                 int64_t *outoff, size_t n) {
+  struct stat ist, ost;
+  if (fstat(infd, &ist) == -1 || fstat(outfd, &ost) == -1)
+    return -1;
+  if (S_ISDIR(ist.st_mode) || S_ISDIR(ost.st_mode))
+    return eisdir();
+  if (!S_ISREG(ist.st_mode) || !S_ISREG(ost.st_mode))
+    return einval();
+  int ifl = fcntl(infd, F_GETFL);
+  int ofl = fcntl(outfd, F_GETFL);
+  if (ifl == -1 || ofl == -1)
+    return -1;
+  if ((ifl & O_ACCMODE) == O_WRONLY || (ofl & O_ACCMODE) == O_RDONLY ||
+      (ofl & O_APPEND))
+    return ebadf();
+  int64_t pos[2];
+  int64_t *given[2] = {inoff, outoff};
+  int fds[2] = {infd, outfd};
+  for (int i = 0; i < 2; ++i) {
+    if (given[i])
+      pos[i] = *given[i];
+    else if ((pos[i] = lseek(fds[i], 0, SEEK_CUR)) == -1)
+      return -1;
+    if (pos[i] < 0)
+      return n && n >= (uint64_t)-pos[i] ? eoverflow() : einval();
+    if (n > (uint64_t)(INT64_MAX - pos[i]))
+      return eoverflow();
+  }
+  // the same file can't be copied onto itself where the ranges overlap
+  if (ist.st_dev == ost.st_dev && ist.st_ino == ost.st_ino) {
+    int64_t count = pos[0] < ist.st_size ? MIN(n, ist.st_size - pos[0]) : 0;
+    if (pos[1] + count > pos[0] && pos[1] < pos[0] + count)
+      return einval();
+  }
+  return 0;
+}
+
 ssize_t copy_file_range(int infd, int64_t *opt_in_out_inoffset, int outfd,
                         int64_t *opt_in_out_outoffset, size_t uptobytes,
                         uint32_t flags) {
@@ -192,8 +236,12 @@ ssize_t copy_file_range(int infd, int64_t *opt_in_out_inoffset, int outfd,
   } else if (__isfdkind(outfd, kFdZip)) {
     rc = ebadf();
   } else if (!g_copy_file_range.ok || __isfdkind(infd, kFdZip)) {
-    rc = __copy_fd_range(infd, opt_in_out_inoffset, outfd,
-                         opt_in_out_outoffset, uptobytes);
+    if (!copy_file_range_check(infd, opt_in_out_inoffset, outfd,
+                               opt_in_out_outoffset, uptobytes))
+      rc = __copy_fd_range(infd, opt_in_out_inoffset, outfd,
+                           opt_in_out_outoffset, uptobytes);
+    else
+      rc = -1;
   } else {
     rc = sys_copy_file_range(infd, opt_in_out_inoffset, outfd,
                              opt_in_out_outoffset, uptobytes, flags);

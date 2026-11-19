@@ -57,21 +57,44 @@ static void gen_meminfo(struct pfs_buf *b) {
              (unsigned long long)(ms.ullAvailPhys / 1024));
   pfs_printf(b, "MemAvailable:   %8llu kB\n",
              (unsigned long long)(ms.ullAvailPhys / 1024));
+  // what's in use is counted as active anonymous memory: NT doesn't
+  // keep the file cache and the lists apart in what it tells here
+  uint64_t used = ms.ullTotalPhys > ms.ullAvailPhys
+                      ? ms.ullTotalPhys - ms.ullAvailPhys
+                      : 0;
   pfs_printf(b, "Buffers:               0 kB\nCached:                0 kB\n"
-                "SwapCached:            0 kB\nActive:                0 kB\n"
-                "Inactive:              0 kB\n");
+                "SwapCached:            0 kB\n");
+  pfs_printf(b, "Active:         %8llu kB\n", (unsigned long long)(used / 1024));
+  pfs_printf(b, "Inactive:              0 kB\n");
+  pfs_printf(b, "Active(anon):   %8llu kB\n", (unsigned long long)(used / 1024));
+  pfs_printf(b, "Inactive(anon):        0 kB\nActive(file):          0 kB\n"
+                "Inactive(file):        0 kB\nUnevictable:           0 kB\n"
+                "Mlocked:               0 kB\n");
   pfs_printf(b, "SwapTotal:      %8llu kB\n",
              (unsigned long long)(swap_total / 1024));
   pfs_printf(b, "SwapFree:       %8llu kB\n",
              (unsigned long long)(swap_free / 1024));
-  pfs_printf(b, "Dirty:                 0 kB\nWriteback:             0 kB\n"
-                "Mapped:                0 kB\nShmem:                 0 kB\n"
+  pfs_printf(b, "Dirty:                 0 kB\nWriteback:             0 kB\n");
+  pfs_printf(b, "AnonPages:      %8llu kB\n", (unsigned long long)(used / 1024));
+  pfs_printf(b, "Mapped:                0 kB\nShmem:                 0 kB\n"
                 "Slab:                  0 kB\n");
   pfs_printf(b, "CommitLimit:    %8llu kB\n",
              (unsigned long long)(ms.ullTotalPageFile / 1024));
   pfs_printf(
       b, "Committed_AS:   %8llu kB\n",
       (unsigned long long)((ms.ullTotalPageFile - ms.ullAvailPageFile) / 1024));
+  pfs_printf(b, "KernelStack:           0 kB\nPageTables:            0 kB\n"
+                "SecPageTables:         0 kB\nNFS_Unstable:          0 kB\n"
+                "Bounce:                0 kB\nWritebackTmp:          0 kB\n"
+                "SReclaimable:          0 kB\nSUnreclaim:            0 kB\n"
+                "KReclaimable:          0 kB\nPercpu:                0 kB\n"
+                "ShmemHugePages:        0 kB\nShmemPmdMapped:        0 kB\n"
+                "CmaTotal:              0 kB\nCmaFree:               0 kB\n"
+                "HugePages_Total:       0\nHugePages_Free:        0\n"
+                "HugePages_Rsvd:        0\nHugePages_Surp:        0\n"
+                "Hugepagesize:       2048 kB\nHugetlb:               0 kB\n");
+  // HardwareCorrupted and AnonHugePages are left out: linux prints
+  // them only with the kernel config options that add them
   pfs_printf(b, "VmallocTotal:          0 kB\nVmallocUsed:           0 kB\n"
                 "VmallocChunk:          0 kB\n");
 }
@@ -123,7 +146,8 @@ static void gen_stat(struct pfs_buf *b) {
   uint64_t btime = (pfs_boot_filetime() - 116444736000000000ull) / 10000000;
   pfs_printf(b,
              "intr 0\nctxt 0\nbtime %llu\nprocesses 1\n"
-             "procs_running 1\nprocs_blocked 0\n",
+             "procs_running 1\nprocs_blocked 0\n"
+             "softirq 0 0 0 0 0 0 0 0 0 0 0\n",
              (unsigned long long)btime);
 }
 
@@ -362,18 +386,27 @@ static void gen_cpuinfo(struct pfs_buf *b) {
   memcpy(vendor + 4, &r[3], 4);
   memcpy(vendor + 8, &r[2], 4);
   vendor[12] = 0;
+  uint32_t level = r[0];
   cpuid(1, 0, r);
+  uint32_t clflush = (r[1] >> 8 & 255) * 8;
   uint32_t fam = (r[0] >> 8 & 15) + (r[0] >> 20 & 255);
   uint32_t model = (r[0] >> 4 & 15) | (r[0] >> 12 & 0xf0);
   uint32_t step = r[0] & 15;
   char brand[49] = "unknown";
   cpuid(0x80000000u, 0, r);
-  if (r[0] >= 0x80000004u) {
+  uint32_t maxext = r[0];
+  if (maxext >= 0x80000004u) {
     for (int i = 0; i < 3; i++) {
       cpuid(0x80000002u + i, 0, r);
       memcpy(brand + i * 16, r, 16);
     }
     brand[48] = 0;
+  }
+  uint32_t pbits = 48, vbits = 48;
+  if (maxext >= 0x80000008u) {
+    cpuid(0x80000008u, 0, r);
+    pbits = r[0] & 255;
+    vbits = r[0] >> 8 & 255;
   }
   char *bp = brand;
   while (*bp == ' ')
@@ -404,10 +437,16 @@ static void gen_cpuinfo(struct pfs_buf *b) {
     }
     pfs_printf(b, "physical id\t: %d\nsiblings\t: %d\n", phys, sib);
     pfs_printf(b, "core id\t\t: %d\ncpu cores\t: %d\n", cid, cores);
+    pfs_printf(b, "apicid\t\t: %d\ninitial apicid\t: %d\n", c, c);
     pfs_printf(b, "fpu\t\t: yes\nfpu_exception\t: yes\n");
+    pfs_printf(b, "cpuid level\t: %u\nwp\t\t: yes\n", level);
     pfs_x86_flags_line(b);
-    pfs_printf(b, "bogomips\t: 0.00\naddress sizes\t: 48 bits physical, "
-                  "48 bits virtual\n\n");
+    pfs_printf(b, "bogomips\t: 0.00\n");
+    pfs_printf(b, "clflush size\t: %u\ncache_alignment\t: %u\n",
+               clflush ? clflush : 64, clflush ? clflush : 64);
+    pfs_printf(b, "address sizes\t: %u bits physical, %u bits virtual\n",
+               pbits, vbits);
+    pfs_printf(b, "power management:\n\n");
   }
 #else
   for (int c = 0; c < n; c++)

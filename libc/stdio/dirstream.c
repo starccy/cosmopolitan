@@ -36,6 +36,10 @@
 #include "libc/intrin/weaken.h"
 #include "libc/limits.h"
 #include "libc/macros.h"
+#include "libc/nt/enum/memflags.h"
+#include "libc/nt/enum/pageflags.h"
+#include "libc/nt/memory.h"
+#include "libc/nt/struct/memorybasicinformation.h"
 #include "libc/mem/alloca.h"
 #include "libc/mem/critbit0.h"
 #include "libc/mem/mem.h"
@@ -74,6 +78,7 @@
 #include "libc/zip.h"
 #include "libc/procfs/procfs.internal.h"
 #include "libc/nt/struct/filestandardinformation.h"
+#include "libc/sysv/consts/in.h"
 
 textwindows static uint32_t GetVirtualRoots(void);
 
@@ -88,6 +93,7 @@ textwindows static uint32_t GetVirtualRoots(void);
  */
 
 int sys_getdents(unsigned, void *, unsigned, long *) libcesque;
+ssize_t __xnu_getdirentries64(int, void *, size_t, int64_t *);
 
 /**
  * Directory stream object.
@@ -196,10 +202,24 @@ static void unlockdir(DIR *dir) {
 // bytes per NtQueryDirectoryFile() call: a few hundred entries
 #define DIRSTREAM_NTBUF 32768
 
+// a directory that was removed keeps its handle, which would still
+// list the dot entries; linux lists nothing
+textwindows static bool readdir_nt_gone(DIR *dir) {
+  struct NtIoStatusBlock iosb;
+  struct NtFileStandardInformation fsi;
+  return !dir->isroot &&
+         !NtQueryInformationFile(__get_pib()->fds.p[dir->fd].handle, &iosb,
+                                 &fsi, sizeof(fsi),
+                                 kNtFileStandardInformation) &&
+         fsi.DeletePending;
+}
+
 // fetches the next batch of entries from the directory handle.
 // returns 1 with entries, 0 at the end, -1 w/ errno
 textwindows static int readdir_nt_fill(DIR *dir) {
   struct NtIoStatusBlock iosb;
+  if (readdir_nt_gone(dir))
+    return 0;
   NtStatus st = NtQueryDirectoryFile(
       __get_pib()->fds.p[dir->fd].handle, 0, 0, 0, &iosb,
       dir->ntbuf,
@@ -222,6 +242,8 @@ textwindows static int readdir_nt_fill(DIR *dir) {
     return -1;
   }
   dir->ntbuf_next = 0;
+  if (__inotify_watching && _weaken(__ino_fd))
+    _weaken(__ino_fd)(dir->fd, IN_ACCESS);
   return 1;
 }
 
@@ -324,23 +346,8 @@ textwindows static uint32_t GetVirtualRoots(void) {
   return virts;
 }
 
-// a directory that was removed keeps its handle, which would still
-// list the dot entries; linux lists nothing
-textwindows static bool readdir_nt_gone(DIR *dir) {
-  struct NtIoStatusBlock iosb;
-  struct NtFileStandardInformation fsi;
-  return !dir->isroot &&
-         !NtQueryInformationFile(__get_pib()->fds.p[dir->fd].handle, &iosb,
-                                 &fsi, sizeof(fsi),
-                                 kNtFileStandardInformation) &&
-         fsi.DeletePending;
-}
-
 textwindows dontinline static struct dirent *readdir_nt(DIR *dir) {
   struct NtByHandleFileInformation wst;
-
-  if (readdir_nt_gone(dir))
-    return NULL;
 
 TryAgain:
   while (!dir->isdone) {
@@ -439,6 +446,8 @@ LetsGo:;
                              dir->entname);
   if (tpr.ax >= sizeof(dir->ent.d_name) - 1)
     pretend_this_file_doesnt_exist = true;
+  else
+    tpr.ax = __ntname_unmap(dir->ent.d_name, tpr.ax);
   if (dir->isroot && tpr.ax == 1 && isalpha(dir->ent.d_name[0]))
     pretend_this_file_doesnt_exist = true;
   // a real C:\proc is unreachable as /proc, which names the emulation;
@@ -708,6 +717,8 @@ static struct dirent *readdir_unix(DIR *dir) {
     int e = errno;
     int rc = sys_getdents(dir->fd, dir->buf, sizeof(dir->buf), &basep);
     STRACE("sys_getdents(%d) → %d% m", dir->fd, rc);
+    if (rc > 0 && __inotify_watching && _weaken(__ino_fd))
+      _weaken(__ino_fd)(dir->fd, IN_ACCESS);
     // a directory that was removed is at its end, as glibc has it
     if (rc == -1 && errno == ENOENT) {
       errno = e;
@@ -1051,3 +1062,439 @@ void seekdir(DIR *dir, long tell) {
 
 __weak_reference(readdir, readdir64);
 __weak_reference(readdir_r, readdir_r64);
+
+/**
+ * Stores entry in Linux's getdents64() layout at `off`, if it fits.
+ *
+ * @return offset after the entry, or 0 if it didn't fit
+ */
+size_t __dirent_pack(void *buf, size_t len, size_t off,
+                     const struct dirent *ent) {
+  size_t namelen = strlen(ent->d_name);
+  size_t head = __builtin_offsetof(struct dirent, d_name);
+  size_t reclen = (head + namelen + 1 + 7) & -8;
+  if (off + reclen > len)
+    return 0;
+  struct dirent d;
+  d.d_ino = ent->d_ino;
+  d.d_off = ent->d_off;
+  d.d_reclen = reclen;
+  d.d_type = ent->d_type;
+  memcpy((char *)buf + off, &d, head);
+  memcpy((char *)buf + off + head, ent->d_name, namelen + 1);
+  bzero((char *)buf + off + head + namelen + 1, reclen - head - namelen - 1);
+  return off + reclen;
+}
+
+// whether a page of ours takes a write, which the map table doesn't
+// say: a PROT_NONE page is mapped all the same
+static bool getdents_writable(const char *page) {
+  if (IsWindows()) {
+    struct NtMemoryBasicInformation mbi;
+    if (!VirtualQuery(page, &mbi, sizeof(mbi)) || mbi.State != kNtMemCommit ||
+        (mbi.Protect & kNtPageGuard))
+      return false;
+    return !!(mbi.Protect & (kNtPageReadwrite | kNtPageWritecopy |
+                             kNtPageExecuteReadwrite |
+                             kNtPageExecuteWritecopy));
+  }
+  return !kisdangerous(page);
+}
+
+// how far into buf can be written: whole pages up to the first one
+// that can't be, as linux stores entries until the copy faults
+size_t __getdents_usable(const char *buf, size_t len) {
+  size_t n = 0;
+  while (n < len) {
+    if (!getdents_writable(buf + n))
+      break;
+    size_t next = (((uintptr_t)buf + n) | (__pagesize - 1)) + 1 - (uintptr_t)buf;
+    n = MIN(len, next);
+  }
+  return n;
+}
+
+// whether an nt entry is one the listing shows: not a system file,
+// and a name that fits a dirent once it's utf-8
+textwindows static bool getdents_nt_listed(
+    const struct NtFileIdBothDirectoryInformation *e, struct dirent *ent) {
+  if (e->FileAttributes & kNtFileAttributeSystem)
+    return false;
+  char16_t name16[260];
+  size_t n = e->FileNameLength / sizeof(char16_t);
+  if (n >= ARRAYLEN(name16))
+    n = ARRAYLEN(name16) - 1;
+  memcpy(name16, e->FileName, n * sizeof(char16_t));
+  name16[n] = 0;
+  axdx_t tpr = tprecode16to8(ent->d_name, sizeof(ent->d_name), name16);
+  if (tpr.ax >= sizeof(ent->d_name) - 1)
+    return false;
+  __ntname_unmap(ent->d_name, tpr.ax);
+  return true;
+}
+
+// puts the handle's listing back to right after its first `pos` entries,
+// for an entry that was read but didn't fit the caller's buffer
+textwindows static void getdents_nt_rewind(int64_t handle, char *nt,
+                                           size_t ntlen, long pos) {
+  struct NtIoStatusBlock iosb;
+  struct dirent ent;
+  bool restart = true;
+  while (pos > 0) {
+    NtStatus st =
+        NtQueryDirectoryFile(handle, 0, 0, 0, &iosb, nt, ntlen,
+                             kNtFileIdBothDirectoryInformation, true, 0, restart);
+    restart = false;
+    if (st == kNtStatusPending) {
+      WaitForSingleObject(handle, -1u);
+      st = iosb.Status;
+    }
+    if (st & 0x80000000u)
+      break;
+    if (getdents_nt_listed((struct NtFileIdBothDirectoryInformation *)nt, &ent))
+      --pos;
+  }
+}
+
+// a batch straight from the directory handle; the shared cursor counts
+// the entries handed out, and zero (a fresh open, or lseek(fd, 0))
+// starts the listing over. a buffer too small for a batch is filled an
+// entry at a time, since what the handle gives out can't go back
+textwindows static ssize_t getdents_nt(int fd, char *buf, size_t len) {
+  struct Fd *f = __get_pib()->fds.p + fd;
+  if (f->flags & _O_PATH)
+    return ebadf();
+  struct NtByHandleFileInformation wst;
+  if (!GetFileInformationByHandle(f->handle, &wst))
+    return __winerr();
+  if (!(wst.dwFileAttributes & kNtFileAttributeDirectory))
+    return enotdir();
+  uint64_t selfid = (uint64_t)wst.nFileIndexHigh << 32 | wst.nFileIndexLow;
+  // the dot entry is the smallest there is
+  if (len < 24)
+    return einval();
+  size_t usable = __getdents_usable(buf, len);
+  if (!usable)
+    return efault();
+  // an entry grows at most 1.3x going from utf-16 to utf-8 (a 255 unit
+  // name: 614 bytes there, 792 here), so this many bytes of NT entries
+  // always fit; below that one entry is taken at a time
+  size_t ntlen = usable / 13 * 10;
+  bool single = ntlen < 616;
+  if (single)
+    ntlen = 616;
+  if (ntlen > DIRSTREAM_NTBUF)
+    ntlen = DIRSTREAM_NTBUF;
+  char *nt;
+  if (!(nt = malloc(ntlen)))
+    return -1;
+  ssize_t rc = 0;
+  size_t off = 0;
+  long pos = 0;
+  if (f->cursor) {
+    __cursor_lock(f->cursor);
+    pos = f->cursor->shared->pointer;
+  }
+  struct NtIoStatusBlock iosb;
+  struct NtFileStandardInformation fsi;
+  // a removed directory still lists its dot entries; linux lists nothing
+  if (!NtQueryInformationFile(f->handle, &iosb, &fsi, sizeof(fsi),
+                              kNtFileStandardInformation) &&
+      fsi.DeletePending)
+    goto Done;
+  for (bool more = true; more && (!off || single);) {
+    NtStatus st = NtQueryDirectoryFile(f->handle, 0, 0, 0, &iosb, nt, ntlen,
+                                       kNtFileIdBothDirectoryInformation,
+                                       single, 0, !pos);
+    if (st == kNtStatusPending) {
+      WaitForSingleObject(f->handle, -1u);
+      st = iosb.Status;
+    }
+    if (st == 0x80000006u ||  // STATUS_NO_MORE_FILES
+        st == 0xC000000Fu)    // STATUS_NO_SUCH_FILE (empty on some fs)
+      break;
+    if (st & 0x80000000u) {
+      if (st == 0xC0000103u ||  // STATUS_NOT_A_DIRECTORY
+          st == 0xC000000Du)    // STATUS_INVALID_PARAMETER
+        rc = enotdir();
+      else
+        errno = __winerrno(RtlNtStatusToDosError(st)), rc = -1;
+      break;
+    }
+    for (uint32_t next = 0;;) {
+      struct NtFileIdBothDirectoryInformation *e =
+          (struct NtFileIdBothDirectoryInformation *)(nt + next);
+      struct dirent ent;
+      if (getdents_nt_listed(e, &ent)) {
+        ent.d_ino = e->FileId ? e->FileId : selfid;
+        ent.d_type = GetNtDirentType(e->FileAttributes, e->EaSize);
+        ent.d_off = pos + 1;
+        size_t next_off = __dirent_pack(buf, usable, off, &ent);
+        if (next_off) {
+          off = next_off;
+          ++pos;
+        } else if (!off) {
+          // the first entry has no room: the buffer is too small for
+          // it, or the memory behind it ran out
+          size_t head = __builtin_offsetof(struct dirent, d_name);
+          size_t reclen = (head + strlen(ent.d_name) + 1 + 7) & -8;
+          rc = reclen > len ? einval() : efault();
+          getdents_nt_rewind(f->handle, nt, ntlen, pos);
+          more = false;
+          break;
+        } else {
+          getdents_nt_rewind(f->handle, nt, ntlen, pos);
+          more = false;
+          break;
+        }
+      }
+      if (!e->NextEntryOffset)
+        break;
+      next += e->NextEntryOffset;
+    }
+    if (rc != -1)
+      rc = off;
+  }
+Done:
+  if (f->cursor) {
+    f->cursor->shared->pointer = pos;
+    __cursor_unlock(f->cursor);
+  }
+  free(nt);
+  return rc;
+}
+
+// xnu and freebsd: getdirentries() entries, which take at most half the
+// room of linux's; the kernel keeps the position
+static ssize_t getdents_bsd(int fd, char *buf, size_t len) {
+  if (len < 24)
+    return einval();
+  size_t want = len;
+  if (!(len = __getdents_usable(buf, len)))
+    return efault();
+  size_t n = len / 2;
+  if (n < 268)
+    return want / 2 < 268 ? einval() : efault();
+  if (n > 32768)
+    n = 32768;
+  char *tmp;
+  if (!(tmp = malloc(n)))
+    return -1;
+  long basep = 0;
+  int e = errno;
+  ssize_t rc = sys_getdents(fd, tmp, n, &basep);
+  // a directory that was removed is at its end, as glibc has it
+  if (rc == -1 && errno == ENOENT) {
+    errno = e;
+    rc = 0;
+  }
+  size_t off = 0;
+  long idx = 0;
+  for (size_t p = 0; rc > 0 && p + 8 <= (size_t)rc;) {
+    struct dirent_bsd *bsd = (struct dirent_bsd *)(tmp + p);
+    if (!bsd->d_reclen)
+      break;
+    p += bsd->d_reclen;
+    struct dirent ent;
+    ent.d_ino = bsd->d_fileno;
+    ent.d_off = ++idx;
+    ent.d_type = bsd->d_type;
+    size_t nl = MIN(bsd->d_namlen, sizeof(ent.d_name) - 1);
+    memcpy(ent.d_name, bsd->d_name, nl);
+    ent.d_name[nl] = 0;
+    size_t next = __dirent_pack(buf, len, off, &ent);
+    if (next)
+      off = next;
+  }
+  free(tmp);
+  return rc > 0 ? (ssize_t)off : rc;
+}
+
+// xnu's getdirentries64 record: the seek offset of each entry lets a
+// listing resume right after it
+struct dirent64_xnu {
+  uint64_t d_ino;
+  uint64_t d_seekoff;
+  uint16_t d_reclen;
+  uint16_t d_namlen;
+  uint8_t d_type;
+  char d_name[1024];
+};
+
+// apfs gives no seek offset per entry (d_seekoff is zero and the
+// position jumps to the end once a listing is read), so the entries the
+// caller's buffer couldn't hold are kept here by descriptor and handed
+// out by the next call, the way linux fills a small buffer from where
+// the last one stopped. a seek or close drops what's kept
+#define DENT_CACHE 32
+struct DentCache {
+  int fd;
+  char *buf;
+  size_t len, off;
+};
+static struct DentCache g_dents[DENT_CACHE];
+static pthread_mutex_t g_dents_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct DentCache *DentFind(int fd) {
+  for (int i = 0; i < DENT_CACHE; ++i)
+    if (g_dents[i].buf && g_dents[i].fd == fd)
+      return g_dents + i;
+  return 0;
+}
+
+static void DentDrop(struct DentCache *c) {
+  free(c->buf);
+  c->buf = 0;
+}
+
+void __getdents_forget_xnu(int fd) {
+  struct DentCache *c;
+  pthread_mutex_lock(&g_dents_lock);
+  if ((c = DentFind(fd)))
+    DentDrop(c);
+  pthread_mutex_unlock(&g_dents_lock);
+}
+
+// packs the xnu records at buf[off..len) into the caller's buffer,
+// returning what was packed and leaving off at the first that didn't fit
+static size_t DentPack(const char *src, size_t len, size_t *off, char *dst,
+                       size_t cap, long *idx) {
+  size_t out = 0;
+  while (*off + 21 <= len) {
+    const struct dirent64_xnu *bsd = (const struct dirent64_xnu *)(src + *off);
+    if (bsd->d_reclen < 21)
+      break;
+    struct dirent ent;
+    ent.d_ino = bsd->d_ino;
+    ent.d_off = ++*idx;
+    ent.d_type = bsd->d_type;
+    size_t nl = MIN(bsd->d_namlen, sizeof(ent.d_name) - 1);
+    memcpy(ent.d_name, bsd->d_name, nl);
+    ent.d_name[nl] = 0;
+    size_t next = __dirent_pack(dst, cap, out, &ent);
+    if (!next) {
+      --*idx;
+      break;
+    }
+    out = next;
+    *off += bsd->d_reclen;
+  }
+  return out;
+}
+
+static ssize_t getdents_xnu(int fd, char *buf, size_t len) {
+  if (len < 24)
+    return einval();
+  // a count that's fine for an entry over a buffer that isn't is EFAULT
+  size_t want = len;
+  if (!(len = __getdents_usable(buf, len)))
+    return efault();
+  long idx = 0;
+  pthread_mutex_lock(&g_dents_lock);
+  struct DentCache *c = DentFind(fd);
+  if (c) {
+    size_t out = DentPack(c->buf, c->len, &c->off, buf, len, &idx);
+    if (c->off >= c->len)
+      DentDrop(c);
+    pthread_mutex_unlock(&g_dents_lock);
+    return out ? (ssize_t)out : want > len ? efault() : einval();
+  }
+  pthread_mutex_unlock(&g_dents_lock);
+  size_t n = 65536;
+  char *tmp;
+  if (!(tmp = malloc(n)))
+    return -1;
+  int64_t basep = 0;
+  int e = errno;
+  ssize_t rc = __xnu_getdirentries64(fd, tmp, n, &basep);
+  // a directory that was removed is at its end, as glibc has it
+  if (rc == -1 && errno == ENOENT) {
+    errno = e;
+    rc = 0;
+  }
+  // a file isn't a directory: xnu says EINVAL where linux says ENOTDIR
+  if (rc == -1 && errno == EINVAL) {
+    struct stat st;
+    if (!fstat(fd, &st) && !S_ISDIR(st.st_mode))
+      errno = ENOTDIR;
+  }
+  if (rc <= 0) {
+    free(tmp);
+    return rc;
+  }
+  size_t off = 0;
+  size_t out = DentPack(tmp, rc, &off, buf, len, &idx);
+  if (off < (size_t)rc) {
+    pthread_mutex_lock(&g_dents_lock);
+    struct DentCache *slot = 0;
+    for (int i = 0; i < DENT_CACHE && !slot; ++i)
+      if (!g_dents[i].buf)
+        slot = g_dents + i;
+    if (slot) {
+      slot->fd = fd;
+      slot->buf = tmp;
+      slot->len = rc;
+      slot->off = off;
+      tmp = 0;
+    }
+    pthread_mutex_unlock(&g_dents_lock);
+  }
+  free(tmp);
+  return out ? (ssize_t)out : want > len ? efault() : einval();
+}
+
+/**
+ * Reads directory entries in Linux's getdents64() layout.
+ *
+ * This is the system call behind readdir(), for programs that read
+ * directories through it themselves. On Linux it's the kernel's. On the
+ * other hosts it lists directories of the host file system and of the
+ * /proc emulation, with d_ino and d_type filled in; d_off counts
+ * entries and isn't a position to seek to, but lseek(fd, 0, SEEK_SET)
+ * starts the listing over. What opendir("/") makes up on Windows (drive
+ * letters, /proc, /zip) isn't listed here, and /zip and the made-up
+ * /dev directories aren't served.
+ *
+ * @return bytes stored in `buf`, 0 at the end, or -1 w/ errno
+ * @raise EINVAL if `buf` can't hold the first entry
+ * @raise EFAULT if `buf` can't be written, with what fit before that
+ *     point returned instead when there was anything
+ * @raise ENOTDIR if `fd` isn't a directory
+ * @raise ENOSYS for the directories not served off Linux
+ */
+ssize_t getdents64(int fd, void *buf, size_t len) {
+  ssize_t rc;
+  long basep;
+  if (IsLinux()) {
+    rc = sys_getdents(fd, buf, len, &basep);
+  } else if (IsWindows() && !__isfdopen(fd)) {
+    rc = ebadf();
+  } else if (len > 0x7fffffff) {
+    rc = einval();
+  } else if (kisdangerous(buf)) {
+    rc = len < 24 ? einval() : efault();
+  } else if (__isfdkind(fd, kFdProc)) {
+    rc = _weaken(__procfs_getdents)
+             ? _weaken(__procfs_getdents)(
+                   (struct ProcfsHandle *)(intptr_t)__get_pib()->fds.p[fd].handle,
+                   buf, len)
+             : enosys();
+  } else if (__isfdkind(fd, kFdZip) ||
+             (IsWindows() && __isfdkind(fd, kFdDevRandom))) {
+    rc = enosys();
+  } else if (IsWindows()) {
+    rc = __isfdkind(fd, kFdFile) ? getdents_nt(fd, buf, len) : enotdir();
+  } else if (IsXnu() && __opath_xnu(fd)) {
+    rc = ebadf();
+  } else if (IsXnu()) {
+    rc = getdents_xnu(fd, buf, len);
+  } else if (IsFreebsd()) {
+    rc = getdents_bsd(fd, buf, len);
+  } else {
+    rc = enosys();
+  }
+  if (rc > 0 && __inotify_watching && _weaken(__ino_fd))
+    _weaken(__ino_fd)(fd, IN_ACCESS);
+  STRACE("getdents64(%d, %p, %'zu) → %'zd% m", fd, buf, len, rc);
+  return rc;
+}

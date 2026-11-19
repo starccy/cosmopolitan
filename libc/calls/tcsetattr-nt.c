@@ -45,7 +45,7 @@ textwindows int tcsetattr_nt(int fd, int opt, const struct termios *tio) {
   if (!__isfdopen(fd))
     return ebadf();
   if (__get_pib()->fds.p[fd].pty && _weaken(__pty_tcsetattr))
-    return _weaken(__pty_tcsetattr)(__get_pib()->fds.p + fd, tio);
+    return _weaken(__pty_tcsetattr)(__get_pib()->fds.p + fd, opt, tio);
   if (!__isfdkind(fd, kFdConsole))
     return enotty();
 

@@ -86,12 +86,14 @@ uint32_t pfs_self_pid(void);
 const char *pfs_kernel_sysname(void);
 const char *pfs_kernel_release(void);
 const char *pfs_kernel_version(void);
+bool nt_version_dword(const char16_t *, uint32_t *);
 
 // One toolhelp snapshot, refreshed at most every PFS_SNAP_MS, answering
 // every question about which processes exist.
 struct pfs_proc {
   uint32_t pid, ppid;
   uint32_t threads;
+  bool zombie;    // our own exited child nobody has waited for yet
   char comm[64];  // printable, no space/parens; never empty
   // The per-process counters when the snapshot came from
   // NtQuerySystemInformation, which reports them for every process in
@@ -105,6 +107,7 @@ struct pfs_proc {
   struct NtIoCounters io;
 };
 int pfs_procs(const struct pfs_proc **out);  // returns count
+void pfs_note_reaped(uint32_t pid);
 const struct pfs_proc *pfs_proc_find(uint32_t pid);
 
 // Thread ids of one process, via the process snapshot on NT and the
@@ -112,6 +115,7 @@ const struct pfs_proc *pfs_proc_find(uint32_t pid);
 // malloc'd into *out and the caller frees it; 0 when the host cannot say
 // (caller then pretends one thread, the pid).
 int pfs_threads_of(uint32_t pid, uint64_t **out);
+bool pfs_tid_is_ours(uint32_t tid);
 
 // What the runtime knows about this process for /proc/self/status: the
 // main thread's stack and the text in bytes, and the blocked, ignored and
@@ -297,6 +301,9 @@ struct node {
   enum kind kind;
   bool was_self;  // the pid came from the "self" alias
   uint32_t pid;
+  uint32_t tid;  // the thread when the path went through task/<tid> or
+                 // /proc/<tid>; 0 for the process (or its main thread)
+  bool thread;   // the path went through task/<tid>/
   char name[64];
   char rest[200];
 };
@@ -305,11 +312,36 @@ void pc_parse(const char *sub, struct node *n);
 bool pc_is_proc(const char *path);  // "/proc" or "/proc/..."
 bool pc_is_sys(const char *path);   // "/sys" or "/sys/..."
 bool pc_spelled_self(const char *sub);
+bool pc_spelled_thread_self(const char *sub);
+uint32_t pc_vpath_pid(const char *vpath);  // the pid a path is under, or 0
+
+// thread.c. This process's threads and startup, see there.
+int pfs_self_tids(uint32_t **out);
+bool pfs_thread_name(uint32_t tid, char *buf, size_t n);
+bool pfs_thread_facts(uint32_t tid, uint64_t *selfpnd, uint64_t io[4],
+                      bool *nnp);
+void pfs_self_io(uint64_t io[4]);
+extern int __oom_score_adj;
+extern unsigned __coredump_filter;
+int pfs_pidval_write(const char *name, const char *text, size_t n);
+int pfs_comm_write(uint32_t pid, uint32_t tid, const char *text, size_t n);
+void pfs_gen_auxv(struct pfs_buf *b);
+void pfs_gen_devices(struct pfs_buf *b);
+bool pfs_gen_net_extra(struct pfs_buf *b, const char *name);  // if_inet6, netstat
+int pfs_sys_write(const char *rest, const char *text, size_t n);  // 0 or -errno
+const char *pfs_ns_name(int i);
+long pfs_ns_link(const char *name, char *buf, size_t n);
+void pfs_note_gone(uint32_t pid);
+bool pfs_recently_gone(uint32_t pid);
+// xnuapi.c: this process's own memory, for /proc/self/mem
+long pfs_xnu_mem_read(uint64_t addr, void *buf, size_t n);
+long pfs_xnu_mem_write(uint64_t addr, const void *buf, size_t n);
 const char *pc_link_name(const struct node *n);  // exe, cwd, root or 0
 unsigned pc_link_mode(const char *vpath);        // 0 unless vpath is a symlink
 bool pc_is_dir_node(const struct node *n);
 int pc_fd_number(const char *s);  // -1 unless s spells a descriptor
 bool pc_content_exists(const struct node *n);
+bool pc_is_mem_node(const struct node *n);
 uint64_t pc_fnv64(const void *data, size_t n, uint64_t h);
 uint64_t pc_inode(const char *vpath);
 // The virtual path a caller's spelling names: absolute, or relative to a
@@ -357,6 +389,13 @@ struct ProcfsHandle {
   bool link;  // opened with O_PATH|O_NOFOLLOW: names the link itself
   bool fixed;  // made once, not regenerated on a rewind (user-dirs.dirs)
   bool gone;   // a pid file whose process ended since: reads say ESRCH
+  bool selfmem;  // xnu: /proc/self/mem, this process's own memory
+  uint32_t mempid;  // xnu: whose memory it was opened on; a fork child's reads fail
+  bool comm;     // a comm file opened for writing, see pfs_comm_write
+  bool sysw;     // a /proc/sys file opened for writing, see pfs_sys_write
+  bool pidval;   // oom_score_adj or coredump_filter opened for writing
+  uint32_t commpid, commtid;
+  int64_t process;  // windows: the process /proc/<pid>/mem reads
   struct pfs_virtent *ents;
   int nents;
   char vpath[PC_PATH_MAX];
@@ -368,12 +407,20 @@ int pc_open_dir(const char *vpath, int flags);
 int pc_open_content(const char *vpath, int flags);
 int pc_userdirs_open(int dirfd, const char *path, int flags);
 int pc_etc_open(int dirfd, const char *path, int flags);
-int pc_etc_stat(int dirfd, const char *path, struct stat *st);
+int pc_etc_stat(int dirfd, const char *path, struct stat *st, int flags);
+ssize_t pc_etc_readlink(int dirfd, const char *path, char *buf, size_t bufsiz);
 int pc_etc_access(int dirfd, const char *path, int amode);
 char *__nt_ca_bundle(size_t *n);
 ssize_t __nt_ca_bundle_size(void);
+char *__xnu_ca_bundle(size_t *n);
+ssize_t __xnu_ca_bundle_size(void);
+size_t __pem_size(size_t n);
+char *__pem_append(char *p, const unsigned char *der, size_t n);
 int pc_userdirs_stat(int dirfd, const char *path, struct stat *st);
 int pc_userdirs_access(int dirfd, const char *path, int amode);
 
 COSMOPOLITAN_C_END_
+int __inotify_watches(int, int (*)(void *, int, uint32_t, const char *),
+                      void *);
+
 #endif /* COSMOPOLITAN_LIBC_PROCFS_INTERNAL_H_ */

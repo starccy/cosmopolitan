@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/cp.internal.h"
+#include "libc/calls/fasync.internal.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/struct/iovec.h"
 #include "libc/calls/struct/iovec.internal.h"
@@ -25,11 +26,14 @@
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/strace.h"
 #include "libc/intrin/weaken.h"
+#include "libc/procfs/procfs.internal.h"
 #include "libc/runtime/zipos.internal.h"
 #include "libc/sock/sock.h"
 #include "libc/stdio/sysparam.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
+#include "libc/sysv/consts/in.h"
+#include "libc/runtime/runtime.h"
 
 // a write for __xnu_unix_send(), which shapes it like linux's
 static ssize_t XnuWrite(struct XnuIo *a, int flags) {
@@ -80,16 +84,28 @@ ssize_t write(int fd, const void *buf, size_t size) {
 
   // XNU and BSDs will EINVAL if requested bytes exceeds INT_MAX
   // this is inconsistent with Linux which ignores huge requests
-  size = MIN(size, 0x7ffff000);
+  size = MIN(size, 0x7fffffff & -(size_t)__pagesize);
 
   if (fd < 0) {
     rc = ebadf();
   } else if (size && kisdangerous(buf)) {
     rc = efault();
+  } else if ((IsXnu() || IsWindows()) && size && __memfd_sealed &&
+             !(size = __memfd_limit(fd, -1, size))) {
+    rc = -1;
+  } else if (__isfdkind(fd, kFdProc) && _weaken(__procfs_write)) {
+    rc = _weaken(__procfs_write)(
+        (struct ProcfsHandle *)(intptr_t)__get_pib()->fds.p[fd].handle,
+        &(struct iovec){(void *)buf, size}, 1, -1);
   } else if (__isfdkind(fd, kFdZip) || __isfdkind(fd, kFdProc)) {
     rc = ebadf();  // posix specifies this when not open()'d for writing
   } else if (__isfdkind(fd, kFdEvent)) {
     rc = __eventfd_write(fd, buf, size);
+  } else if (IsXnu() && fd < __get_pib()->fds.n &&
+             __get_pib()->fds.p[fd].devfull) {
+    rc = size ? enospc() : 0;
+  } else if (IsXnu() && _weaken(__rdonly_xnu) && _weaken(__rdonly_xnu)(fd)) {
+    rc = ebadf();
   } else if (IsXnu() && _weaken(__xnu_unix_send)) {
     rc = _weaken(__xnu_unix_send)(
         fd, 0, XnuWrite,
@@ -103,11 +119,17 @@ ssize_t write(int fd, const void *buf, size_t size) {
                           &(struct iovec){(void *)buf, size}, 1);
   } else if (IsWindows()) {
     rc = sys_writev_nt(fd, &(struct iovec){(void *)buf, size}, 1);
+    if (rc > 0 && _weaken(__fasync_wrote))
+      _weaken(__fasync_wrote)(fd);
   } else {
     rc = enosys();
   }
 
   END_CANCELATION_POINT;
+  if (!IsLinux() && _weaken(__ioacct))
+    _weaken(__ioacct)(true, rc);
+  if (rc > 0 && __inotify_watching && _weaken(__ino_fd))
+    _weaken(__ino_fd)(fd, IN_MODIFY);
   DATATRACE("write(%d, %#.*hhs%s, %'zu) → %'zd% m", fd, MAX(0, MIN(40, rc)),
             buf, rc > 40 ? "..." : "", size, rc);
   return rc;

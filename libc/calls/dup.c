@@ -62,6 +62,14 @@ int dup(int fd) {
     if (rc != -1 && __isfdkind(fd, kFdProc)) {
       _weaken(__procfs_postdup)(fd, rc);
     }
+    if (rc != -1 && _weaken(__eventfd_postdup))
+      _weaken(__eventfd_postdup)(fd, rc);
+    if (rc != -1 && _weaken(__ptmx_postdup_xnu))
+      _weaken(__ptmx_postdup_xnu)(fd, rc);
+    if (rc != -1 && _weaken(__rdonly_dup_xnu))
+      _weaken(__rdonly_dup_xnu)(fd, rc);
+    if (rc != -1 && _weaken(__ino_dup))
+      _weaken(__ino_dup)(fd, rc);
   } else {
     rc = sys_dup_nt(fd, -1, 0, -1);
   }

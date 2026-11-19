@@ -1,3 +1,4 @@
+#include "libc/dce.h"
 #include "libc/procfs/internal.h"
 
 // Directory listings, served from memory. A monitor enumerates /proc and
@@ -29,15 +30,60 @@ static void pid_entries(struct pc_list *l, bool thread) {
     pc_list_add(l, pfs_pid_volatile[i], DT_REG);
   for (int i = 0; pfs_pid_stable[i]; i++)
     pc_list_add(l, pfs_pid_stable[i], DT_REG);
+  pc_list_add(l, "auxv", DT_REG);
+  pc_list_add(l, "uid_map", DT_REG);
+  pc_list_add(l, "gid_map", DT_REG);
   pc_list_add(l, "exe", DT_LNK);
+  pc_list_add(l, "mem", DT_REG);
   pc_list_add(l, "cwd", DT_LNK);
   pc_list_add(l, "root", DT_LNK);
-  if (thread)
-    return;
-  pc_list_add(l, "task", DT_DIR);
+  pc_list_add(l, "ns", DT_DIR);
   pc_list_add(l, "net", DT_DIR);
   pc_list_add(l, "fd", DT_DIR);
   pc_list_add(l, "fdinfo", DT_DIR);
+  if (thread) {
+    pc_list_add(l, "children", DT_REG);
+    return;
+  }
+  pc_list_add(l, "task", DT_DIR);
+}
+
+static void ns_entries(struct pc_list *l) {
+  dots(l);
+  for (int i = 0; pfs_ns_name(i); i++)
+    pc_list_add(l, pfs_ns_name(i), DT_LNK);
+}
+
+// task/: our own threads by the ids gettid() gives, the main thread as
+// the pid; another process's as the host lists them, once each
+static void task_entries(struct pc_list *l, uint32_t pid) {
+  dots(l);
+  if (pid == pfs_self_pid()) {
+    uint32_t *tids;
+    int n = pfs_self_tids(&tids);
+    for (int i = 0; i < n; i++)
+      add_num(l, tids[i]);
+    free(tids);
+    if (!n)
+      add_num(l, pid);
+    return;
+  }
+  uint64_t *tids;
+  int nt = pfs_threads_of(pid, &tids), listed = 0;
+  for (int i = 0; i < nt; i++) {
+    if (!tids[i])
+      continue;
+    bool dup = false;
+    for (int j = 0; j < i && !dup; j++)
+      dup = tids[j] == tids[i];
+    if (dup)
+      continue;
+    add_num64(l, tids[i]);
+    listed++;
+  }
+  free(tids);
+  if (!listed)
+    add_num(l, pid);
 }
 
 static void root_entries(struct pc_list *l) {
@@ -45,11 +91,15 @@ static void root_entries(struct pc_list *l) {
   const struct pfs_proc *procs;
   int n = pfs_procs(&procs);
   for (int i = 0; i < n; i++)
-    add_num(l, procs[i].pid);
+    if (procs[i].pid)  // linux has no pid 0 entry; NT's is the idle process
+      add_num(l, procs[i].pid);
   pc_list_add(l, "self", DT_LNK);
+  pc_list_add(l, "thread-self", DT_LNK);
   for (int i = 0; pfs_top_files[i]; i++)
-    pc_list_add(l, pfs_top_files[i], DT_REG);
-  pc_list_add(l, "net", DT_DIR);
+    pc_list_add(l, pfs_top_files[i],
+                strcmp(pfs_top_files[i], "mounts") ? DT_REG : DT_LNK);
+  pc_list_add(l, "devices", DT_REG);
+  pc_list_add(l, "net", DT_LNK);
   pc_list_add(l, "sys", DT_DIR);
 }
 
@@ -57,6 +107,8 @@ static void net_entries(struct pc_list *l) {
   dots(l);
   for (int i = 0; pfs_net_files[i]; i++)
     pc_list_add(l, pfs_net_files[i], DT_REG);
+  pc_list_add(l, "if_inet6", DT_REG);
+  pc_list_add(l, "netstat", DT_REG);
 }
 
 // /proc/sys and its subdirectories, from the static name tables.
@@ -134,14 +186,7 @@ static int list_node(const struct node *n, struct pc_list *l) {
         if (!pfs_proc_find(n->pid))
           return -2;
         if (!n->rest[0]) {
-          dots(l);
-          uint64_t *tids;
-          int nt = pfs_threads_of(n->pid, &tids);
-          if (!nt)
-            add_num(l, n->pid);
-          for (int i = 0; i < nt; i++)
-            add_num64(l, tids[i]);
-          free(tids);
+          task_entries(l, n->pid);
           return 0;
         }
         if (!strchr(n->rest, '/')) {
@@ -154,6 +199,12 @@ static int list_node(const struct node *n, struct pc_list *l) {
         if (!pfs_proc_find(n->pid))
           return -2;
         net_entries(l);
+        return 0;
+      }
+      if (!strcmp(n->name, "ns") && !n->rest[0]) {
+        if (!pfs_proc_find(n->pid))
+          return -2;
+        ns_entries(l);
         return 0;
       }
       if (!strcmp(n->name, "fd") && !n->rest[0]) {

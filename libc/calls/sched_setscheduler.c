@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/sched-sysv.internal.h"
+#include "libc/calls/syscall-nt.internal.h"
 #include "libc/calls/struct/sched_param.h"
 #include "libc/calls/struct/sched_param.internal.h"
 #include "libc/dce.h"
@@ -78,13 +79,17 @@ int sched_setscheduler(int pid, int policy, const struct sched_param *param) {
   int rc, old;
   struct sched_param p;
 
-  if (IsNetbsd()) {
+  if (IsWindows()) {
+    rc = sys_sched_setscheduler_nt(pid, policy, param);
+  } else if (IsXnu()) {
+    rc = sys_sched_setscheduler_xnu(pid, policy, param);
+  } else if (IsNetbsd()) {
     rc = sys_sched_getscheduler_netbsd(pid, &p);
   } else {
     rc = sys_sched_getscheduler(pid);
   }
 
-  if (rc != -1) {
+  if (!IsWindows() && !IsXnu() && rc != -1) {
     old = __sched2linux(rc);
     if (__sched2host(policy) == 127) {
       rc = einval();

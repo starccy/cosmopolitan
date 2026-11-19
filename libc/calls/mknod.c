@@ -19,9 +19,13 @@
 #include "libc/calls/fifo.internal.h"
 #include "libc/intrin/weaken.h"
 #include "libc/calls/calls.h"
+#include "libc/sysv/consts/o.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/calls/syscall_support-sysv.internal.h"
 #include "libc/dce.h"
+#include "libc/str/str.h"
+#include "libc/limits.h"
+#include "libc/calls/internal.h"
 #include "libc/errno.h"
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/strace.h"
@@ -29,6 +33,7 @@
 #include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/consts/s.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/sysv/consts/in.h"
 
 /**
  * Creates filesystem inode.
@@ -46,14 +51,32 @@
  */
 int mknod(const char *path, uint32_t mode, uint64_t dev) {
   int e, rc;
-  if (mode & S_IFREG)
-    return creat(path, mode & ~S_IFREG);
-  if (mode & S_IFDIR)
-    return mkdir(path, mode & ~S_IFDIR);
+  char devshm[PATH_MAX];
+  path = __xnu_devshm(path, devshm, sizeof(devshm));
+  if (!IsLinux() && ((mode & S_IFMT) == S_IFREG || !(mode & S_IFMT))) {
+    // made with open(), which isn't an open to inotify
+    __inotify_busy = true;
+    if ((rc = open(path, O_WRONLY | O_CREAT | O_EXCL, mode & ~S_IFMT)) != -1) {
+      close(rc);
+      rc = 0;
+    }
+    __inotify_busy = false;
+    if (!rc && __inotify_watching && _weaken(__ino_path))
+      _weaken(__ino_path)(AT_FDCWD, path, IN_CREATE, true);
+    return rc;
+  }
+  if ((mode & S_IFMT) == S_IFDIR)
+    return eperm();
   if (kisdangerous(path)) {
     rc = efault();
   } else if (__is_evil_path(path)) {
     rc = eilseq();
+  } else if (IsXnu() && (mode & S_IFMT) == S_IFIFO) {
+    // xnu's mknod() wants root for a fifo too; mkfifo() doesn't
+    rc = sys_mkfifo(path, mode & 07777);
+  } else if (IsXnu() && (mode & S_IFMT) == S_IFSOCK &&
+             _weaken(__mknod_socket_xnu)) {
+    rc = _weaken(__mknod_socket_xnu)(path, mode);
   } else if (!IsWindows()) {
     // TODO(jart): Whys there code out there w/ S_xxx passed via dev?
     e = errno;

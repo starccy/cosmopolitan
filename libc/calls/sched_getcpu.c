@@ -25,6 +25,7 @@
 #include "libc/nt/synchronization.h"
 #include "libc/runtime/syslib.internal.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/calls/sched-sysv.internal.h"
 
 /**
  * Returns ID of CPU on which thread is currently scheduled.
@@ -71,7 +72,7 @@ int sched_getcpu(void) {
         errno = err;
         return -1;
       }
-      return out;
+      return __affinity_cpu_xnu(out);
     }
   }
 

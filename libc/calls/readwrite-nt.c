@@ -16,7 +16,9 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include "libc/calls/flocks.h"
 #include "libc/calls/internal.h"
+#include "libc/calls/pipesz.internal.h"
 #include "libc/calls/sig.internal.h"
 #include "libc/calls/struct/rlimit.h"
 #include "libc/calls/struct/sigset.h"
@@ -34,6 +36,8 @@
 #include "libc/nt/enum/filemovemethod.h"
 #include "libc/nt/files.h"
 #include "libc/nt/nt/file.h"
+#include "libc/nt/struct/filepipelocalinformation.h"
+#include "libc/nt/struct/filestandardinformation.h"
 #include "libc/nt/struct/iostatusblock.h"
 #include "libc/nt/process.h"
 #include "libc/nt/runtime.h"
@@ -56,8 +60,10 @@
 __msabi extern typeof(WaitForMultipleObjects)
     *const __imp_WaitForMultipleObjects;
 
+// linux sends the size limit signal as if the process did kill()
 static inline void RaiseSignal(int sig) {
   if (_weaken(__sig_raise)) {
+    __sig_queue_value(sig, (union sigval){0}, SI_USER, getpid(), getuid());
     _weaken(__sig_raise)(sig, SI_KERNEL);
   } else {
     TerminateThisProcess(sig);
@@ -67,18 +73,21 @@ static inline void RaiseSignal(int sig) {
 /**
  * Returns true if `f` is a file handle opened for synchronous i/o.
  *
- * Handles cosmo opens are overlapped, and win32 keeps no file pointer
- * for those, so cosmo keeps its own. A synchronous handle, one a shell
- * redirected output to for instance, does have one, which every holder
- * of the handle moves: a host library or child process writing to the
- * same file. Using it, rather than cosmo's, keeps our writes from
- * landing on top of theirs.
+ * Cosmo keeps its own file pointer for the files it opens, overlapped
+ * or not, and passes it with each read and write. A synchronous handle
+ * that came from elsewhere, one a shell redirected output to for
+ * instance, has win32's, which every holder of the handle moves: a host
+ * library or child process writing to the same file. Using it, rather
+ * than cosmo's, keeps our writes from landing on top of theirs. A file
+ * cosmo opened says so on its cursor, which execve() carries along.
  */
 textwindows bool __nt_syncio(struct Fd *f) {
   if (!f->syncio) {
     uint32_t mode = 0;
     struct NtIoStatusBlock io;
-    if (!NtQueryInformationFile(f->handle, &io, &mode, sizeof(mode),
+    if (f->cursor && f->cursor->shared->cursorio) {
+      f->syncio = 2;
+    } else if (!NtQueryInformationFile(f->handle, &io, &mode, sizeof(mode),
                                 kNtFileModeInformation) &&
         (mode & 0x30)) {  // FILE_SYNCHRONOUS_IO_ALERT or _NONALERT
       f->syncio = 1;
@@ -108,7 +117,70 @@ sys_readwrite_nt(int fd, void *data, size_t size, ssize_t offset,
  * Same as sys_readwrite_nt(), but `dontwait` makes this one call
  * non-blocking whatever O_NONBLOCK says, like MSG_DONTWAIT.
  */
+// pipe handles whose close() came while a read or write of theirs was
+// under way. closing then would end the operation, where linux lets it
+// finish on the file the operation holds, so the operation's thread
+// closes the handle once it's done
+#define kDeferredMax 16
+static atomic_long g_deferred[kDeferredMax];
+
+textwindows bool __defer_close_nt(int64_t handle) {
+  for (int i = 0; i < kDeferredMax; ++i) {
+    long want = 0;
+    if (atomic_compare_exchange_strong_explicit(&g_deferred[i], &want, handle,
+                                                memory_order_acq_rel,
+                                                memory_order_relaxed))
+      return true;
+  }
+  return false;
+}
+
+textwindows static void __finish_deferred_close(int64_t handle) {
+  for (int i = 0; i < kDeferredMax; ++i) {
+    long want = handle;
+    if (atomic_compare_exchange_strong_explicit(&g_deferred[i], &want, 0,
+                                                memory_order_acq_rel,
+                                                memory_order_relaxed)) {
+      CloseHandle(handle);
+      return;
+    }
+  }
+}
+
+static ssize_t sys_readwrite_nt_io(int fd, void *data, size_t size,
+                                   ssize_t offset, int64_t handle,
+                                   sigset_t waitmask,
+                                   bool32 ReadOrWriteFile(int64_t, void *,
+                                                          uint32_t, uint32_t *,
+                                                          struct NtOverlapped *),
+                                   bool dontwait);
+
 textwindows ssize_t sys_readwrite_nt_dontwait(
+    int fd, void *data, size_t size, ssize_t offset, int64_t handle,
+    sigset_t waitmask,
+    bool32 ReadOrWriteFile(int64_t, void *, uint32_t, uint32_t *,
+                           struct NtOverlapped *),
+    bool dontwait) {
+  struct Fd *f = __get_pib()->fds.p + fd;
+  bool pipe = f->kind == kFdFile && handle == f->handle &&
+              (f->disk == 2 ||
+               (!f->disk && GetFileType(handle) == kNtFileTypePipe));
+  if (pipe)
+    atomic_fetch_add_explicit(&f->inflight, 1, memory_order_acq_rel);
+  ssize_t rc = sys_readwrite_nt_io(fd, data, size, offset, handle, waitmask,
+                                   ReadOrWriteFile, dontwait);
+  if (pipe) {
+    if (f->handle == handle)
+      atomic_fetch_sub_explicit(&f->inflight, 1, memory_order_acq_rel);
+    else
+      __finish_deferred_close(handle);
+    if (rc > 0 && ReadOrWriteFile == ReadFile)
+      __pipe_room_freed_nt();
+  }
+  return rc;
+}
+
+static textwindows ssize_t sys_readwrite_nt_io(
     int fd, void *data, size_t size, ssize_t offset, int64_t handle,
     sigset_t waitmask,
     bool32 ReadOrWriteFile(int64_t, void *, uint32_t, uint32_t *,
@@ -132,6 +204,10 @@ textwindows ssize_t sys_readwrite_nt_dontwait(
       isdisk = f->disk == 1;
     }
   }
+  // a zero byte read of a pipe would sit there until a byte arrives,
+  // where linux answers at once
+  if (!size && !isdisk)
+    return 0;
   bool appending = isdisk && ReadOrWriteFile == (void *)WriteFile &&
                    (f->flags & O_APPEND) && f->cursor;
   bool pwriting = offset != -1;
@@ -142,6 +218,7 @@ textwindows ssize_t sys_readwrite_nt_dontwait(
   // determine if we need to lock file descriptor
   bool locked = isdisk && !pwriting && f->cursor;
   bool syncio = isdisk && __nt_syncio(f);
+  intptr_t tried = 0;
 
   for (;;) {
     int got_sig = 0;
@@ -163,9 +240,11 @@ textwindows ssize_t sys_readwrite_nt_dontwait(
     //  between changing the file offset and the write operation."
     //                             ──Quoth POSIX.1-2024
     if (appending && !pwriting) {
-      struct NtByHandleFileInformation wst;
-      if (GetFileInformationByHandle(f->handle, &wst))
-        offset = (wst.nFileSizeHigh + 0ull) << 32 | wst.nFileSizeLow;
+      struct NtFileStandardInformation fsi;
+      struct NtIoStatusBlock iosb;
+      if (!NtQueryInformationFile(f->handle, &iosb, &fsi, sizeof(fsi),
+                                  kNtFileStandardInformation))
+        offset = fsi.EndOfFile;
     }
 
     // when a file is opened in overlapped mode win32 requires that we
@@ -189,14 +268,19 @@ textwindows ssize_t sys_readwrite_nt_dontwait(
       }
     }
 
-    // check file size limit
-    if (isdisk && ReadOrWriteFile == (void *)WriteFile &&
-        offset + size > ~__get_pib()->rlimit[RLIMIT_FSIZE].rlim_cur) {
-      if (locked)
-        __cursor_unlock(f->cursor);
-      CloseEventTls(event);
-      RaiseSignal(SIGXFSZ);
-      return efbig();
+    // check file size limit: a write across it is cut short, one
+    // starting at or past it is refused
+    if (isdisk && ReadOrWriteFile == (void *)WriteFile) {
+      uint64_t limit = ~__get_pib()->rlimit[RLIMIT_FSIZE].rlim_cur;
+      if ((uint64_t)offset >= limit) {
+        if (locked)
+          __cursor_unlock(f->cursor);
+        CloseEventTls(event);
+        RaiseSignal(SIGXFSZ);
+        return efbig();
+      }
+      if (offset + size > limit)
+        size = limit - offset;
     }
 
     // initiate asynchronous i/o operation with win32
@@ -256,6 +340,24 @@ textwindows ssize_t sys_readwrite_nt_dontwait(
     // check if i/o completed
     // this could forseeably happen even if CancelIoEx was called
     if (ok) {
+      // a write that had to wait for room in a pipe is completed by the
+      // reader going away, its bytes thrown out with the buffer, which
+      // linux reports as a broken pipe
+      if (waited && !isdisk && ReadOrWriteFile == (void *)WriteFile &&
+          GetFileType(handle) == kNtFileTypePipe) {
+        struct NtIoStatusBlock iosb;
+        struct NtFilePipeLocalInformation pi;
+        if (!NtQueryInformationFile(handle, &iosb, &pi, sizeof(pi),
+                                    kNtFilePipeLocalInformation) &&
+            pi.NamedPipeState == 4 /* FILE_PIPE_CLOSING_STATE */) {
+          if (locked)
+            __cursor_unlock(f->cursor);
+          if (got_sig)
+            _weaken(__sig_relay)(got_sig, SI_KERNEL, waitmask);
+          SetLastError(kNtErrorNoData);
+          return -2;
+        }
+      }
       // "The pwrite() function shall be equivalent to write(), except
       //  that it writes into a given position and does not change the
       //  file offset (regardless of whether O_APPEND is set). The first
@@ -283,6 +385,32 @@ textwindows ssize_t sys_readwrite_nt_dontwait(
       if (got_sig)
         _weaken(__sig_relay)(got_sig, SI_KERNEL, waitmask);
       continue;
+    }
+
+    // a buffer that goes bad partway: what's before the bad page moves,
+    // the way linux stops at the fault, and only an empty prefix faults
+    if (io_error == kNtErrorNoaccess ||
+        io_error == kNtErrorInvalidUserBuffer) {
+      size_t ok = __nt_accessible_range(
+          data, size, ReadOrWriteFile != (void *)WriteFile);
+      if (ok && ok < size) {
+        size = ok;
+        if (got_sig)
+          _weaken(__sig_relay)(got_sig, SI_KERNEL, waitmask);
+        continue;
+      }
+    }
+
+    // a byte this process locked through another descriptor of the
+    // file is read and written through that descriptor's handle
+    if (io_error == kNtErrorLockViolation && isdisk && _weaken(__flocks_owner)) {
+      intptr_t owner = _weaken(__flocks_owner)(f, handle, offset, size);
+      if (owner && owner != tried) {
+        tried = handle = owner;
+        if (got_sig)
+          _weaken(__sig_relay)(got_sig, SI_KERNEL, waitmask);
+        continue;
+      }
     }
 
     // check if i/o failed

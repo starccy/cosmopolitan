@@ -56,7 +56,10 @@ textwindows int GetNtOpenFlags(int flags, int mode, uint32_t *out_perm,
       }
       break;
     default:
-      return einval();
+      // linux's O_WRONLY|O_RDWR, which wants both permissions and then
+      // neither reads nor writes, see read-nt.c
+      perm = kNtFileGenericRead | kNtFileGenericWrite;
+      break;
   }
 
   attr = 0;
@@ -131,12 +134,8 @@ textwindows int GetNtOpenFlags(int flags, int mode, uint32_t *out_perm,
   // flags for slowing down performance
   if (flags & O_DSYNC)
     attr |= kNtFileFlagWriteThrough;
-  if (flags & O_DIRECT) {
-    if (flags & O_APPEND)
-      return einval();
-    attr |= kNtFileFlagNoBuffering;
-    perm &= ~kNtFileAppendData;  // ∈ kNtFileGenericWrite
-  }
+  // O_DIRECT is taken as a hint: FILE_FLAG_NO_BUFFERING would reject
+  // append handles and every unaligned transfer
 
   // TODO(jart): Should we *always* open with write permission if the
   //             kernel will give it to us? We'd then deny write access

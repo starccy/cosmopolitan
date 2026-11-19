@@ -16,6 +16,7 @@
 #include "libc/assert.h"
 #include "libc/atomic.h"
 #include "libc/calls/calls.h"
+#include "libc/calls/flocks.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/sig.internal.h"
 #include "libc/calls/struct/flock.h"
@@ -26,7 +27,14 @@
 #include "libc/intrin/atomic.h"
 #include "libc/intrin/dll.h"
 #include "libc/intrin/weaken.h"
+#include "libc/nt/nt/file.h"
+#include "libc/nt/enum/accessmask.h"
+#include "libc/nt/enum/fileflagandattributes.h"
+#include "libc/nt/enum/fileinformationclass.h"
 #include "libc/nt/enum/filelockflags.h"
+#include "libc/nt/enum/filesharemode.h"
+#include "libc/nt/ntdll.h"
+#include "libc/nt/struct/iostatusblock.h"
 #include "libc/nt/errors.h"
 #include "libc/nt/events.h"
 #include "libc/nt/files.h"
@@ -80,20 +88,8 @@
 
 #define PROTECTED_BYTES 0x7fffffff00000000
 
-#define FILELOCK_CONTAINER(e) DLL_CONTAINER(struct FileLock, elem, e)
-
 __msabi extern typeof(WaitForMultipleObjects)
     *const __imp_WaitForMultipleObjects;
-
-struct FileLock {
-  struct Dll elem;
-  intptr_t handle;
-  int64_t dev;
-  int64_t ino;
-  int64_t off;
-  int64_t len;
-  int type;
-};
 
 struct FileLocks {
   pthread_mutex_t mu;
@@ -205,14 +201,55 @@ textwindows void __flocks_close(struct Fd *f) {
     for (e = dll_first(__flocks.list); e; e = e2) {
       e2 = dll_next(__flocks.list, e);
       struct FileLock *fl = FILELOCK_CONTAINER(e);
-      if (fl->dev == dev && fl->ino == ino) {
-        __flocks_remove(fl);
-        __flocks_unlockfile(fl->handle, fl->off, fl->len);
-        __flocks_freelock(fl);
+      if (fl->dev != dev || fl->ino != ino)
+        continue;
+      if (fl->ofd) {
+        if (fl->handle == f->handle) {
+          __flocks_remove(fl);
+          __flocks_freelock(fl);
+        }
+        continue;
       }
+      __flocks_remove(fl);
+      __flocks_unlockfile(fl->handle, fl->off, fl->len);
+      __flocks_freelock(fl);
     }
+    __flocks_publish(dev, ino, __flocks.list);
     __flocks_unlock();
   }
+}
+
+// the handle this process locked a byte of [off, off+len) through, when
+// that isn't hand. nt enforces a lock on every other handle, even in
+// the process holding it, and linux lets a process read and write what
+// it locked through any of its descriptors, so i/o that hits one of
+// our own locks is redone through the handle that took it
+textwindows intptr_t __flocks_owner(struct Fd *f, intptr_t hand, int64_t off,
+                                    int64_t len) {
+  if (!atomic_load(&__flocks.used))
+    return 0;
+  int64_t dev = f->dev;
+  int64_t ino = f->ino;
+  if (!dev || !ino) {
+    struct NtByHandleFileInformation wst;
+    if (!GetFileInformationByHandle(f->handle, &wst))
+      return 0;
+    f->dev = dev = wst.dwVolumeSerialNumber;
+    f->ino = ino = (wst.nFileIndexHigh + 0ull) << 32 | wst.nFileIndexLow;
+  }
+  intptr_t res = 0;
+  __flocks_lock();
+  for (struct Dll *e = dll_first(__flocks.list); e;
+       e = dll_next(__flocks.list, e)) {
+    struct FileLock *fl = FILELOCK_CONTAINER(e);
+    if (fl->dev == dev && fl->ino == ino && fl->handle != hand &&
+        __flocks_overlaps(fl, off, len)) {
+      res = fl->handle;
+      break;
+    }
+  }
+  __flocks_unlock();
+  return res;
 }
 
 textwindows static bool32 __flocks_lockfileu(intptr_t hand, uint32_t flags,
@@ -230,9 +267,53 @@ textwindows static bool32 __flocks_lockfileu(intptr_t hand, uint32_t flags,
   return ok;
 }
 
-textwindows static int __flocks_lockfile(int64_t hand, uint32_t flags,
-                                         int64_t off, int64_t len,
-                                         sigset_t waitmask) {
+// a synchronous handle can't wait for a lock: the wait would sit in the
+// kernel where no signal reaches it, holding up every other operation
+// on the handle. the lock is tried without waiting, and when it's taken
+// the wait happens on an overlapped handle to the same file, which
+// lets go of the range as soon as it gets it, then the try repeats
+textwindows static int __flocks_lockfile_sync(int64_t hand, uint32_t flags,
+                                              int64_t off, int64_t len,
+                                              sigset_t waitmask) {
+  for (;;) {
+    if (__flocks_lockfileu(hand, flags | kNtLockfileFailImmediately, off, len))
+      return 0;
+    uint32_t err = GetLastError();
+    if (err != kNtErrorLockViolation && err != kNtErrorIoPending)
+      return __winerr();
+    uint32_t share =
+        kNtFileShareRead | kNtFileShareWrite | kNtFileShareDelete;
+    int64_t twin = ReOpenFile(hand, kNtFileGenericRead, share,
+                              kNtFileFlagOverlapped);
+    if (twin == -1)
+      twin = ReOpenFile(hand, kNtFileGenericWrite, share,
+                        kNtFileFlagOverlapped);
+    int rc;
+    if (twin != -1) {
+      rc = __flocks_lockfile(twin, flags, off, len, waitmask);
+      CloseHandle(twin);
+    } else {
+      // a file that can't be opened again, one unlinked since, waits
+      // where it is
+      return __flocks_lockfileu(hand, flags, off, len) ? 0 : __winerr();
+    }
+    if (rc == -1)
+      return -1;
+  }
+}
+
+textwindows static bool __flocks_issync(int64_t hand) {
+  uint32_t mode = 0;
+  struct NtIoStatusBlock io;
+  return !NtQueryInformationFile(hand, &io, &mode, sizeof(mode),
+                                 kNtFileModeInformation) &&
+         (mode & 0x30);
+}
+
+textwindows int __flocks_lockfile(int64_t hand, uint32_t flags, int64_t off,
+                                  int64_t len, sigset_t waitmask) {
+  if (!(flags & kNtLockfileFailImmediately) && __flocks_issync(hand))
+    return __flocks_lockfile_sync(hand, flags, off, len, waitmask);
   for (;;) {
     int got_sig = 0;
     uint32_t other_error = 0;
@@ -341,7 +422,7 @@ textwindows static int __flocks_getlk(struct Fd *f, struct flock *l, int type,
   for (struct Dll *e = dll_first(__flocks.list); e;
        e = dll_next(__flocks.list, e)) {
     struct FileLock *fl = FILELOCK_CONTAINER(e);
-    if (fl->dev != dev || fl->ino != ino)
+    if (fl->dev != dev || fl->ino != ino || fl->ofd)
       continue;
     // here's a lazy solution. if there's a lock owned by this process
     // which envelops the requested region then we're pretty darn sure
@@ -366,6 +447,9 @@ textwindows static int __flocks_getlk(struct Fd *f, struct flock *l, int type,
       unassert(GetLastError() == kNtErrorLockViolation);
       l->l_type = F_WRLCK;
       l->l_pid = -1;
+      __flocks_lock();
+      __flocks_holder(dev, ino, off, len, type, l);
+      __flocks_unlock();
     }
   } else {
     // test if we can set a write lock
@@ -385,6 +469,9 @@ textwindows static int __flocks_getlk(struct Fd *f, struct flock *l, int type,
         l->l_type = F_WRLCK;
         l->l_pid = -1;
       }
+      __flocks_lock();
+      __flocks_holder(dev, ino, off, len, type, l);
+      __flocks_unlock();
     }
   }
   return 0;
@@ -406,6 +493,7 @@ textwindows static int __flocks_setlk(struct Fd *f, struct flock *l, int cmd,
       struct FileLock *fl = FILELOCK_CONTAINER(e);
       if (fl->dev == dev &&    //
           fl->ino == ino &&    //
+          !fl->ofd &&          //
           fl->type == type &&  //
           fl->off <= off &&    //
           fl->off + fl->len >= off + len) {
@@ -427,7 +515,7 @@ textwindows static int __flocks_setlk(struct Fd *f, struct flock *l, int cmd,
   for (e = dll_first(__flocks.list); e; e = e2) {
     e2 = dll_next(__flocks.list, e);
     struct FileLock *fl = FILELOCK_CONTAINER(e);
-    if (fl->dev != dev || fl->ino != ino)
+    if (fl->dev != dev || fl->ino != ino || fl->ofd)
       continue;
     if (!__flocks_overlaps(fl, off, len))
       continue;
@@ -537,6 +625,122 @@ textwindows static int __flocks_setlk(struct Fd *f, struct flock *l, int cmd,
   return -1;
 }
 
+// Open file description locks are what LockFileEx() gives by itself:
+// held by the file object, so a duplicated handle shares them and the
+// other descriptors of the process don't, released when the last handle
+// goes. So they bypass the table above. What NT lacks is the merging
+// and splitting of ranges: a request over bytes this handle already
+// holds is refused (linux converts), and an unlock has to name a range
+// as it was locked (linux takes any). An unlock NT knows nothing of is
+// no error, as on linux.
+// what the open file description behind `hand` holds in [off, off+len)
+// is forgotten, then noted again as `type` unless that's F_UNLCK
+textwindows static void __flocks_ofd_note(int64_t hand, int64_t dev,
+                                          int64_t ino, int64_t off,
+                                          int64_t len, int type) {
+  struct Dll *e, *e2;
+  __flocks_lock();
+  for (e = dll_first(__flocks.list); e; e = e2) {
+    e2 = dll_next(__flocks.list, e);
+    struct FileLock *fl = FILELOCK_CONTAINER(e);
+    if (fl->ofd && fl->handle == hand && __flocks_overlaps(fl, off, len)) {
+      __flocks_remove(fl);
+      __flocks_freelock(fl);
+    }
+  }
+  struct FileLock *fl;
+  if (type != F_UNLCK && (fl = __flocks_newlock())) {
+    fl->handle = hand;
+    fl->dev = dev;
+    fl->ino = ino;
+    fl->off = off;
+    fl->len = len;
+    fl->type = type;
+    fl->ofd = true;
+    struct Dll *list = 0;
+    dll_make_first(&list, &fl->elem);
+    __flocks_add(list);
+  }
+  __flocks_unlock();
+}
+
+textwindows static bool __flocks_ofd_own(int64_t hand, int64_t off,
+                                         int64_t len) {
+  bool own = false;
+  if (!atomic_load(&__flocks.used))
+    return false;
+  __flocks_lock();
+  for (struct Dll *e = dll_first(__flocks.list); e;
+       e = dll_next(__flocks.list, e)) {
+    struct FileLock *fl = FILELOCK_CONTAINER(e);
+    if (fl->ofd && fl->handle == hand && fl->off <= off &&
+        fl->off + fl->len >= off + len) {
+      own = true;
+      break;
+    }
+  }
+  __flocks_unlock();
+  return own;
+}
+
+textwindows static int __flocks_ofd(struct Fd *f, struct flock *l, int cmd,
+                                    int type, int64_t off, int64_t len,
+                                    int64_t dev, int64_t ino,
+                                    sigset_t waitmask) {
+  int64_t hand = f->handle;
+  if (cmd == F_OFD_GETLK) {
+    uint32_t flags = kNtLockfileFailImmediately |
+                     (type == F_WRLCK ? kNtLockfileExclusiveLock : 0);
+    if (__flocks_ofd_own(hand, off, len)) {
+      l->l_type = F_UNLCK;
+    } else if (__flocks_lockfileu(hand, flags, off, len)) {
+      __flocks_unlockfile(hand, off, len);
+      l->l_type = F_UNLCK;
+    } else {
+      // held by some other file object; a shared probe going through
+      // says the holder's is shared too. NT won't say whose it is, and
+      // one of this very handle looks like another's
+      l->l_type = F_WRLCK;
+      if (__flocks_lockfileu(hand, kNtLockfileFailImmediately, off, len)) {
+        __flocks_unlockfile(hand, off, len);
+        l->l_type = F_RDLCK;
+      }
+      l->l_whence = SEEK_SET;
+      l->l_start = off;
+      l->l_len = len;
+      l->l_pid = -1;
+    }
+    return 0;
+  }
+  if (type == F_UNLCK) {
+    intptr_t event = CreateEventTls();
+    struct NtOverlapped overlap = {.hEvent = event, .Pointer = off};
+    bool32 ok = UnlockFileEx(hand, 0, len, len >> 32, &overlap);
+    uint32_t err = ok ? 0 : GetLastError();
+    CloseEventTls(event);
+    if (!ok && err != kNtErrorNotLocked)
+      return __winerr();
+    __flocks_ofd_note(hand, dev, ino, off, len, F_UNLCK);
+    return 0;
+  }
+  uint32_t flags = type == F_WRLCK ? kNtLockfileExclusiveLock : 0;
+  if (cmd == F_OFD_SETLK) {
+    if (__flocks_lockfileu(hand, flags | kNtLockfileFailImmediately, off,
+                           len)) {
+      __flocks_ofd_note(hand, dev, ino, off, len, type);
+      return 0;
+    }
+    uint32_t err = GetLastError();
+    if (err == kNtErrorLockViolation || err == kNtErrorIoPending)
+      return eagain();
+    return __winerr();
+  }
+  int rc = __flocks_lockfile(hand, flags, off, len, waitmask);
+  if (rc != -1)
+    __flocks_ofd_note(hand, dev, ino, off, len, type);
+  return rc;
+}
+
 textwindows int __flocks_fcntl(struct Fd *f, int fd, int cmd, uintptr_t arg,
                                sigset_t waitmask) {
 
@@ -546,12 +750,13 @@ textwindows int __flocks_fcntl(struct Fd *f, int fd, int cmd, uintptr_t arg,
   int type = l->l_type;
 
   // validate args
-  if (cmd == F_GETLK) {
+  bool ofd = cmd == F_OFD_GETLK || cmd == F_OFD_SETLK || cmd == F_OFD_SETLKW;
+  if (cmd == F_GETLK || cmd == F_OFD_GETLK) {
     if (type != F_WRLCK &&  //
         type != F_RDLCK)
       return einval();
-  } else if (cmd == F_SETLK ||  //
-             cmd == F_SETLKW) {
+  } else if (cmd == F_SETLK || cmd == F_SETLKW ||  //
+             cmd == F_OFD_SETLK || cmd == F_OFD_SETLKW) {
     if (type != F_WRLCK &&  //
         type != F_RDLCK &&  //
         type != F_UNLCK)
@@ -559,6 +764,8 @@ textwindows int __flocks_fcntl(struct Fd *f, int fd, int cmd, uintptr_t arg,
   } else {
     return einval();
   }
+  if (ofd && l->l_pid)
+    return einval();
 
   // get unique id
   int64_t dev = f->dev;
@@ -581,8 +788,12 @@ textwindows int __flocks_fcntl(struct Fd *f, int fd, int cmd, uintptr_t arg,
       bot = 0;
       break;
     case SEEK_CUR:
-      bot = f->cursor->shared->pointer;
-      break;
+      if (f->cursor) {
+        bot = f->cursor->shared->pointer;
+        break;
+      }
+      // an append-only file has no cursor and sits at its end
+      // fallthrough
     case SEEK_END:
       if (!gotfileinfo)
         if (!GetFileInformationByHandle(f->handle, &fi))
@@ -595,20 +806,35 @@ textwindows int __flocks_fcntl(struct Fd *f, int fd, int cmd, uintptr_t arg,
   if (ckd_add(&off, off, bot) || off < 0)
     return einval();
 
-  // compute len
-  if (!len)
-    len = PROTECTED_BYTES - off;
-  int64_t end;
-  if (len < 0 || ckd_add(&end, off, len))
+  // compute len. the last byte is what linux checks against overflow,
+  // so a lock on the last addressable byte, l_start INT64_MAX and
+  // l_len 1, is fine
+  // l_len 0 reaches the last byte (inclusive, for the ofd locks: the
+  // length then exceeds INT64_MAX by one, which LockFileEx takes)
+  int64_t limit = ofd ? INT64_MAX : PROTECTED_BYTES;
+  int64_t last;
+  if (!len) {
+    last = limit - (ofd ? 0 : 1);
+    len = last - off + 1;
+  } else if (len < 0 || ckd_add(&last, off, len - 1)) {
     return einval();
+  }
+  int64_t end = last == INT64_MAX ? INT64_MAX : last + 1;
 
-  // prevent user from locking bytes reserved for libc
-  // just in case we ever decide to do transactions again
-  if (end > PROTECTED_BYTES)
+  // prevent user from locking bytes reserved by cosmo's flock(), just
+  // in case we ever decide to do transactions again. the open file
+  // description locks go straight to NT, whose range is all 64 bits
+  if (!ofd && end > PROTECTED_BYTES)
     return einval();
 
   // perform operation
+  if (ofd)
+    return __flocks_ofd(f, l, cmd, type, off, len, dev, ino, waitmask);
   if (cmd == F_GETLK)
     return __flocks_getlk(f, l, type, off, len, dev, ino);
-  return __flocks_setlk(f, l, cmd, type, off, len, dev, ino, fd, waitmask);
+  int rc = __flocks_setlk(f, l, cmd, type, off, len, dev, ino, fd, waitmask);
+  __flocks_lock();
+  __flocks_publish(dev, ino, __flocks.list);
+  __flocks_unlock();
+  return rc;
 }

@@ -24,6 +24,7 @@
 #include "libc/calls/struct/filter.internal.h"
 #include "libc/calls/struct/seccomp.internal.h"
 #include "libc/calls/struct/sigaction.h"
+#include "libc/calls/struct/sigaction.internal.h"
 #include "libc/calls/syscall_support-sysv.internal.h"
 #include "libc/calls/ucontext.h"
 #include "libc/intrin/bsr.h"
@@ -1119,8 +1120,9 @@ __privileged static void Log(const char *s, ...) {
   va_end(va);
 }
 
-__privileged static int SigAction(int sig, struct sigaction *act,
-                                  struct sigaction *old) {
+// these take the kernel's layout, which isn't struct sigaction's
+__privileged static int SigAction(int sig, struct sigaction_linux *act,
+                                  struct sigaction_linux *old) {
   act->sa_flags |= Sa_Restorer;
   act->sa_restorer = &__restore_rt;
 #ifdef __x86_64__
@@ -1170,7 +1172,7 @@ __privileged static int SigProcMask(int how, int64_t set, int64_t *old) {
 }
 
 __privileged static void KillThisProcess(void) {
-  SigAction(Sigabrt, &(struct sigaction){0}, 0);
+  SigAction(Sigabrt, &(struct sigaction_linux){0}, 0);
   SigProcMask(Sig_Setmask, -1, 0);
 #ifdef __x86_64__
   int res;
@@ -1210,7 +1212,7 @@ __privileged static void KillThisProcess(void) {
 }
 
 __privileged static void KillThisThread(void) {
-  SigAction(Sigabrt, &(struct sigaction){0}, 0);
+  SigAction(Sigabrt, &(struct sigaction_linux){0}, 0);
   SigProcMask(Sig_Setmask, -1, 0);
 #ifdef __x86_64__
   int res;
@@ -1303,8 +1305,8 @@ __privileged static void OnSigSys(int sig, siginfo_t *si, void *vctx) {
 }
 
 __privileged static void MonitorSigSys(void) {
-  struct sigaction sa = {
-      .sa_sigaction = OnSigSys,
+  struct sigaction_linux sa = {
+      .sa_handler = OnSigSys,
       .sa_flags = Sa_Siginfo | Sa_Restart,
   };
   // we block changing sigsys once pledge is installed

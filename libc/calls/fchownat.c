@@ -24,9 +24,15 @@
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/strace.h"
 #include "libc/intrin/weaken.h"
+#include "libc/procfs/procfs.internal.h"
+#include "libc/calls/struct/stat.h"
+#include "libc/str/str.h"
 #include "libc/runtime/zipos.internal.h"
 #include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/sysv/consts/at.h"
+#include "libc/calls/internal.h"
+#include "libc/sysv/consts/in.h"
 
 /**
  * Changes owner and/or group of path.
@@ -45,6 +51,7 @@
 int fchownat(int dirfd, const char *path, uint32_t uid, uint32_t gid,
              int flags) {
   int rc, hflags;
+  struct stat pst;
   if (kisdangerous(path)) {
     rc = efault();
   } else if ((hflags = __at2host(flags)) == -1) {
@@ -52,10 +59,33 @@ int fchownat(int dirfd, const char *path, uint32_t uid, uint32_t gid,
   } else if (_weaken(__zipos_notat) &&
              (rc = __zipos_notat(dirfd, path)) == -1) {
     rc = erofs();
+  } else if (_weaken(__procfs_stat) && !strncmp(path, "/proc", 5) &&
+             (!path[5] || path[5] == '/') &&
+             (rc = _weaken(__procfs_stat)(AT_FDCWD, path, &pst, 0)) != -2) {
+    // the tree's entries are the kernel's, not the caller's to change
+    char target[PATH_MAX];
+    if (rc) {
+    } else if (!(flags & AT_SYMLINK_NOFOLLOW) &&
+               _weaken(__procfs_target)(path, target, sizeof(target))) {
+      rc = fchownat(AT_FDCWD, target, uid, gid, flags);
+    } else if (!(_weaken(__procfs_owner)(path) == 2 &&
+                 (uid == -1u || uid == getuid()) &&
+                 (gid == -1u || gid == getgid()))) {
+      rc = eperm();
+    }
   } else if (IsWindows()) {
     rc = sys_fchownat_nt(dirfd, path, uid, gid, flags);
+    if (!rc && __inotify_watching && _weaken(__ino_path))
+      _weaken(__ino_path)(dirfd, path, IN_ATTRIB,
+                          !!(flags & AT_SYMLINK_NOFOLLOW));
+  } else if (IsXnu() && (flags & AT_EMPTY_PATH) && path && !*path) {
+    // xnu has no AT_EMPTY_PATH: the descriptor itself, O_PATH included
+    rc = sys_fchown(dirfd, uid, gid);
   } else {
     rc = sys_fchownat(__dirfd2host(dirfd), path, uid, gid, hflags);
+    if (!rc && __inotify_watching && _weaken(__ino_path))
+      _weaken(__ino_path)(dirfd, path, IN_ATTRIB,
+                          !!(flags & AT_SYMLINK_NOFOLLOW));
   }
   STRACE("fchownat(%s, %#s, %d, %d, %#b) → %d% m", DescribeDirfd(dirfd), path,
          uid, gid, flags, rc);

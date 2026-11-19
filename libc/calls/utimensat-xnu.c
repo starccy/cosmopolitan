@@ -1,36 +1,29 @@
-/*-*- mode:c;indent-tabs-mode:nil;c-basic-offset:2;tab-width:8;coding:utf-8 -*-│
-│ vi: set et ft=c ts=2 sts=2 sw=2 fenc=utf-8                               :vi │
-╞══════════════════════════════════════════════════════════════════════════════╡
-│ Copyright 2026 Justine Alexandra Roberts Tunney                              │
-│                                                                              │
-│ Permission to use, copy, modify, and/or distribute this software for         │
-│ any purpose with or without fee is hereby granted, provided that the         │
-│ above copyright notice and this permission notice appear in all copies.      │
-│                                                                              │
-│ THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL                │
-│ WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED                │
-│ WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE             │
-│ AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL         │
-│ DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR        │
-│ PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER               │
-│ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
-│ PERFORMANCE OF THIS SOFTWARE.                                                │
-╚─────────────────────────────────────────────────────────────────────────────*/
+#include "libc/calls/calls.h"
+#include "libc/calls/internal.h"
 #include "libc/calls/struct/stat.h"
-#include "libc/calls/struct/stat.internal.h"
 #include "libc/calls/struct/timespec.h"
 #include "libc/calls/struct/timespec.internal.h"
-#include "libc/cosmotime.h"
+#include "libc/calls/struct/timeval.h"
+#include "libc/calls/struct/timeval.internal.h"
+#include "libc/calls/syscall-sysv.internal.h"
+#include "libc/calls/syscall_support-sysv.internal.h"
+#include "libc/errno.h"
+#include "libc/str/str.h"
 #include "libc/sysv/consts/at.h"
+#include "libc/sysv/consts/clock.h"
+#include "libc/sysv/consts/host.internal.h"
+#include "libc/sysv/consts/s.h"
 #include "libc/sysv/consts/utime.h"
 #include "libc/sysv/errfuns.h"
 
-#define FSOPT_NOFOLLOW     1
 #define ATTR_BIT_MAP_COUNT 5
-#define ATTR_CMN_MODTIME   0x0400
-#define ATTR_CMN_ACCTIME   0x1000
+#define ATTR_CMN_MODTIME   0x00000400
+#define ATTR_CMN_ACCTIME   0x00001000
+#define FSOPT_NOFOLLOW     0x00000001
+#define F_GETPATH_XNU      50
+#define MAXPATHLEN_XNU     1024
 
-struct attrlist {
+struct attrlist_xnu {
   uint16_t bitmapcount;
   uint16_t reserved;
   uint32_t commonattr;
@@ -40,72 +33,120 @@ struct attrlist {
   uint32_t forkattr;
 };
 
-int sys_setattrlist(const char *, const struct attrlist *, const void *, size_t,
-                    uint64_t);
-int sys_fsetattrlist(int, const struct attrlist *, const void *, size_t,
-                     uint64_t);
-int sys_setattrlistat(int, const char *, const struct attrlist *, const void *,
-                      size_t, uint64_t);
+int sys_setattrlistat(int, const char *, struct attrlist_xnu *, void *, size_t,
+                      uint32_t);
+int sys_fsetattrlist(int, struct attrlist_xnu *, void *, size_t, uint32_t);
 
-/**
- * Polyfills utimensat() and futimens() on XNU.
- *
- * Darwin doesn't have system calls for these. Apple's libc implements
- * them using setattrlist(), which unlike utimes() is able to support
- * nanoseconds, symlinks, and omission of individual timestamps.
- */
+// the times to set: UTIME_NOW is now, UTIME_OMIT what the file has
+static int utimens_times_xnu(const struct timespec ts[2],
+                             const struct stat *st, struct timespec out[2]) {
+  struct timespec now;
+  if (!ts || ts[0].tv_nsec == UTIME_NOW || ts[1].tv_nsec == UTIME_NOW)
+    clock_gettime(CLOCK_REALTIME, &now);
+  for (int i = 0; i < 2; ++i) {
+    if (!ts || ts[i].tv_nsec == UTIME_NOW)
+      out[i] = now;
+    else if (ts[i].tv_nsec == UTIME_OMIT)
+      out[i] = i ? st->st_mtim : st->st_atim;
+    else if (ts[i].tv_nsec < 0 || ts[i].tv_nsec >= 1000000000)
+      return einval();
+    else
+      out[i] = ts[i];
+  }
+  return 0;
+}
+
+static bool utimens_omits(const struct timespec ts[2]) {
+  return ts && (ts[0].tv_nsec == UTIME_OMIT || ts[1].tv_nsec == UTIME_OMIT);
+}
+
+static bool utimens_nanos(const struct timespec t[2]) {
+  return t[0].tv_nsec % 1000 || t[1].tv_nsec % 1000;
+}
+
+// the setattrlist() values go in bit order, mtime first
+static void utimens_attrs_xnu(const struct timespec t[2],
+                              struct attrlist_xnu *al, struct timespec buf[2]) {
+  al->bitmapcount = ATTR_BIT_MAP_COUNT;
+  al->commonattr = ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME;
+  buf[0] = t[1];
+  buf[1] = t[0];
+}
+
+// futimens() on xnu: futimes() moves the ctime along, as linux does,
+// and rounds to microseconds; fsetattrlist() takes the nanoseconds but
+// leaves the ctime alone, so it goes second and only when it's needed
+static int sys_futimens_xnu(int fd, const struct timespec ts[2]) {
+  struct stat st = {0};
+  struct timespec t[2], buf[2];
+  struct attrlist_xnu al = {0};
+  if (ts && ts[0].tv_nsec == UTIME_OMIT && ts[1].tv_nsec == UTIME_OMIT)
+    return 0;
+  if (utimens_omits(ts) && fstat(fd, &st) == -1)
+    return -1;
+  if (utimens_times_xnu(ts, &st, t) == -1)
+    return -1;
+  struct timeval tv[2] = {{t[0].tv_sec, t[0].tv_nsec / 1000},
+                          {t[1].tv_sec, t[1].tv_nsec / 1000}};
+  if (sys_futimes(fd, tv) == -1)
+    return -1;
+  if (!utimens_nanos(t))
+    return 0;
+  utimens_attrs_xnu(t, &al, buf);
+  int e = errno;
+  int rc = sys_fsetattrlist(fd, &al, buf, sizeof(buf), 0);
+  if (rc == -1 && errno == ENOSYS) {
+    errno = e;
+    rc = 0;
+  }
+  return rc;
+}
+
+// utimensat() for a path on xnu, see sys_futimens_xnu(); a link that
+// isn't followed only has setattrlistat(), which takes FSOPT_NOFOLLOW
 int sys_utimensat_xnu(int dirfd, const char *path, const struct timespec ts[2],
                       int flags) {
-  // attributes must be packed in order of ascending bit
-  static const struct {
-    int idx;
-    uint32_t attr;
-  } kOrder[2] = {
-      {1, ATTR_CMN_MODTIME},
-      {0, ATTR_CMN_ACCTIME},
-  };
-  int n = 0;
-  struct timespec buf[2];
-  struct timespec now = {0};
-  struct attrlist al = {ATTR_BIT_MAP_COUNT};
-  if (!ts || ts[0].tv_nsec == UTIME_NOW || ts[1].tv_nsec == UTIME_NOW)
-    now = timespec_real();
-  // changing timestamps should update ctime too, but the kernel doesn't
-  // do that if only atime is being set, so explicitly preserve mtime
-  struct timespec ts2[2];
-  if (ts && ts[0].tv_nsec != UTIME_OMIT && ts[1].tv_nsec == UTIME_OMIT) {
-    struct stat st;
-    if (path) {
-      if (sys_fstatat(dirfd, path, &st, flags) == -1)
-        return -1;
-    } else {
-      if (sys_fstat(dirfd, &st) == -1)
-        return -1;
-    }
-    ts2[0] = ts[0];
-    ts2[1] = st.st_mtim;
-    ts = ts2;
-  }
-  for (int i = 0; i < 2; ++i) {
-    struct timespec t = ts ? ts[kOrder[i].idx] : now;
-    if (ts) {
-      if (t.tv_nsec == UTIME_OMIT)
-        continue;
-      if (t.tv_nsec == UTIME_NOW)
-        t = now;
-      // the kernel doesn't check this
-      if (!(0 <= t.tv_nsec && t.tv_nsec < 1000000000))
-        return einval();
-    }
-    al.commonattr |= kOrder[i].attr;
-    buf[n++] = t;
-  }
-  size_t size = n * sizeof(*buf);
   if (!path)
-    return sys_fsetattrlist(dirfd, &al, buf, size, 0);
-  uint64_t opts = (flags & AT_SYMLINK_NOFOLLOW) ? FSOPT_NOFOLLOW : 0;
-  // setattrlistat() wasn't introduced until macos 10.13
-  if (dirfd == AT_FDCWD)
-    return sys_setattrlist(path, &al, buf, size, opts);
-  return sys_setattrlistat(dirfd, path, &al, buf, size, opts);
+    return sys_futimens_xnu(dirfd, ts);
+  if (ts && ts[0].tv_nsec == UTIME_OMIT && ts[1].tv_nsec == UTIME_OMIT)
+    return 0;
+  struct stat st = {0};
+  struct timespec t[2], buf[2];
+  struct attrlist_xnu al = {0};
+  bool nofollow = !!(flags & AT_SYMLINK_NOFOLLOW);
+  if ((utimens_omits(ts) || nofollow) &&
+      fstatat(dirfd, path, &st, nofollow ? AT_SYMLINK_NOFOLLOW : 0) == -1)
+    return -1;
+  if (utimens_times_xnu(ts, &st, t) == -1)
+    return -1;
+  bool link = nofollow && S_ISLNK(st.st_mode);
+  if (!link) {
+    struct timeval tv[2] = {{t[0].tv_sec, t[0].tv_nsec / 1000},
+                            {t[1].tv_sec, t[1].tv_nsec / 1000}};
+    int rc;
+    if (path[0] == '/' || dirfd == AT_FDCWD) {
+      rc = sys_utimes(path, tv);
+    } else {
+      char full[MAXPATHLEN_XNU];
+      if (__sys_fcntl(dirfd, F_GETPATH_XNU, (uintptr_t)full) == -1)
+        return -1;
+      if (strlcat(full, "/", sizeof(full)) >= sizeof(full) ||
+          strlcat(full, path, sizeof(full)) >= sizeof(full))
+        return enametoolong();
+      rc = sys_utimes(full, tv);
+    }
+    if (rc == -1)
+      return -1;
+    if (!utimens_nanos(t))
+      return 0;
+  }
+  utimens_attrs_xnu(t, &al, buf);
+  int e = errno;
+  int rc = sys_setattrlistat(__dirfd2host(dirfd), path, &al, buf, sizeof(buf),
+                             link ? FSOPT_NOFOLLOW : 0);
+  if (rc == -1 && errno == ENOSYS) {
+    errno = e;
+    rc = link ? sys_utimensat_old(dirfd, path, ts, flags) : 0;
+  }
+  return rc;
 }

@@ -56,7 +56,12 @@ static int openpty_impl(int *mfd, int *sfd, char *name,
     RETURN_ON_ERROR(grantpt(m));
     RETURN_ON_ERROR(unlockpt(m));
     RETURN_ON_ERROR(_ptsname(m, t.sname, sizeof(t.sname)));
-    RETURN_ON_ERROR((s = sys_openat(AT_FDCWD, t.sname, O_RDWR | O_NOCTTY, 0)));
+    // the open below is the raw one, so it wants the host's own name
+    char host[64];
+    const char *sname = t.sname;
+    if (IsXnu() && __ptsname_xnu(t.sname, host))
+      sname = host;
+    RETURN_ON_ERROR((s = sys_openat(AT_FDCWD, sname, O_RDWR | O_NOCTTY, 0)));
   } else {
     RETURN_ON_ERROR(sys_ioctl(m, PTMGET, &t));
     close(m);
