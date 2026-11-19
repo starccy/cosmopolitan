@@ -65,6 +65,7 @@ struct CrashSig {
 
 static const struct CrashSig kNtCrashSigs[] = {
     ROW(kNtStatusBreakpoint, TRAP_BRKPT, SIGTRAP),             //
+    ROW(kNtStatusSingleStep, TRAP_TRACE, SIGTRAP),             //
     ROW(kNtStatusIllegalInstruction, ILL_ILLOPC_, SIGILL),     //
     ROW(kNtStatusPrivilegedInstruction, ILL_PRVOPC_, SIGILL),  //
     ROW(kNtStatusInPageError, BUS_ADRERR, SIGBUS),             //

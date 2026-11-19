@@ -22,6 +22,7 @@
 #include "libc/calls/cp.internal.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/sig.internal.h"
+#include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/calls/struct/sigset.h"
 #include "libc/calls/struct/sigset.internal.h"
 #include "libc/calls/struct/timespec.h"
@@ -33,6 +34,9 @@
 #include "libc/fmt/itoa.h"
 #include "libc/intrin/atomic.h"
 #include "libc/intrin/describebacktrace.h"
+#include "libc/intrin/futexnt.internal.h"
+#include "libc/intrin/maps.h"
+#include "libc/sysv/consts/map.h"
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/strace.h"
 #include "libc/intrin/ulock.h"
@@ -41,6 +45,8 @@
 #include "libc/mem/alloca.h"
 #include "libc/nt/errors.h"
 #include "libc/nt/runtime.h"
+#include "libc/nt/enum/status.h"
+#include "libc/nt/ntdll.h"
 #include "libc/nt/synchronization.h"
 #include "libc/sysv/consts/clock.h"
 #include "libc/sysv/consts/futex.h"
@@ -132,6 +138,13 @@ static void cosmo_futex_init (void) {
 	}
 }
 
+/* ntdll takes a relative timeout as a negative count of 100ns units */
+static int64_t cosmo_time_tohectonanos (struct timespec ts) {
+	if (ts.tv_sec > 100000)
+		return 100000ll * 10000000;
+	return ts.tv_sec * 10000000ll + (ts.tv_nsec + 99) / 100;
+}
+
 static uint32_t cosmo_time_64to32u (uint64_t duration) {
 	if (duration <= -1u)
 		return duration;
@@ -153,65 +166,6 @@ static int cosmo_futex_polyfill (atomic_int *w, int expect, int clock,
 			return -ETIMEDOUT;
 		pthread_yield_np ();
 	}
-}
-
-static int cosmo_futex_wait_win32 (atomic_int *w, int expect, char pshare,
-				   int clock, const struct timespec *timeout,
-				   struct PosixThread *pt,
-				   sigset_t waitmask) {
-#ifdef __x86_64__
-	int sig;
-	bool32 ok;
-	struct timespec deadline, wait, now;
-
-	if (timeout) {
-		deadline = *timeout;
-	} else {
-		deadline = timespec_max;
-	}
-
-	for (;;) {
-		if (clock_gettime (clock, &now))
-			return einval ();
-		if (timespec_cmp (now, deadline) >= 0)
-			return etimedout ();
-		wait = timespec_sub (deadline, now);
-		if (atomic_load_explicit (w, memory_order_acquire) != expect)
-			return 0;
-		if (pt) {
-			if (_check_cancel () == -1)
-				return -1; /* ECANCELED */
-			if ((sig = __sig_get (waitmask))) {
-				__sig_relay (sig, SI_KERNEL, waitmask);
-				if (_check_cancel () == -1)
-					return -1; /* ECANCELED */
-				return eintr ();
-			}
-			pt->pt_blkmask = waitmask;
-			atomic_store_explicit (&pt->pt_blocker, w, memory_order_release);
-		}
-		ok = WaitOnAddress (w, &expect, sizeof (int), cosmo_time_64to32u (timespec_tomillis (wait)));
-		if (pt) {
-			/* __sig_wake wakes our futex without changing `w` after enqueing signals */
-			for (;;)
-				if (atomic_exchange (&pt->pt_blocker, 0))
-					break;
-			if (ok && atomic_load_explicit (w, memory_order_acquire) == expect && (sig = __sig_get (waitmask))) {
-				__sig_relay (sig, SI_KERNEL, waitmask);
-				if (_check_cancel () == -1)
-					return -1; /* ECANCELED */
-				return eintr ();
-			}
-		}
-		if (ok) {
-			return 0;
-		} else {
-			unassert (GetLastError () == kNtErrorTimeout);
-		}
-	}
-#else
-	return 0;
-#endif /* __x86_64__ */
 }
 
 static int cosmo_futex_fix_timeout (struct timespec *memory, int clock,
@@ -256,8 +210,28 @@ static int cosmo_futex_fix_timeout (struct timespec *memory, int clock,
  * @raise ECANCELED if calling thread was canceled while waiting
  * @cancelationpoint
  */
-int cosmo_futex_wait (atomic_int *w, int expect, char pshare,
-		      int clock, const struct timespec *abstime) {
+// xnu's shared ulock keys a word by its physical page, so a word in a
+// private mapping stops matching the waiters once fork() and a write
+// split the page between parent and child. linux keys a word in a
+// private mapping by the address space whatever the flag says, so only
+// words inside MAP_SHARED mappings stay shared here; a word outside the
+// mapping table (the image, the main stack) is private too
+static char cosmo_futex_pshare (void *w, char pshare) {
+	if (!pshare || !IsXnu ())
+		return pshare;
+	if (!__maps_lock_unless_mine ())
+		return pshare;
+	struct Map *map = __maps_floor (w);
+	bool shared = map && (char *)w >= map->addr &&
+		      (char *)w < map->addr + map->size &&
+		      (map->flags & MAP_TYPE) == MAP_SHARED;
+	__maps_unlock ();
+	return shared;
+}
+
+static int cosmo_futex_wait_impl (atomic_int *w, int expect, char pshare,
+				  int clock, const struct timespec *abstime,
+				  uint32_t bits) {
 	int e, rc, op;
 	struct CosmoTib *tib;
 	struct PosixThread *pt;
@@ -266,6 +240,7 @@ int cosmo_futex_wait (atomic_int *w, int expect, char pshare,
 	BEGIN_CANCELATION_POINT;
 
 	cosmo_once (&g_cosmo_futex.once, cosmo_futex_init);
+	pshare = cosmo_futex_pshare (w, pshare);
 
 	op = g_cosmo_futex.FUTEX_WAIT_;
 	if (pshare == PTHREAD_PROCESS_PRIVATE)
@@ -293,10 +268,9 @@ int cosmo_futex_wait (atomic_int *w, int expect, char pshare,
 	if (!SupportsNetbsd() || g_cosmo_futex.is_supported) {
 		e = errno;
 		if (IsWindows ()) {
-			// Windows 8 futexes don't support multiple processes :(
-			if (pshare) goto Polyfill;
 			sigset_t m = __sig_block ();
-			rc = cosmo_futex_wait_win32 (w, expect, pshare, clock, timeout, pt, m);
+			rc = __futex_wait_nt (w, expect, !!pshare, bits, clock,
+					      timeout, pt, m);
 			__sig_unblock (m);
 		} else if (IsXnu ()) {
 
@@ -359,7 +333,6 @@ int cosmo_futex_wait (atomic_int *w, int expect, char pshare,
 			errno = e;
 		}
 	} else {
-	Polyfill:
 		rc = cosmo_futex_polyfill (w, expect, clock, timeout);
 	}
 
@@ -383,10 +356,12 @@ Finished:
  * @param pshare is `PTHREAD_PROCESS_PRIVATE` / `PTHREAD_PROCESS_SHARED`
  * @return number of threads woken on success, or -errno on error
  */
-int cosmo_futex_wake (atomic_int *w, int count, char pshare) {
+static int cosmo_futex_wake_impl (atomic_int *w, int count, char pshare,
+				  uint32_t bits) {
 	int rc, op, fop;
 
 	cosmo_once (&g_cosmo_futex.once, cosmo_futex_init);
+	pshare = cosmo_futex_pshare (w, pshare);
 
 	op = FUTEX_WAKE;
 	if (pshare == PTHREAD_PROCESS_PRIVATE)
@@ -394,15 +369,7 @@ int cosmo_futex_wake (atomic_int *w, int count, char pshare) {
 
 	if (!SupportsNetbsd() || g_cosmo_futex.is_supported) {
 		if (IsWindows ()) {
-			if (pshare) {
-				goto Polyfill;
-			}
-			if (count == 1) {
-				WakeByAddressSingle (w);
-			} else {
-				WakeByAddressAll (w);
-			}
-			rc = 0;
+			rc = __futex_wake_nt (w, count, !!pshare, bits);
 		} else if (IsXnu ()) {
 			uint32_t op;
 			if (pshare) {
@@ -410,15 +377,19 @@ int cosmo_futex_wake (atomic_int *w, int count, char pshare) {
 			} else {
 				op = UL_COMPARE_AND_WAIT;
 			}
-			if (count > 1) {
-				op |= ULF_WAKE_ALL;
-			}
-			rc = ulock_wake (op, w, 0);
-			unassert (!rc || rc == -ENOENT);
-			if (!rc) {
-				rc = 1;
-			} else if (rc == -ENOENT) {
-				rc = 0;
+			// ulock wakes one waiter per call and doesn't say how
+			// many a wake-all woke, where linux answers with the
+			// number woken: waiters are woken one at a time until
+			// ENOENT says nobody is left, or count is reached
+			rc = 0;
+			if (count < 1)
+				count = 1;
+			while (rc < count) {
+				// a word never waited on can get other complaints
+				// than ENOENT, which also mean nobody was woken
+				if (ulock_wake (op, w, 0))
+					break;
+				++rc;
 			}
 		} else if (IsFreebsd ()) {
 			if (pshare) {
@@ -431,7 +402,6 @@ int cosmo_futex_wake (atomic_int *w, int count, char pshare) {
 			rc = _futex_wake (w, op, count);
 		}
 	} else {
-	Polyfill:
 		pthread_yield_np ();
 		rc = 0;
 	}
@@ -441,4 +411,31 @@ int cosmo_futex_wake (atomic_int *w, int count, char pshare) {
 		count, cosmo_futex_describe_pshare (alloca(12), pshare), rc);
 
 	return rc;
+}
+
+int cosmo_futex_wait (atomic_int *w, int expect, char pshare,
+		      int clock, const struct timespec *abstime) {
+	return cosmo_futex_wait_impl (w, expect, pshare, clock, abstime,
+				      FUTEX_BITSET_MATCH_ANY);
+}
+
+/**
+ * Waits on futex, waking only for a wake whose bitset overlaps this one.
+ */
+int cosmo_futex_wait_bitset (atomic_int *w, int expect, char pshare,
+			     int clock, const struct timespec *abstime,
+			     uint32_t bits) {
+	return cosmo_futex_wait_impl (w, expect, pshare, clock, abstime, bits);
+}
+
+int cosmo_futex_wake (atomic_int *w, int count, char pshare) {
+	return cosmo_futex_wake_impl (w, count, pshare, FUTEX_BITSET_MATCH_ANY);
+}
+
+/**
+ * Wakes futex, reaching only the waiters whose bitset overlaps this one.
+ */
+int cosmo_futex_wake_bitset (atomic_int *w, int count, char pshare,
+			     uint32_t bits) {
+	return cosmo_futex_wake_impl (w, count, pshare, bits);
 }

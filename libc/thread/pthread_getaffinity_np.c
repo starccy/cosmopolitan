@@ -35,8 +35,13 @@
 #include "libc/thread/posixthread.internal.h"
 
 // XNU has no cpu masks, so a thread may run anywhere
+
 static int sys_getaffinity_xnu(cpu_set_t *bitset) {
   int n = cosmo_cpu_count();
+  if (__affinity_set_xnu) {
+    *bitset = __affinity_xnu;
+    return sizeof(*bitset);
+  }
   bzero(bitset, sizeof(*bitset));
   for (int i = 0; i < n && i < CPU_SETSIZE; ++i)
     CPU_SET(i, bitset);

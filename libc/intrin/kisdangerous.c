@@ -54,11 +54,23 @@ __privileged static bool32 host_mapped(uintptr_t page) {
            mbi.State == kNtMemCommit;
   }
   if (IsXnuSilicon()) {
-    static int (*mincore_)(void *, size_t, char *);
-    char vec[1];
-    if (!mincore_)
-      mincore_ = __syslib->__dlsym((void *)-2, "mincore");
-    return !mincore_ || !mincore_((void *)page, 1, vec);
+    // xnu's mincore() answers for unmapped pages too, so the region
+    // that holds the page is looked up; a region without read access
+    // (a reservation, a guard) counts as not there
+    static int (*region)(uint32_t, uint64_t *, uint64_t *, int, uint32_t *,
+                         uint32_t *, uint32_t *);
+    static uint32_t (*self)(void);
+    if (!region) {
+      self = __syslib->__dlsym((void *)-2, "task_self_trap");
+      region = __syslib->__dlsym((void *)-2, "mach_vm_region");
+      if (!self || !region)
+        return true;
+    }
+    uint64_t addr = page, size = 0;
+    uint32_t info[16], count = 9, name;  // VM_REGION_BASIC_INFO_64
+    if (region(self(), &addr, &size, 9, info, &count, &name))
+      return false;
+    return addr <= page && page < addr + size && (info[0] & 1);
   }
   if (IsLinux()) {
     long rc;
@@ -82,12 +94,12 @@ __privileged static bool32 host_mapped(uintptr_t page) {
 }
 
 // pages the system confirmed. a page unmapped since is still let
-// through, and the kernel's own EFAULT covers that
+// through, and the kernel's own EFAULT covers that. memory outside
+// our table also comes from raw mmap system calls, so the system is
+// asked whether or not a host library is loaded
 static _Atomic(uintptr_t) __host_pages[64];
 
 __privileged static bool32 unknown(uintptr_t page) {
-  if (!__hostlibc.loaded)
-    return true;
   _Atomic(uintptr_t) *slot = __host_pages + (page / __pagesize) % 64;
   if (atomic_load_explicit(slot, memory_order_relaxed) == page + 1)
     return false;
@@ -101,6 +113,10 @@ __privileged bool32 kisdangerous(const void *addr) {
   uintptr_t w = (uintptr_t)addr & -__pagesize;
   struct MapPageDirectory *pd;
   struct MapPageTable *pt;
+  // the null page is never memory, whatever the system says about it
+  // (xnu's reserved page zero passes mincore)
+  if (!w)
+    return true;
   if (!(pd = atomic_load_explicit(&__maps.alive, memory_order_relaxed)))
     return unknown(w);
   size_t i = (w >> 48) & 511;

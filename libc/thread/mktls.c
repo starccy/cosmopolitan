@@ -147,8 +147,9 @@ static char *_mktls_above(char *mem, struct CosmoTib **out_tib,
  */
 size_t _mktls_size(size_t *out_align) {
 #ifdef __x86_64__
+  // the tib sits _tls_size past mem, a multiple of _tls_align
   if (out_align)
-    *out_align = _Alignof(struct CosmoTib);
+    *out_align = MAX(_Alignof(struct CosmoTib), I(_tls_align));
   return _mktls_below_size();
 #else
   if (out_align)

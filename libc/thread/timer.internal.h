@@ -1,0 +1,9 @@
+#ifndef COSMOPOLITAN_LIBC_THREAD_TIMER_INTERNAL_H_
+#define COSMOPOLITAN_LIBC_THREAD_TIMER_INTERNAL_H_
+#include "libc/calls/weirdtypes.h"
+COSMOPOLITAN_C_START_
+
+void __timer_setsysid(timer_t, int);
+
+COSMOPOLITAN_C_END_
+#endif /* COSMOPOLITAN_LIBC_THREAD_TIMER_INTERNAL_H_ */

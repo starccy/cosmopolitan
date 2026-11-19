@@ -72,6 +72,9 @@ static int sys_getpriority_xnu(int which, unsigned who) {
  */
 int getpriority(int which, unsigned who) {
   int rc;
+  // xnu has a fourth kind, its own threads, that linux refuses
+  if (IsXnu() && (unsigned)which > 2)
+    return einval();
 #ifdef __x86_64__
   char cf;
   if (IsLinux()) {

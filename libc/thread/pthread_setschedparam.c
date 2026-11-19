@@ -33,7 +33,7 @@
  *     - `SCHED_IDLE` for lowest effort (Linux and FreeBSD only)
  *     - `SCHED_BATCH` for "batch" style execution of processes if
  *       supported (Linux), otherwise it's treated as `SCHED_OTHER`
- * @raise ENOSYS on XNU, Windows, OpenBSD
+ * @raise ENOSYS on OpenBSD
  * @raise EPERM if not authorized to use scheduler in question (e.g.
  *     trying to use a real-time scheduler as non-root on Linux) or
  *     possibly because pledge() was used and isn't allowing this

@@ -23,6 +23,9 @@
  */
 #define GetGuardSize() __pagesize
 
+/* how much of a lazily committed stack is committed up front on windows */
+#define STACK_NT_COMMIT 65536
+
 /**
  * Makes program stack executable if declared, e.g.
  *

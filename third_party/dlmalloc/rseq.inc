@@ -392,6 +392,36 @@ static int trim_slabs(void) {
   return 1;
 }
 
+// slabs the kernel places are cut out of bigger mappings, this many
+// pages at a time
+#define SLAB_RUN 64
+
+static struct {
+  atomic_int lock;
+  char *next;
+  char *end;
+} run;
+
+static struct Slab *slab_from_run(void) {
+  struct Slab *slab;
+  while (atomic_exchange_explicit(&run.lock, 1, memory_order_acquire))
+    pthread_pause_np();
+  if (run.next == run.end) {
+    char *p = __sys_mmap(0, SLAB_SIZE * SLAB_RUN, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 0);
+    if (p == MAP_FAILED) {
+      atomic_store_explicit(&run.lock, 0, memory_order_release);
+      return MAP_FAILED;
+    }
+    run.next = p;
+    run.end = p + SLAB_SIZE * SLAB_RUN;
+  }
+  slab = (struct Slab *)run.next;
+  run.next += SLAB_SIZE;
+  atomic_store_explicit(&run.lock, 0, memory_order_release);
+  return slab;
+}
+
 // adds chunks of a class to this cpu's freelist. TRY_AGAIN means pop
 // again, FALL_BACK means the threaded allocator has to serve this one
 static void *dlmalloc_rseq_populate(unsigned first) {
@@ -440,8 +470,7 @@ static void *dlmalloc_rseq_populate(unsigned first) {
     slab = mmap(0, SLAB_SIZE, PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   } else {
-    slab = __sys_mmap(0, SLAB_SIZE, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 0);
+    slab = slab_from_run();
   }
   if (slab == MAP_FAILED) {
     errno = oe;

@@ -137,7 +137,12 @@ static void* sys_alloc(mstate m, size_t nb) {
       return mem;
   }
 
-  asize = granularity_align(nb + SYS_ALLOC_PADDING);
+  asize = nb + SYS_ALLOC_PADDING;
+  // a heap grows by as much as it already holds, up to 2 mib at a time,
+  // rather than by the granularity (windows commits what's mapped)
+  if (!IsWindows() && asize < m->footprint && asize < 2 * 1024 * 1024)
+    asize = m->footprint < 2 * 1024 * 1024 ? m->footprint : 2 * 1024 * 1024;
+  asize = granularity_align(asize);
   if (asize <= nb) {
     errno = ENOMEM;
     return 0; /* wraparound */

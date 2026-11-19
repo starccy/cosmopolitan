@@ -27,17 +27,21 @@
 #ifdef __x86_64__
 
 textwindows int __sig_mask(int how, const sigset_t *neu, sigset_t *old) {
-  if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK)
+  // linux doesn't look at `how` when there's no new mask
+  if (neu && how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK)
     return einval();
   sigset_t oldmask;
   atomic_ulong *mask = &__get_tls_win32()->tib_sigmask;
   if (neu) {
+    // SIGKILL and SIGSTOP can't be blocked, and linux leaves them out
+    // of the mask it keeps rather than failing
+    sigset_t want = *neu & ~(1ull << (SIGKILL - 1) | 1ull << (SIGSTOP - 1));
     if (how == SIG_BLOCK) {
-      oldmask = atomic_fetch_or(mask, *neu);
+      oldmask = atomic_fetch_or(mask, want);
     } else if (how == SIG_UNBLOCK) {
       oldmask = atomic_fetch_and(mask, ~*neu);
     } else {
-      oldmask = atomic_exchange(mask, *neu);
+      oldmask = atomic_exchange(mask, want);
     }
     if (_weaken(__sig_check))
       _weaken(__sig_check)();

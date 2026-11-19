@@ -16,6 +16,7 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include "libc/dce.h"
 #include "libc/calls/calls.h"
 #include "libc/calls/struct/sigset.h"
 #include "libc/sysv/consts/limits.h"
@@ -30,7 +31,7 @@
  */
 int sigaddset(sigset_t *set, int sig) {
   if (1 <= sig && sig <= NSIG) {
-    if (1 <= sig && sig <= _NSIG) {
+    if (1 <= sig && sig <= (IsXnuSilicon() ? 64 : _NSIG)) {
       *set |= 1ull << (sig - 1);
     }
     return 0;

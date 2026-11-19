@@ -38,6 +38,9 @@
  */
 int gettid(void) {
   int tid;
+  // a raw clone() child shares its parent's thread block
+  if (IsLinux())
+    return sys_gettid();
   if (VERY_LIKELY(__tls_enabled)) {
     tid = atomic_load_explicit(&__get_tls()->tib_ptid, memory_order_relaxed);
     if (VERY_LIKELY(tid > 0))

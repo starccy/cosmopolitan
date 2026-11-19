@@ -12,8 +12,14 @@ COSMOPOLITAN_C_START_
 #define SEM_FAILED        ((sem_t *)0)
 #define SEM_MAGIC_NAMED   0xDEADBEEFu
 #define SEM_MAGIC_UNNAMED 0xFEEDABEEu
+#define SEM_MAGIC_SHARED  0xFEEDABEFu /* unnamed and process-shared */
 #define SEM_MAGIC_KERNEL  0xCAFEBABEu
 
+/*
+ * An unnamed semaphore only uses the first 32 bytes, which is all a
+ * caller built against musl's headers has room for. Whether it's
+ * process-shared is told by its magic number.
+ */
 typedef struct {
   union {
     struct {
@@ -23,9 +29,9 @@ typedef struct {
       unsigned sem_magic;
       int64_t sem_dev;     /* named only */
       int64_t sem_ino;     /* named only */
-      int sem_pid;         /* unnamed only */
+      int sem_pid;         /* unused */
       char sem_lazydelete; /* named only */
-      char sem_pshared;
+      char sem_pshared;    /* named only */
       int *sem_kernel;
     };
     void *sem_space[32];

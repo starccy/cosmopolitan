@@ -22,16 +22,28 @@
 #include "libc/cosmo.h"
 #include "libc/dce.h"
 #include "libc/intrin/strace.h"
+#include "libc/calls/calls.h"
 #include "libc/nt/errors.h"
 #include "libc/nt/process.h"
 #include "libc/nt/runtime.h"
+#include "libc/nt/thread.h"
 #include "libc/proc/proc.h"
 #include "libc/str/str.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/errno.h"
 
+// linux pins a thread, and 0 means the calling one. a process id
+// pins the whole process, which is what win32 has a handle for
 static dontinline textwindows int sys_sched_setaffinity_nt(
     int pid, uint64_t size, const cpu_set_t *bitset) {
   int64_t handle;
+  if (!pid || pid == gettid()) {
+    if (SetThreadAffinityMask(GetCurrentThread(), bitset->__bits[0])) {
+      __affinity_pinned_nt = true;
+      return 0;
+    }
+    return __winerr();
+  }
   if (!(handle = __proc_handle(pid))) {
     return esrch();
   }
@@ -44,22 +56,32 @@ static dontinline textwindows int sys_sched_setaffinity_nt(
   }
 }
 
-// XNU can't pin threads to CPUs. A mask that allows every CPU asks for
-// nothing and is accepted, so what getaffinity reports can be set back
-static int sys_setaffinity_xnu(const cpu_set_t *bitset) {
-  bool any = false, all = true;
+// xnu can't pin threads to cpus. the mask is kept, cut to the cpus
+// there are like linux cuts it, and is what getaffinity reports: a
+// mask with no cpu in it is EINVAL. another process is only checked
+// for, and its own answer stays every cpu
+
+static int sys_setaffinity_xnu(int pid, const cpu_set_t *bitset) {
+  cpu_set_t m;
+  bool any = false;
   int n = cosmo_cpu_count();
-  for (int i = 0; i < n && i < CPU_SETSIZE; ++i) {
-    if (CPU_ISSET(i, bitset)) {
-      any = true;
-    } else {
-      all = false;
-    }
+  if (pid && pid != getpid() && pid != gettid()) {
+    if (kill(pid, 0) == -1 && errno == ESRCH)
+      return esrch();
+    errno = 0;
   }
+  CPU_ZERO(&m);
+  for (int i = 0; i < n && i < CPU_SETSIZE; ++i)
+    if (CPU_ISSET(i, bitset)) {
+      CPU_SET(i, &m);
+      any = true;
+    }
   if (!any)
     return einval();
-  if (!all)
-    return enosys();
+  if (pid && pid != getpid() && pid != gettid())
+    return 0;
+  __affinity_xnu = m;
+  __affinity_set_xnu = true;
   return 0;
 }
 
@@ -80,7 +102,7 @@ static int sched_setaffinity_impl(int pid, size_t size,
   if (IsWindows())
     return sys_sched_setaffinity_nt(pid, size, bitset);
   if (IsXnu())
-    return sys_setaffinity_xnu(bitset);
+    return sys_setaffinity_xnu(pid, bitset);
   if (IsFreebsd())
     return sys_sched_setaffinity_freebsd(CPU_LEVEL_WHICH, CPU_WHICH_PID, pid,
                                          32, bitset);

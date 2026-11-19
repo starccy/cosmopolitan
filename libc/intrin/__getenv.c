@@ -20,7 +20,11 @@
 #include "libc/intrin/getenv.h"
 #include "libc/intrin/kprintf.h"
 
-__privileged optimizesize struct Env __getenv(char **p, const char *k) {
+// the windows environment is case insensitive and comes in with its
+// names uppercased (getdosenviron.c), so a name that matches nothing as
+// given is looked up once more without regard to case there
+__privileged optimizesize static struct Env lookup(char **p, const char *k,
+                                                   int fold) {
   char *t;
   int i, j;
   for (i = 0; (t = p[i]); ++i) {
@@ -32,10 +36,24 @@ __privileged optimizesize struct Env __getenv(char **p, const char *k) {
           return (struct Env){t + j + 1, i};
         break;
       }
-      if (k[j] != t[j]) {
+      int a = k[j], b = t[j];
+      if (fold) {
+        if (a >= 'a' && a <= 'z')
+          a -= 'a' - 'A';
+        if (b >= 'a' && b <= 'z')
+          b -= 'a' - 'A';
+      }
+      if (a != b) {
         break;
       }
     }
   }
   return (struct Env){0, i};
+}
+
+__privileged optimizesize struct Env __getenv(char **p, const char *k) {
+  struct Env e = lookup(p, k, 0);
+  if (!e.s && IsWindows())
+    e = lookup(p, k, 1);
+  return e;
 }

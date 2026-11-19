@@ -62,7 +62,7 @@ int __ensurefds_unlocked(int fd) {
  * @asyncsignalsafe
  */
 int __reservefd_unlocked(int start) {
-  int fd, f1, f2;
+  int fd, f1;
   for (;;) {
     f1 = atomic_load(&__get_pib()->fds.f);
     for (fd = MAX(start, f1); fd < __get_pib()->fds.n; ++fd)
@@ -75,10 +75,12 @@ int __reservefd_unlocked(int start) {
     char oldkind = kFdEmpty;
     if (atomic_compare_exchange_strong(&__get_pib()->fds.p[fd].kind, &oldkind,
                                        kFdReserved)) {
-      // __get_pib()->fds.f isn't guarded by our mutex
-      do {
-        f2 = MIN(fd + 1, f1);
-      } while (!atomic_compare_exchange_weak(&__get_pib()->fds.f, &f1, f2));
+      // __get_pib()->fds.f isn't guarded by our mutex. the scan saw every
+      // slot from f1 up to fd taken, so the first free one is past fd
+      // now, unless a lower slot was released meanwhile, in which case
+      // the hint already points there and the exchange is left alone
+      if (start <= f1)
+        atomic_compare_exchange_strong(&__get_pib()->fds.f, &f1, fd + 1);
       return fd;
     }
   }

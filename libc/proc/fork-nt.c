@@ -33,6 +33,7 @@
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/maps.h"
 #include "libc/intrin/strace.h"
+#include "libc/intrin/rlimit.h"
 #include "libc/intrin/weaken.h"
 #include "libc/limits.h"
 #include "libc/macros.h"
@@ -52,6 +53,7 @@
 #include "libc/nt/struct/processinformation.h"
 #include "libc/nt/struct/psapiworkingsetexinformation.h"
 #include "libc/nt/struct/startupinfo.h"
+#include "libc/nt/struct/groupaffinity.h"
 #include "libc/nt/thread.h"
 #include "libc/nt/thunk/msabi.h"
 #include "libc/nt/winsock.h"
@@ -89,6 +91,25 @@ __msabi extern typeof(VirtualProtectEx) *const __imp_VirtualProtectEx;
 
 static textwindows bool sys_fork_nt_untouched(uint64_t attr) {
   return !(attr & 1) && !((attr >> 22) & 3);
+}
+
+// the committed runs of a region; the rest, a reservation past a short
+// file's end, holds nothing and takes no writes
+static textwindows bool sys_fork_nt_copy_committed(int64_t proc, char *addr,
+                                                   size_t size) {
+  struct NtMemoryBasicInformation mbi;
+  char *p = addr, *end = addr + size;
+  while (p < end) {
+    if (VirtualQuery(p, &mbi, sizeof(mbi)) != sizeof(mbi))
+      return false;
+    char *re = (char *)mbi.BaseAddress + mbi.RegionSize;
+    if (re > end)
+      re = end;
+    if (mbi.State == kNtMemCommit && !WriteProcessMemory(proc, p, p, re - p, 0))
+      return false;
+    p = re;
+  }
+  return true;
 }
 
 static textwindows bool sys_fork_nt_copy_pages(
@@ -158,9 +179,17 @@ static textwindows bool sys_fork_nt_copy_reservation(
       bool readable = prot & (kNtPageReadonly | kNtPageReadwrite |
                               kNtPageExecuteRead | kNtPageExecuteReadwrite |
                               kNtPageWritecopy | kNtPageExecuteWritecopy);
-      bool reprotect = !readable || (prot & kNtPageGuard);
+      bool reprotect = !readable;
       if (!VirtualAllocEx(proc, p, n, kNtMemCommit, kNtPageReadwrite))
         return false;
+      // a guard page holds nothing: the child's gets its protection and
+      // isn't copied
+      if (prot & kNtPageGuard) {
+        if (!VirtualProtectEx(proc, p, n, prot, &old))
+          return false;
+        p = re;
+        continue;
+      }
       if (reprotect && !VirtualProtect(p, n, kNtPageReadwrite, &old))
         return false;
       bool ok = sys_fork_nt_copy_pages(proc, p, n, ws);
@@ -222,6 +251,10 @@ textwindows static void sys_fork_nt_child(void) {
   if (_weaken(__jobctl_wipe))
     _weaken(__jobctl_wipe)();
 
+  // the cpu limit watcher stayed in the parent too
+  if (_weaken(__rlimit_fork))
+    _weaken(__rlimit_fork)();
+
   // resurrect shared memory mappings
   struct Map *next;
   for (struct Map *map = __maps_first(); map; map = next) {
@@ -251,6 +284,7 @@ textwindows static void sys_fork_nt_child(void) {
     }
 
     // handle granularity aligned shared mapping
+    size_t protsize = map->size;
     if (__maps_isalloc(map)) {
 
       // get true size of win32 allocation
@@ -272,13 +306,63 @@ textwindows static void sys_fork_nt_child(void) {
         access = kNtFileMapWrite | kNtFileMapExecute;
       }
 
-      // resurrect copyless memory via inherited win32 handle
-      ViewOrDie(map->hand, access, map->off, allocsize, map->addr);
+      // a view that stopped short of its mapping is made again from
+      // the inherited file, as far as the file goes now; the pages past
+      // it are a reservation, which takes no protection
+      if (map->file) {
+        int64_t fsize;
+        size_t vsize = 0, viewsize = 0;
+        if (GetFileSizeEx(map->file, &fsize) &&
+            (uint64_t)fsize > (uint64_t)map->off) {
+          viewsize = fsize - map->off;
+          vsize = (viewsize + __pagesize - 1) & -__pagesize;
+        }
+        if (vsize > allocsize)
+          vsize = allocsize;
+        if (viewsize > vsize)
+          viewsize = vsize;
+        if (vsize < protsize)
+          protsize = vsize;
+        if (map->hand > 0)
+          CloseHandle(map->hand);
+        map->hand = MAPS_VIRTUAL;
+        if (vsize) {
+          uint32_t page =
+              map->readonlyfile ? kNtPageExecuteRead : kNtPageExecuteReadwrite;
+          int64_t sec = CreateFileMapping(map->file, 0, page, 0, 0, 0);
+          if (!sec)
+            sec = CreateFileMapping(
+                map->file, 0,
+                map->readonlyfile ? kNtPageReadonly : kNtPageReadwrite, 0, 0,
+                0);
+          if (!sec)
+            AbortFork("CreateFileMapping", map->addr);
+          if (!MapViewOfFileEx(sec, access, map->off >> 32, map->off,
+                               viewsize, map->addr))
+            if (!MapViewOfFileEx(sec, access & ~kNtFileMapExecute,
+                                 map->off >> 32, map->off, viewsize,
+                                 map->addr))
+              AbortFork("MapViewOfFileEx", map->addr);
+          map->hand = sec;
+        }
+        if (vsize < allocsize) {
+          char *t = (char *)(((uintptr_t)map->addr + vsize + __gransize - 1) &
+                             -__gransize);
+          if (t < map->addr + allocsize)
+            VirtualAlloc(t, map->addr + allocsize - t, kNtMemReserve,
+                         kNtPageNoaccess);
+        }
+        if (!vsize)
+          continue;
+      } else {
+        // resurrect copyless memory via inherited win32 handle
+        ViewOrDie(map->hand, access, map->off, allocsize, map->addr);
+      }
     }
 
     // restore memory protection status on pages
     unsigned old_protect;
-    if (!__imp_VirtualProtectEx(GetCurrentProcess(), map->addr, map->size,
+    if (!__imp_VirtualProtectEx(GetCurrentProcess(), map->addr, protsize,
                                 __prot2nt(map->prot, false), &old_protect))
       AbortFork("VirtualProtectEx", map->addr);
   }
@@ -350,7 +434,15 @@ textwindows static int sys_fork_nt_parent(int *child_pid_out,
 
   int child_pid = *child_pid_out = procinfo.dwProcessId;
 
-  proc->hSigGuard = __sig_guard_process(child_pid);
+  // linux's child runs on the cpus of the thread that forked
+  struct NtGroupAffinity ga;
+  uint64_t pmask, smask;
+  if (GetThreadGroupAffinity(GetCurrentThread(), &ga) &&
+      GetProcessAffinityMask(GetCurrentProcess(), &pmask, &smask) &&
+      ga.Mask != pmask)
+    SetProcessAffinityMask(procinfo.hProcess, ga.Mask);
+
+  proc->hSigGuard = __sig_guard_process(child_pid, true);
 
   // let's go
   bool ok = true;
@@ -380,6 +472,19 @@ textwindows static int sys_fork_nt_parent(int *child_pid_out,
       continue;  // ignore things like signal worker stack memory
     if ((map->flags & MAP_NOFORK) && map->prot == PROT_READ)
       continue;  // we don't need to copy executable .rodata
+    // a private view of a file shorter than the mapping is committed up
+    // to the file's end and reserved past it; protection changes and
+    // the copy stop there, and the child gets the same reservation
+    size_t protsize = (map->size + __pagesize - 1) & -__pagesize;
+    if (map->file) {
+      struct NtMemoryBasicInformation mbi;
+      if (VirtualQuery(map->addr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+        if (mbi.State != kNtMemCommit)
+          protsize = 0;
+        else if (mbi.RegionSize < protsize)
+          protsize = mbi.RegionSize;
+      }
+    }
     if (__maps_isalloc(map)) {
       size_t allocsize = map->size;
       int allocflags = map->flags;
@@ -419,13 +524,36 @@ textwindows static int sys_fork_nt_parent(int *child_pid_out,
         } else {
           page_flags = __prot2nt(alloc_prot, false);
         }
-        ok = ok && !!VirtualAllocEx(procinfo.hProcess, map->addr, allocsize,
-                                    kNtMemReserve | kNtMemCommit, page_flags);
+        if (protsize < map->size) {
+          // the tail stays a reservation, see above
+          ok = ok && !!VirtualAllocEx(procinfo.hProcess, map->addr, allocsize,
+                                      kNtMemReserve, page_flags);
+          if (protsize)
+            ok = ok && !!VirtualAllocEx(procinfo.hProcess, map->addr, protsize,
+                                        kNtMemCommit, page_flags);
+          if (!protsize)
+            continue;
+        } else {
+          ok = ok && !!VirtualAllocEx(procinfo.hProcess, map->addr, allocsize,
+                                      kNtMemReserve | kNtMemCommit, page_flags);
+        }
       }
     }
-    uint32_t parent_old_protect;
-    if (!(map->prot & PROT_READ))
-      ok = ok && !!VirtualProtect(map->addr, map->size, kNtPageReadwrite,
+    // a hole in a file view is inaccessible in the parent and stays so
+    if (map->flags & MAP_HOLE) {
+      uint32_t child_old_protect;
+      ok = ok && !!VirtualProtectEx(procinfo.hProcess, map->addr, map->size,
+                                    kNtPageNoaccess, &child_old_protect);
+      continue;
+    }
+    // write-only pages are made readable for the copy; a copy-on-write
+    // file view's are PAGE_WRITECOPY, readable already, and won't take
+    // PAGE_READWRITE
+    uint32_t parent_old_protect = 0;
+    bool reprotect = !(map->prot & PROT_READ) &&
+                     __maps_head(map)->hand == MAPS_VIRTUAL;
+    if (reprotect)
+      ok = ok && !!VirtualProtect(map->addr, protsize, kNtPageReadwrite,
                                   &parent_old_protect);
     // the stack this call runs on is copied from the stack pointer up,
     // with a page of slack below it: the frames below are dead once
@@ -445,17 +573,17 @@ textwindows static int sys_fork_nt_parent(int *child_pid_out,
       ok = ok && sys_fork_nt_copy_pages(procinfo.hProcess, copyaddr, copysize, ws);
     } else {
       // a copy-on-write file view: an untouched page is the file's
-      ok = ok && !!WriteProcessMemory(procinfo.hProcess, copyaddr, copyaddr,
-                                      copysize, 0);
+      ok = ok && sys_fork_nt_copy_committed(procinfo.hProcess, copyaddr,
+                                            copysize);
     }
     if (map->prot != alloc_prot) {
       uint32_t child_old_protect;
       ok = ok &&
-           !!VirtualProtectEx(procinfo.hProcess, map->addr, map->size,
+           !!VirtualProtectEx(procinfo.hProcess, map->addr, protsize,
                               __prot2nt(map->prot, false), &child_old_protect);
     }
-    if (!(map->prot & PROT_READ))
-      ok = ok && !!VirtualProtect(map->addr, map->size, parent_old_protect,
+    if (reprotect)
+      ok = ok && !!VirtualProtect(map->addr, protsize, parent_old_protect,
                                   &parent_old_protect);
   }
 

@@ -8,7 +8,7 @@ struct WinArgs {
     struct {
       char *argv[8192];
       char *envp[512];
-      intptr_t auxv[2][2];
+      intptr_t auxv[20][2];
       char argblock[32767];
       char envblock[32767];
     };

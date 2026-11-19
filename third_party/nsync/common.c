@@ -245,7 +245,40 @@ static waiter *free_waiters_pop (void) {
 	return (w);
 }
 
+/* Held while a new waiter goes from the slab to the list of all
+   waiters, and by fork() while it copies memory to a windows child,
+   which happens with the other threads running. */
+static atomic_int populate_lock;
+
+static void populate_lock_acquire (void) {
+	while (atomic_exchange_explicit (&populate_lock, 1, memory_order_acquire))
+		pthread_yield_np ();
+}
+
+void nsync_waiter_fork_lock_ (void) {
+	/* the forking thread gets its own waiter first, so it never
+	   needs a new one while it holds the lock */
+	nsync_waiter_free_ (nsync_waiter_new_ ());
+	populate_lock_acquire ();
+}
+
+void nsync_waiter_fork_unlock_ (void) {
+	atomic_store_explicit (&populate_lock, 0, memory_order_release);
+}
+
+static bool free_waiters_populate_locked (void);
+waiter *nsync_waiter_new_ (void);
+void nsync_waiter_free_ (waiter *);
+
 static bool free_waiters_populate (void) {
+	bool res;
+	populate_lock_acquire ();
+	res = free_waiters_populate_locked ();
+	nsync_waiter_fork_unlock_ ();
+	return (res);
+}
+
+static bool free_waiters_populate_locked (void) {
 	waiter *waiters = __maps_balloc (sizeof(waiter));
 	if (!waiters)
 		return (false);
@@ -326,6 +359,7 @@ void nsync_waiter_wipe_ (void) {
 	waiter *next;
 	waiter *prev = 0;
 	waiter *wall = atomic_load_explicit (&all_waiters, memory_order_acquire);
+	atomic_init (&populate_lock, 0);
 	for (w = wall; w; w = w->next_all)
 		nsync_mu_semaphore_destroy (&w->sem);
 	for (w = wall; w; w = next) {

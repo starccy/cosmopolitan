@@ -17,6 +17,11 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/proc/proc.h"
+
+// clock_gettime() reaches a child's cpu clock through a weak reference,
+// which this links in
+__static_yoink("__clock_gettime_pid");
+#include "libc/calls/calls.h"
 #include "libc/calls/sig.internal.h"
 #include "libc/calls/state.internal.h"
 #include "libc/calls/struct/sigset.h"
@@ -44,7 +49,11 @@
 #include "libc/nt/events.h"
 #include "libc/nt/memory.h"
 #include "libc/nt/process.h"
+#include "libc/fmt/itoa.h"
+#include "libc/intrin/weaken.h"
+#include "libc/mem/mem.h"
 #include "libc/nt/runtime.h"
+#include "libc/runtime/runtime.h"
 #include "libc/nt/struct/filetime.h"
 #include "libc/nt/struct/iocounters.h"
 #include "libc/nt/struct/processmemorycounters.h"
@@ -233,6 +242,15 @@ textwindows static void __proc_unguard(struct Proc *pr, bool exited) {
   }
 }
 
+// Owns the signal file of a program posix_spawn() has just started,
+// until it does so itself. A native program never owns one, and has to
+// keep getting default actions.
+textwindows void __proc_guard_spawned(struct Proc *pr, int64_t hProcess,
+                                      int pid) {
+  if (!pr->hSigGuard && !__proc_is_native_child(hProcess))
+    pr->hSigGuard = __sig_guard_process(pid, false);
+}
+
 // the group entry of a child; a vfork()'d one has its pid at execve()
 textwindows static struct PgrpEntry *__proc_pgrp(struct Proc *pr) {
   if (pr->isvfork)
@@ -241,7 +259,8 @@ textwindows static struct PgrpEntry *__proc_pgrp(struct Proc *pr) {
     __pgrp_unpublish(pr->hPgrp, pr->pgrp);
     pr->pgrp = 0;
     pr->pgrppid = pr->pid;
-    pr->hPgrp = __pgrp_publish(pr->pid, pr->pgid, __get_pib()->sid, &pr->pgrp);
+    pr->hPgrp = __pgrp_publish(pr->pid, pr->pgid, __get_pib()->sid,
+                               __get_pib()->ctty, &pr->pgrp);
   }
   return pr->pgrp;
 }
@@ -285,10 +304,8 @@ textwindows int __proc_harvest(struct Proc *pr, bool iswait4) {
   if (dwExitCode == kNtStillActive)
     return __proc_checkstop(pr);
   __proc_stats(pr->hProcess, &ru);
-  if (!pr->isvfork) {
+  if (!pr->isvfork)
     rusage_add(&pr->ru, &ru);
-    rusage_add(&__proc.ruchlds, &ru);
-  }
   if ((dwExitCode & 0xFF000000u) == 0x23000000u) {
     // handle child execve()
     CloseHandle(pr->hProcess);
@@ -297,6 +314,7 @@ textwindows int __proc_harvest(struct Proc *pr, bool iswait4) {
   } else {
     // handle child _Exit()
     __proc_unguard(pr, true);
+    atomic_fetch_add(&__proc.deaths, 1);
     if (dwExitCode == 0xc9af3d51u)
       dwExitCode = kNtStillActive;
     else if (!pr->isvfork && __proc_is_native_child(pr->hProcess))
@@ -325,12 +343,19 @@ textwindows int __proc_harvest(struct Proc *pr, bool iswait4) {
       dll_remove(&__proc.list, &pr->elem);
       dll_make_first(&__proc.zombies, &pr->elem);
       SetEvent(__proc.haszombies);
-      if (!pr->waiters && !__proc.waiters) {
-        if (WIFSIGNALED(dwExitCode)) {
-          sic = CLD_KILLED;
-        } else {
-          sic = CLD_EXITED;
-        }
+      // what RUSAGE_CHILDREN reports: the children waited for, which
+      // an automatically reaped one never is
+      if (!pr->isvfork)
+        rusage_add(&__proc.ruchlds, &ru);
+      if (WIFSIGNALED(dwExitCode)) {
+        sic = CLD_KILLED;
+      } else {
+        sic = CLD_EXITED;
+      }
+      if (pr->exitsig != SIGCHLD) {
+        if (pr->exitsig)
+          __sig_generate(pr->exitsig, sic);
+        sic = 0;
       }
     }
   }
@@ -459,6 +484,112 @@ textwindows dontinstrument static uint32_t __proc_worker(void *arg) {
   return 0;
 }
 
+// the children stay the children of the program execve() starts, as
+// on linux. their process handles ride along in the handle list the new
+// process inherits, and $_COSMO_KIDS tells it what each one is. the
+// handles are filled into `hands` after the first `fixed` slots, two
+// per child; returns how many children, or -1 if there's no room
+textwindows int __proc_export_handles(long *hands, size_t fixed, size_t room,
+                                      struct ProcExport *kids, int max) {
+  int n = 0;
+  struct Dll *e;
+  struct Dll *lists[2] = {__proc.list, __proc.zombies};
+  for (int l = 0; l < 2; ++l)
+    for (e = dll_first(lists[l]); e; e = dll_next(lists[l], e)) {
+      struct Proc *pr = PROC_CONTAINER(e);
+      if (pr->isvfork || pr->status == PROC_UNDEAD)
+        continue;
+      if (n == max || fixed + 2 * n + 2 > room)
+        return -1;
+      kids[n].pid = pr->pid;
+      kids[n].pgid = pr->pgid;
+      kids[n].exitsig = pr->exitsig;
+      hands[fixed + 2 * n] = pr->hProcess;
+      hands[fixed + 2 * n + 1] = pr->hSigGuard;
+      ++n;
+    }
+  return n;
+}
+
+// "_COSMO_KIDS=pid:handle:pgid:exitsig:guard;..." for the new process
+textwindows char *__proc_export_var(const long *hands, size_t fixed,
+                                    const struct ProcExport *kids, int n) {
+  char *var, *p;
+  if (!_weaken(malloc) || !(var = _weaken(malloc)(12 + n * (5 * 21 + 5) + 1)))
+    return 0;
+  p = stpcpy(var, "_COSMO_KIDS=");
+  for (int i = 0; i < n; ++i) {
+    p = FormatInt64(p, kids[i].pid);
+    *p++ = ':';
+    p = FormatInt64(p, hands[fixed + 2 * i]);
+    *p++ = ':';
+    p = FormatInt64(p, kids[i].pgid);
+    *p++ = ':';
+    p = FormatInt64(p, kids[i].exitsig);
+    *p++ = ':';
+    p = FormatInt64(p, hands[fixed + 2 * i + 1]);
+    *p++ = ';';
+  }
+  *p = 0;
+  return var;
+}
+
+// takes the children the program that execve()'d us had, once: a
+// fork() child of ours inherits `done` and leaves them to us. the
+// variable is read from the win32 block, since startup strips the
+// _COSMO_ ones out of environ
+textwindows static void __proc_import(void) {
+  static bool done;
+  char16_t *buf, *s;
+  uint32_t n;
+  if (done)
+    return;
+  done = true;
+  if (!(n = GetEnvironmentVariable(u"_COSMO_KIDS", 0, 0)))
+    return;
+  if (!(buf = HeapAlloc(GetProcessHeap(), 0, n * sizeof(char16_t))))
+    return;
+  if (GetEnvironmentVariable(u"_COSMO_KIDS", buf, n) >= n) {
+    HeapFree(GetProcessHeap(), 0, buf);
+    return;
+  }
+  s = buf;
+  while (*s) {
+    int64_t v[5] = {0};
+    int i = 0;
+    for (;;) {
+      bool neg = *s == '-';
+      if (neg)
+        ++s;
+      while ('0' <= *s && *s <= '9')
+        v[i] = v[i] * 10 + (*s++ - '0');
+      if (neg)
+        v[i] = -v[i];
+      if (*s == ':' && i < 4) {
+        ++s;
+        ++i;
+      } else {
+        break;
+      }
+    }
+    if (*s != ';')
+      break;
+    ++s;
+    if (i != 4 || !v[0] || !v[1])
+      continue;
+    struct Proc *pr;
+    if (!(pr = __proc_new()))
+      break;
+    pr->pid = v[0];
+    pr->hProcess = v[1];
+    pr->pgid = v[2];
+    pr->exitsig = v[3];
+    pr->hSigGuard = v[4];
+    __proc_add(pr);
+  }
+  HeapFree(GetProcessHeap(), 0, buf);
+}
+
 /**
  * Lazy initializes process tracker data structures and worker.
  */
@@ -467,6 +598,7 @@ textwindows static void __proc_setup(void) {
   __proc.hLifeChurn = CreateEvent(0, 0, 0, 0);                  // auto reset
   __proc.haszombies = CreateEvent(0, 1, 0, 0);                  // manual reset
   __proc.hasstopped = CreateEvent(0, 1, 0, 0);                  // manual reset
+  __proc_import();
   __proc.thread = CreateThread(0, STACK_SIZE, __proc_worker, 0,
                                kNtStackSizeParamIsAReservation, 0);
 }
@@ -523,6 +655,8 @@ textwindows struct Proc *__proc_new(void) {
   bzero(proc, sizeof(*proc));
   dll_init(&proc->elem);
   dll_init(&proc->stopelem);
+  proc->exitsig = SIGCHLD;
+  proc->tid = gettid();
   return proc;
 }
 
@@ -537,6 +671,22 @@ textwindows void __proc_add(struct Proc *proc) {
   __proc_pgrp(proc);
   dll_make_first(&__proc.list, &proc->elem);
   SetEvent(__proc.hLifeChurn);
+}
+
+// the signal a clone() child's exit sends, 0 for none
+textwindows void __proc_set_exitsig(int pid, int sig) {
+  struct Dll *e;
+  BLOCK_SIGNALS;
+  __proc_lock();
+  for (e = dll_first(__proc.list); e; e = dll_next(__proc.list, e)) {
+    struct Proc *pr = PROC_CONTAINER(e);
+    if (pid == pr->pid) {
+      pr->exitsig = sig;
+      break;
+    }
+  }
+  __proc_unlock();
+  ALLOW_SIGNALS;
 }
 
 // returns owned handle of direct child process
@@ -562,7 +712,7 @@ textwindows void __proc_killed(int pid, int sig) {
 // linux does. no event is set for it: the stop events are shared with
 // the child, and one left set would spin every waiter. SIGCHLD is what
 // tells the parent, as it is what shells wait for
-textwindows static void __proc_resumed(struct Proc *pr) {
+textwindows void __proc_resumed(struct Proc *pr) {
   pr->stopped = false;
   pr->continued = true;
   if (pr->status == PROC_STOPPED) {
@@ -659,6 +809,17 @@ textwindows int __proc_getpgid(int pid) {
 }
 
 // the living direct children in process group `pgid`, at most `cap`
+// what group a child is in now: one that called setpgid() on itself
+// publishes it, and our own copy is only what we last set
+textwindows static int __proc_pgid(const struct Proc *pr) {
+  if (pr->pgrp) {
+    int published = atomic_load_explicit(&pr->pgrp->pgid, memory_order_acquire);
+    if (published)
+      return published;
+  }
+  return pr->pgid;
+}
+
 textwindows int __proc_group_pids(int pgid, int *pids, int cap) {
   struct Dll *e;
   int n = 0;
@@ -666,7 +827,7 @@ textwindows int __proc_group_pids(int pgid, int *pids, int cap) {
   __proc_lock();
   for (e = dll_first(__proc.list); e && n < cap; e = dll_next(__proc.list, e)) {
     struct Proc *pr = PROC_CONTAINER(e);
-    if (pr->pgid == pgid || pr->pid == pgid)
+    if (__proc_pgid(pr) == pgid || pr->pid == pgid)
       pids[n++] = pr->pid;
   }
   __proc_unlock();
@@ -674,7 +835,79 @@ textwindows int __proc_group_pids(int pgid, int *pids, int cap) {
   return n;
 }
 
+// a child that exited but hasn't been reaped yet is still a pid, and
+// still a member of its process group, the way linux keeps both until
+// wait4() collects it. `group` looks the pid up as a process group id
+textwindows bool __proc_zombie(int pid, bool group) {
+  struct Dll *e;
+  bool found = false;
+  BLOCK_SIGNALS;
+  __proc_lock();
+  for (e = dll_first(__proc.zombies); e && !found;
+       e = dll_next(__proc.zombies, e)) {
+    struct Proc *pr = PROC_CONTAINER(e);
+    found = group ? __proc_pgid(pr) == pid || pr->pid == pid : pr->pid == pid;
+  }
+  __proc_unlock();
+  ALLOW_SIGNALS;
+  return found;
+}
+
+/**
+ * Whether `pid` is a child this process reaped whose handles the worker
+ * thread hasn't closed yet, which keeps win32's process object around:
+ * a pid that's gone on linux.
+ */
+textwindows bool __proc_reaped(int pid) {
+  struct Dll *e;
+  bool found = false;
+  BLOCK_SIGNALS;
+  __proc_lock();
+  for (e = dll_first(__proc.undead); e && !found;
+       e = dll_next(__proc.undead, e))
+    found = PROC_CONTAINER(e)->pid == pid;
+  __proc_unlock();
+  ALLOW_SIGNALS;
+  return found;
+}
+
 // kill() sent SIGCONT to a cosmo child through its signal file
+// a child kill() suspended natively, which is what a stop signal does
+// to a child whose signal file isn't up yet; a continue that reaches the
+// file has to resume it all the same
+textwindows void __proc_set_suspended(int pid, bool on) {
+  struct Dll *e;
+  BLOCK_SIGNALS;
+  __proc_lock();
+  for (e = dll_first(__proc.list); e; e = dll_next(__proc.list, e)) {
+    struct Proc *pr = PROC_CONTAINER(e);
+    if (pid == pr->pid) {
+      pr->suspended = on;
+      break;
+    }
+  }
+  __proc_unlock();
+  ALLOW_SIGNALS;
+}
+
+textwindows bool __proc_take_suspended(int pid) {
+  bool was = false;
+  struct Dll *e;
+  BLOCK_SIGNALS;
+  __proc_lock();
+  for (e = dll_first(__proc.list); e; e = dll_next(__proc.list, e)) {
+    struct Proc *pr = PROC_CONTAINER(e);
+    if (pid == pr->pid) {
+      was = pr->suspended;
+      pr->suspended = false;
+      break;
+    }
+  }
+  __proc_unlock();
+  ALLOW_SIGNALS;
+  return was;
+}
+
 textwindows void __proc_continued(int pid) {
   bool changed = false;
   struct Dll *e;
@@ -725,6 +958,16 @@ textwindows int64_t __proc_search(int pid) {
       break;
     }
   }
+  // a child that exited but wasn't reaped is still a pid, with the
+  // handle kept until the reap
+  if (!handle)
+    for (e = dll_first(__proc.zombies); e; e = dll_next(__proc.zombies, e)) {
+      struct Proc *pr = PROC_CONTAINER(e);
+      if (pid == pr->pid) {
+        handle = pr->hProcess;
+        break;
+      }
+    }
   __proc_unlock();
   ALLOW_SIGNALS;
   return handle;

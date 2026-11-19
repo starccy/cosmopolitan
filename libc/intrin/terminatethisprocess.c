@@ -26,6 +26,7 @@
 #include "libc/intrin/atomic.h"
 #include "libc/intrin/describebacktrace.h"
 #include "libc/intrin/weaken.h"
+#include "libc/intrin/peer.internal.h"
 #include "libc/limits.h"
 #include "libc/nt/files.h"
 #include "libc/nt/memory.h"
@@ -110,11 +111,23 @@ textwindows void __sig_wipe(void) {
 /**
  * Terminates the calling process and all of its threads.
  */
+void __pty_exit_nt(void);
+void __scm_exit_nt(void);
+void __sock_exit_nt(void);
+
 textwindows void TerminateThisProcess(uint32_t dwExitCode) {
 
   // if this is a vfork()'d process then _Exit() becomes longjmp()
   if (_weaken(sys_vfork_nt_exit))
     _weaken(sys_vfork_nt_exit)(dwExitCode);
+
+  // a session leader hangs up its terminal, and the other ends of
+  // unix streams learn this one is leaving
+  if (_weaken(__pty_exit_nt))
+    _weaken(__pty_exit_nt)();
+  if (_weaken(__scm_exit_nt))
+    _weaken(__scm_exit_nt)();
+  __peer_exit_nt();
 
   // a parent that isn't a cosmo process gets an exit code the way a
   // shell shows it: N for exit(N), 128 plus the signal for a signal death
@@ -140,6 +153,10 @@ textwindows void TerminateThisProcess(uint32_t dwExitCode) {
       break;
     }
   }
+
+  // tcp connections are closed rather than reset
+  if (_weaken(__sock_exit_nt))
+    _weaken(__sock_exit_nt)();
 
   // TODO(jart): wait for vfork() threads to die first?
 

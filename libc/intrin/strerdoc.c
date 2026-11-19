@@ -194,9 +194,9 @@ const char* _strerdoc(int e) {
     case EHOSTUNREACH:
       return "Host unreachable error";
     case EALREADY:
-      return "Connection already in progress";
-    case EINPROGRESS:
       return "Operation already in progress";
+    case EINPROGRESS:
+      return "Operation now in progress";
     case ESTALE:
       return "Stale error";
     case EDQUOT:

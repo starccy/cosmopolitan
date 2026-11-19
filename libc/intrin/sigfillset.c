@@ -34,7 +34,7 @@ int sigfillset(sigset_t *set) {
   *set &= ~(1ull << (SIGTHR - 1));
   if (IsOpenbsd())
     *set &= 0xffffffff;  // it doesn't really exist
-  if (IsXnu())
-    *set &= 0xffffffff;  // it doesn't really exist
+  if (IsXnu() && !IsXnuSilicon())
+    *set &= 0xffffffff;  // silicon has the realtime ones of rtsig-xnu.c
   return 0;
 }

@@ -16,7 +16,9 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include "libc/calls/calls.h"
 #include "libc/calls/syscall-nt.internal.h"
+#include "libc/thread/posixthread.internal.h"
 #include "libc/intrin/strace.h"
 #include "libc/nt/enum/processcreationflags.h"
 #include "libc/nt/errors.h"
@@ -25,12 +27,26 @@
 #include "libc/proc/proc.h"
 #include "libc/sysv/consts/prio.h"
 #include "libc/sysv/errfuns.h"
+#include "libc/sysv/pib.h"
 
 textwindows int sys_getpriority_nt(int which, unsigned pid) {
 
   if (which != PRIO_PROCESS) {
     return einval();
   }
+
+  if (!pid)
+    pid = gettid();
+  if (pid == _pthread_tid(&_pthread_static)) {
+    pid = 0;
+  } else if (pid != getpid()) {
+    int nice, rc = __sched_getnice_nt(pid, &nice);
+    if (rc != -2)
+      return rc ? rc : nice;
+  }
+
+  if ((!pid || pid == getpid()) && __get_pib()->nice)
+    return __get_pib()->nice - 100;
 
   int64_t handle;
   if (!(handle = __proc_handle(pid))) {

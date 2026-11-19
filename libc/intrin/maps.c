@@ -110,6 +110,10 @@ textstartup void __maps_stack(char *stackaddr, int pagesz, int guardsize,
   __maps.stack.prot = stackprot;
   __maps.stack.hand = MAPS_SUBREGION;
   __maps.stack.flags = MAP_PRIVATE | MAP_ANONYMOUS;
+  // windows commits the main stack as it's used (see winmain), so
+  // fork() copies it by what's committed
+  if (IsWindows())
+    __maps.stack.flags |= MAP_NOCOMMIT;
   __maps_adder(&__maps.stack, pagesz);
   if (guardsize) {
     __maps.guard.addr = stackaddr;

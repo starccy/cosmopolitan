@@ -19,6 +19,8 @@
 #include "libc/macros.h"
 
 	.underrun
+	.data
+	.balign	8
 //	Uniquely identifies each artifact linked in an address space.
 __dso_handle:
 	.quad	__dso_handle

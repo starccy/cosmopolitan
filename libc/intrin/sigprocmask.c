@@ -21,7 +21,12 @@
 #include "libc/calls/struct/sigset.internal.h"
 #include "libc/dce.h"
 #include "libc/intrin/describeflags.h"
+#include "libc/intrin/kprintf.h"
 #include "libc/intrin/strace.h"
+#include "libc/sysv/errfuns.h"
+#include "libc/intrin/weaken.h"
+#include "libc/calls/internal.h"
+#include "libc/sysv/consts/sig.h"
 
 /**
  * Changes signal blocking state of calling thread, e.g.:
@@ -47,10 +52,21 @@ int sigprocmask(int how, const sigset_t *opt_set, sigset_t *opt_out_oldset) {
   //          threads when opt_set is specified.
   int rc;
   sigset_t old = {0};
-  if (IsMetal() || IsWindows()) {
+  if ((opt_set && kisdangerous(opt_set)) ||
+      (opt_out_oldset && kisdangerous(opt_out_oldset))) {
+    rc = efault();
+  } else if (IsMetal() || IsWindows()) {
     rc = __sig_mask(how, opt_set, &old);
   } else {
-    rc = sys_sigprocmask(how, opt_set, opt_out_oldset ? &old : 0);
+    rc = sys_sigprocmask(how, opt_set, &old);
+    // signals xnu would drop while they're blocked, see sigaction.c
+    if (rc != -1 && opt_set && IsXnu() && _weaken(__sig_hold_xnu)) {
+      uint64_t now = how == SIG_BLOCK     ? old | *opt_set
+                     : how == SIG_UNBLOCK ? old & ~*opt_set
+                                          : *opt_set;
+      if ((now ^ old) & 0x7fffffff)
+        _weaken(__sig_hold_xnu)(now & ~old, old & ~now);
+    }
   }
   if (rc != -1 && opt_out_oldset)
     *opt_out_oldset = old;

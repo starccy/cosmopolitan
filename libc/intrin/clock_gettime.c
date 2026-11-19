@@ -57,6 +57,8 @@ static int sys_clock_gettime_boottime_xnu(struct timespec *ts) {
 static int sys_clock_gettime_syslib(int clock, struct timespec *ts) {
   if (IsXnu() && clock == CLOCK_BOOTTIME)
     return sys_clock_gettime_boottime_xnu(ts);
+  if (IsXnu() && clock < 0)
+    return sys_clock_gettime_pid_xnu(clock, ts);
   return __syslib->__clock_gettime(__clock2host(clock), ts);
 }
 
@@ -104,7 +106,8 @@ static int clock_gettime_impl(int clock, struct timespec *ts) {
   if (clock < 0 && !IsLinux()) {
     if (_weaken(__clock_gettime_pid))
       return _weaken(__clock_gettime_pid)(clock, ts);
-    return -EINVAL;
+    if (!IsXnu())
+      return -EINVAL;
   }
   return __clock_gettime(clock, ts);
 }

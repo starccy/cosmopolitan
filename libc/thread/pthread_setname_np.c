@@ -37,20 +37,6 @@
 #include "libc/thread/thread.h"
 #include "libc/thread/tls.h"
 
-textwindows static errno_t pthread_setname_nt(struct PosixThread *pt,
-                                              const char *name) {
-  char16_t name16[512];
-  axdx_t r = tprecode8to16(name16, ARRAYLEN(name16), name);
-  int64_t hand =
-      pt == _pthread_self() ? GetCurrentThread() : _pthread_syshand(pt);
-  int32_t hr = SetThreadDescription(hand, name16);
-  if (hr < 0)
-    return __errno_windows2linux(hr & 0xffff);
-  if (r.ax + 1 >= ARRAYLEN(name16))
-    return ERANGE;  // name may have been truncated
-  return 0;
-}
-
 static errno_t pthread_setname_impl(struct PosixThread *pt, const char *name) {
   char path[128], *p;
   int e, fd, rc, tid, len;
@@ -58,9 +44,7 @@ static errno_t pthread_setname_impl(struct PosixThread *pt, const char *name) {
   len = strlen(name);
   tid = _pthread_tid(pt);
 
-  if (IsWindows()) {
-    return pthread_setname_nt(pt, name);
-  } else if (IsXnu()) {
+  if (IsXnu()) {
     // xnu only names the calling thread, which is all Apple's own
     // pthread_setname_np() offers too. the kernel keeps 63 bytes and
     // has no way to read a name back, so a copy stays here for
@@ -78,6 +62,17 @@ static errno_t pthread_setname_impl(struct PosixThread *pt, const char *name) {
         return rc;
       }
     }
+    strlcpy(pt->pt_name, name, sizeof(pt->pt_name));
+    return 0;
+  } else if (IsWindows()) {
+    // SetThreadDescription() (Windows 10 1607+) takes any length; the
+    // name shows up in debuggers and in the ETW thread events
+    char16_t name16[256];
+    tprecode8to16(name16, ARRAYLEN(name16), name);
+    intptr_t hr = (intptr_t)SetThreadDescription(_pthread_syshand(pt), name16);
+    if (hr < 0)
+      return ENOSYS;
+    // what /proc/<pid>/task/<tid>/comm reads back
     strlcpy(pt->pt_name, name, sizeof(pt->pt_name));
     return 0;
   } else if (IsLinux()) {
@@ -165,7 +160,7 @@ static errno_t pthread_setname_impl(struct PosixThread *pt, const char *name) {
  * @return 0 on success, or errno on error
  * @raise ERANGE if length of `name` exceeded system limit, in which
  *    case the name may have still been set with os using truncation
- * @raise ENOSYS on AMD64-XNU
+ * @raise ENOSYS on Windows and AMD64-XNU
  * @see pthread_getname_np()
  */
 errno_t pthread_setname_np(pthread_t thread, const char *name) {

@@ -22,6 +22,7 @@
 #include "libc/dce.h"
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/strace.h"
+#include "libc/sysv/errfuns.h"
 
 /**
  * Sets nice value of thing.
@@ -45,6 +46,8 @@
  * @see getpriority()
  */
 int setpriority(int which, unsigned who, int value) {
+  if (IsXnu() && (unsigned)which > 2)
+    return einval();
   int rc;
   if (!IsWindows()) {
     rc = sys_setpriority(which, who, value);

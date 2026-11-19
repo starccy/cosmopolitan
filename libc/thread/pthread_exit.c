@@ -34,6 +34,7 @@
 #include "libc/runtime/internal.h"
 #include "libc/runtime/runtime.h"
 #include "libc/str/str.h"
+#include "libc/thread/lock.h"
 #include "libc/thread/posixthread.internal.h"
 #include "libc/thread/thread.h"
 #include "libc/thread/tls.h"
@@ -103,6 +104,9 @@ wontreturn void pthread_exit(void *rc) {
 
   // free resources
   __cxa_thread_finalize();
+
+  // robust mutexes still held pass to their next lockers as EOWNERDEAD
+  __mutex_robust_exit();
 
   // run atexit handlers if orphaned thread
   // notice how we avoid acquiring the pthread gil

@@ -18,10 +18,22 @@ void dlmalloc_post_fork_parent(void) {
 }
 
 void dlmalloc_post_fork_child(void) {
+  // a thread the fork left behind may have been cutting a slab
+  atomic_store_explicit(&run.lock, 0, memory_order_relaxed);
   for (long i = 0; i < COSMO_SHARDS; ++i)
     if (g_heaps[i].state.magic)
       REFRESH_LOCK(&g_heaps[i].state.mutex);
   REFRESH_LOCK(&g_gil);
+  // win32 copies a forking process's memory while its other threads
+  // run, so their caches came over as lists that may lead anywhere.
+  // they're dropped unwalked, and what they held stays allocated
+  if (IsWindows()) {
+    tmspace_get_f getter = __get_tls()->tib_malloc;
+    struct Tcache *mine = getter != &tmspace_get ? tcache_of(getter()) : 0;
+    for (long i = 0; i < COSMO_SHARDS; ++i)
+      if (g_tcache + i != mine)
+        bzero(g_tcache + i, sizeof(g_tcache[i]));
+  }
 }
 
 /* Initialize mparams */

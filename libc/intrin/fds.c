@@ -19,12 +19,14 @@
 #include "libc/intrin/fds.h"
 #include "libc/assert.h"
 #include "libc/calls/internal.h"
+#include "libc/sock/internal.h"
 #include "libc/calls/state.internal.h"
 #include "libc/calls/ttydefaults.h"
 #include "libc/dce.h"
 #include "libc/intrin/atomic.h"
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/maps.h"
+#include "libc/intrin/peer.internal.h"
 #include "libc/intrin/nomultics.h"
 #include "libc/intrin/pushpop.h"
 #include "libc/intrin/weaken.h"
@@ -85,7 +87,7 @@ textstartup void __init_fds(void) {
   fds = &__get_pib()->fds;
   atomic_init(&fds->f, 3);
   // on nt only the entries in use get committed, see __ensurefds_unlocked
-  size_t fds_map_size = ROUNDUP(sizeof(struct Fd) * 20000, __gransize);
+  size_t fds_map_size = ROUNDUP(sizeof(struct Fd) * FDS_MAX, __gransize);
   fds->p = mmap(0, fds_map_size, PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS | (IsWindows() ? MAP_NORESERVE : 0),
                 -1, 0);
@@ -130,6 +132,7 @@ textstartup void __init_fds(void) {
       unsetenv("_COSMO_FDS_V2");
       for (;;) {
         long fd, kind, flags, mode, handle, shand, type, family, protocol;
+        long pipesz, peerid, peersect, peerend;
         if (!TokAtoi(&fdspec, &fd))
           break;
         if (!TokAtoi(&fdspec, &handle))
@@ -148,6 +151,14 @@ textstartup void __init_fds(void) {
           break;
         if (!TokAtoi(&fdspec, &protocol))
           break;
+        if (!TokAtoi(&fdspec, &pipesz))
+          break;
+        if (!TokAtoi(&fdspec, &peerid))
+          break;
+        if (!TokAtoi(&fdspec, &peersect))
+          break;
+        if (!TokAtoi(&fdspec, &peerend))
+          break;
         __ensurefds_unlocked(fd);
         struct Fd *f = fds->p + fd;
         if (f->handle && f->handle != -1 && f->handle != handle) {
@@ -162,8 +173,14 @@ textstartup void __init_fds(void) {
         f->type = type;
         f->family = family;
         f->protocol = protocol;
+        f->pipesz = pipesz;
         if (kind == kFdFile && type == kFifoMark)
           f->fifow = protocol;
+        if (peersect)
+          __peer_adopt_nt(f, peerid, peersect, peerend);
+        // an inet socket's state is asked of winsock, see inetsock-nt.c
+        if (kind == kFdSocket && _weaken(__inet_adopt_nt))
+          _weaken(__inet_adopt_nt)(f);
         atomic_store_explicit(&fds->f, fd + 1, memory_order_relaxed);
 
         if (shand) {

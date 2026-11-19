@@ -6,6 +6,9 @@ COSMOPOLITAN_C_START_
 #define RLIMIT_VAR_BUF_SIZE (14 + (1 + 20) * RLIM_NLIMITS * 2 + 1)
 
 void __rlimit_launch(void);
+void __rlimit_fork(void);
+void __rlimit_cpu_launch_xnu(void);
+void __rlimit_cpu_exceeded(void);
 void __rlimit_serialize(char[RLIMIT_VAR_BUF_SIZE]);
 
 COSMOPOLITAN_C_END_

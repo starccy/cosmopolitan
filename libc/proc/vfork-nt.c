@@ -110,6 +110,7 @@ textwindows void sys_vfork_nt_exec(intptr_t hProcess) {
       self->proc->pgid = pid;
     if (self->pgid == placeholder)
       self->pgid = pid;
+    __proc_guard_spawned(self->proc, hProcess, pid);
     char16_t path[128];
     UnmapViewOfFile(self->sigpending);
     self->sigpending = &__fake_process_signals;

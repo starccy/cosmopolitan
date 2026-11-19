@@ -18,6 +18,7 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/sched-sysv.internal.h"
 #include "libc/calls/struct/sched_param.h"
+#include "libc/calls/syscall-nt.internal.h"
 #include "libc/dce.h"
 #include "libc/errno.h"
 #include "libc/intrin/atomic.h"
@@ -36,6 +37,10 @@ errno_t _pthread_reschedule(struct PosixThread *pt) {
     rc = sys_sched_setscheduler(tid, policy, &param);
   } else if (IsFreebsd()) {
     rc = _pthread_setschedparam_freebsd(tid, policy, &param);
+  } else if (IsWindows()) {
+    rc = __pthread_reschedule_nt(pt);
+  } else if (IsXnuSilicon()) {
+    rc = __pthread_reschedule_xnu(pt);
   } else {
     rc = enosys();
   }

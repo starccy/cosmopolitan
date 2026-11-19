@@ -48,7 +48,7 @@ const char *_DescribeStat(char buf[N], int rc, const struct stat *st) {
   }
 
   if (st->st_nlink != 1) {
-    append(", .st_%s=%'lu", "nlink", st->st_nlink);
+    append(", .st_%s=%'lu", "nlink", (unsigned long)st->st_nlink);
   }
 
   if (st->st_uid) {
@@ -68,7 +68,7 @@ const char *_DescribeStat(char buf[N], int rc, const struct stat *st) {
   }
 
   if (st->st_gen) {
-    append(", .st_%s=%'lu", "gen", st->st_gen);
+    append(", .st_%s=%'lu", "gen", (unsigned long)st->st_gen);
   }
 
   if (st->st_flags) {
@@ -80,7 +80,7 @@ const char *_DescribeStat(char buf[N], int rc, const struct stat *st) {
   }
 
   if (st->st_blksize != 4096) {
-    append(", .st_%s=%'lu", "blksize", st->st_blksize);
+    append(", .st_%s=%'lu", "blksize", (unsigned long)st->st_blksize);
   }
 
   append("}");
