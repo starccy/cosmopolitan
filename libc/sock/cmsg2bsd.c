@@ -129,13 +129,41 @@ size_t __cmsg2linux(const void *src, size_t srclen, void *dst, size_t dstcap) {
       break;
     size_t payload = blen - BSD_HDR;
     h.cmsg_len = sizeof(h) + payload;
-    if (CMSG_ALIGN(h.cmsg_len) > dstcap - di)
-      break;
     memcpy(&h.cmsg_level, s + si + 4, 4);
     memcpy(&h.cmsg_type, s + si + 8, 4);
-    level2linux(&h.cmsg_level, &h.cmsg_type);
+    // xnu's IP_RECVDSTADDR carries the address linux's option for it
+    // reports, see dualstack-xnu.c
+    if (IsXnu() && h.cmsg_level == SOL_IP && h.cmsg_type == 7)
+      h.cmsg_type = IP_RECVORIGDSTADDR;
+    else
+      level2linux(&h.cmsg_level, &h.cmsg_type);
+    // xnu tags a received ttl with IP_RECVTTL and sends one byte; linux
+    // tags it IP_TTL and sends an int
+    bool ttl = IsXnu() && h.cmsg_level == SOL_IP && h.cmsg_type == IP_RECVTTL &&
+               payload == 1;
+    if (ttl) {
+      h.cmsg_type = IP_TTL;
+      h.cmsg_len = sizeof(h) + sizeof(int);
+    }
+    if (CMSG_ALIGN(h.cmsg_len) > dstcap - di)
+      break;
     memcpy(d + di, &h, sizeof(h));
-    memcpy(d + di + sizeof(h), s + si + BSD_HDR, payload);
+    if (ttl) {
+      int v = s[si + BSD_HDR];
+      memcpy(d + di + sizeof(h), &v, sizeof(v));
+    } else {
+      memcpy(d + di + sizeof(h), s + si + BSD_HDR, payload);
+    }
+    // xnu leaves ipi_spec_dst zero where linux puts the local address
+    // the datagram was delivered to, which is ipi_addr here
+    if (IsXnu() && h.cmsg_level == SOL_IP && h.cmsg_type == IP_PKTINFO &&
+        payload == 12) {
+      uint32_t spec, addr;
+      memcpy(&spec, d + di + sizeof(h) + 4, 4);
+      memcpy(&addr, d + di + sizeof(h) + 8, 4);
+      if (!spec)
+        memcpy(d + di + sizeof(h) + 4, &addr, 4);
+    }
     // xnu's timeval has a 32-bit tv_usec and padding where linux's has
     // a 64-bit one
     if (IsXnu() && h.cmsg_level == SOL_SOCKET &&

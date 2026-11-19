@@ -43,6 +43,8 @@ int listen(int fd, int backlog) {
   if (__isfdkind(fd, kFdZip)) {
     rc = enotsock();
   } else if (!IsWindows()) {
+    if (IsXnu())
+      __xnu_tcp_relisten(fd);
     rc = sys_listen(fd, backlog);
     if (!rc && IsXnu()) {
       // xnu can't read SO_ACCEPTCONN back, so getsockopt() answers it

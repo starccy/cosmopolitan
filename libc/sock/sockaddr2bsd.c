@@ -16,6 +16,7 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include "libc/dce.h"
 #include "libc/intrin/kprintf.h"
 #include "libc/sock/internal.h"
 #include "libc/sock/struct/sockaddr.internal.h"
@@ -67,6 +68,18 @@ int sockaddr2bsd(const void *addr, uint32_t addrsize,
       }
     } else if (((struct sockaddr *)addr)->sa_family == AF_UNIX) {
       famsize = sizeof(((struct sockaddr_un *)addr)->sun_family);
+      const char *name;
+      size_t namelen;
+      if (IsXnu() && __abstract_name(addr, addrsize, &name, &namelen)) {
+        // an abstract name, which xnu hasn't got, see abstract-xnu.c
+        __abstract_dir();
+        len = __abstract_path(name, namelen, out_addr->sun.sun_path);
+        out_addr->sun.sun_len = 0;
+        out_addr->sun.sun_family = AF_UNIX;
+        *out_addrsize = sizeof(out_addr->sun.sun_len) +
+                        sizeof(out_addr->sun.sun_family) + len;
+        return 0;
+      }
       if (addrsize >= famsize &&
           (len = strnlen(((struct sockaddr_un *)addr)->sun_path,
                          addrsize - famsize)) <

@@ -71,6 +71,9 @@ int __credopt_set(int fd, int optname, const void *optval, uint32_t optlen) {
     return -1;
   if (!u)
     return eopnotsupp();
+  // what's queued keeps the credentials it had, see unixpeer-xnu.c
+  if (IsXnu() && _weaken(__xnu_cred_passcred))
+    _weaken(__xnu_cred_passcred)(fd);
   __fds_lock();
   if (__ensurefds_unlocked(fd) == -1) {
     __fds_unlock();
@@ -80,8 +83,9 @@ int __credopt_set(int fd, int optname, const void *optval, uint32_t optlen) {
   __fds_unlock();
   if (IsXnu() && _weaken(__xnu_unix_passcred))
     _weaken(__xnu_unix_passcred)(fd, !!*(const int *)optval);
-  if (IsWindows() && *(const int *)optval && _weaken(__scm_passcred_nt))
-    _weaken(__scm_passcred_nt)(__get_pib()->fds.p + fd);
+  if (IsWindows() && _weaken(__scm_passcred_nt))
+    _weaken(__scm_passcred_nt)(__get_pib()->fds.p + fd,
+                               !!*(const int *)optval);
   return 0;
 }
 
@@ -105,10 +109,20 @@ static int cred_peer(int fd, struct ucred *c) {
   // a datagram socket made by socket(), connected or not, has none
   if (fd < __get_pib()->fds.n && __get_pib()->fds.p[fd].xnudgram)
     return 0;
+  // a listener's are its own, which linux sets at listen()
+  if (fd < __get_pib()->fds.n && __get_pib()->fds.p[fd].listening) {
+    c->pid = getpid();
+    c->uid = getuid();
+    c->gid = getgid();
+    return c->pid;
+  }
   int32_t pid = 0;
   uint32_t len = sizeof(pid);
   if (sys_getsockopt(fd, XNU_SOL_LOCAL, XNU_LOCAL_PEERPID, &pid, &len) == -1 ||
       !pid)
+    // the peer named when the connection was made, which outlives it
+    pid = fd < __get_pib()->fds.n ? __get_pib()->fds.p[fd].credpid : 0;
+  if (!pid)
     return _weaken(__xnu_unix_peer_pid) ? _weaken(__xnu_unix_peer_pid)(fd, c)
                                         : 0;
   c->pid = pid;
@@ -155,17 +169,27 @@ int __credopt_get(int fd, int optname, void *optval, uint32_t *optlen) {
  * MSG_CTRUNC when it doesn't fit.
  */
 size_t __cred_cmsg(struct msghdr *msg, int pid) {
-  if (!msg->msg_control ||
-      msg->msg_controllen < CMSG_LEN(sizeof(struct ucred))) {
+  // a message sent while neither end had SO_PASSCRED carries nobody's
+  // credentials, which linux reports as pid 0 and the overflow ids
+  struct ucred u = {pid, getuid(), getgid()};
+  if (!pid)
+    u = (struct ucred){0, 65534, 65534};
+  // one that doesn't fit whole is cut to what does, as linux has it,
+  // down to the header alone
+  if (!msg->msg_control || msg->msg_controllen < sizeof(struct cmsghdr)) {
     msg->msg_flags |= MSG_CTRUNC;
     return 0;
   }
+  size_t len = CMSG_LEN(sizeof(u));
+  if (msg->msg_controllen < len) {
+    msg->msg_flags |= MSG_CTRUNC;
+    len = msg->msg_controllen;
+  }
   struct cmsghdr *c = msg->msg_control;
-  c->cmsg_len = CMSG_LEN(sizeof(struct ucred));
+  c->cmsg_len = len;
   c->cmsg_level = SOL_SOCKET;
   c->cmsg_type = SCM_CREDENTIALS;
-  struct ucred u = {pid, getuid(), getgid()};
-  memcpy(CMSG_DATA(c), &u, sizeof(u));
+  memcpy(CMSG_DATA(c), &u, len - CMSG_LEN(0));
   return MIN(CMSG_SPACE(sizeof(u)), msg->msg_controllen);
 }
 

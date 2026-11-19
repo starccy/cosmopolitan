@@ -20,6 +20,7 @@
 #include "libc/calls/internal.h"
 #include "libc/calls/struct/iovec.internal.h"
 #include "libc/dce.h"
+#include "libc/errno.h"
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/strace.h"
 #include "libc/sock/internal.h"
@@ -77,8 +78,14 @@ ssize_t recv(int fd, void *buf, size_t size, int flags) {
     rc = enotsock();
   } else if (!IsWindows()) {
     int hflags = __msg2host(flags);
-    if (IsXnu()) {
+    int ue;
+    if (IsXnu() && __xnu_udp(fd) && (ue = __xnu_udp_take_error(fd, 0))) {
+      errno = ue;
+      rc = -1;
+    } else if (IsXnu()) {
       rc = __xnu_unix_recvfrom(fd, buf, size, flags, 0, 0);
+      if (rc == -1 && __xnu_udp(fd))
+        __xnu_udp_failed(fd, errno);
     } else if (hflags != -1) {
       rc = sys_recvfrom(fd, buf, size, hflags, 0, 0);
     } else {

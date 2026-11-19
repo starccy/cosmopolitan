@@ -2,6 +2,8 @@
 #include "libc/calls/calls.h"
 #include "libc/calls/cp.internal.h"
 #include "libc/calls/internal.h"
+#include "libc/calls/pipesz.internal.h"
+#include "libc/calls/pty.internal.h"
 #include "libc/calls/sig.internal.h"
 #include "libc/calls/state.internal.h"
 #include "libc/calls/struct/sigset.h"
@@ -31,6 +33,7 @@
 #include "libc/nt/enum/status.h"
 #include "libc/nt/enum/wait.h"
 #include "libc/nt/errors.h"
+#include "libc/nt/synchronization.h"
 #include "libc/nt/events.h"
 #include "libc/nt/files.h"
 #include "libc/nt/iocp.h"
@@ -49,6 +52,7 @@
 #include "libc/nt/thread.h"
 #include "libc/nt/winsock.h"
 #include "libc/sock/epoll.h"
+#include "libc/sock/internal.h"
 #include "libc/sock/struct/pollfd.h"
 #include "libc/str/str.h"
 #include "libc/sysv/consts/af.h"
@@ -104,6 +108,7 @@
 #define EV_EOF     0x8000
 #define EV_OOBAND  0x2000  // xnu
 #define NOTE_OOB   0x0002  // xnu
+#define NOTE_LOWAT 0x0001
 // </sync with the host headers>
 
 struct KeventXnu {  // also openbsd
@@ -181,6 +186,33 @@ dontinline static void KeventSet(void *buf, int i, uint64_t ident, int filter,
   }
 }
 
+static void KeventOr(void *buf, int i, uint32_t flags) {
+  if (IsFreebsd()) {
+    ((struct KeventFreebsd *)buf)[i].flags |= flags;
+  } else if (IsNetbsd()) {
+    ((struct KeventNetbsd *)buf)[i].flags |= flags;
+  } else {
+    ((struct KeventXnu *)buf)[i].flags |= flags;
+  }
+}
+
+// asks a read or write filter for a low water mark of n bytes
+static void KeventLowat(void *buf, int i, int64_t n) {
+  if (IsFreebsd()) {
+    struct KeventFreebsd *k = (struct KeventFreebsd *)buf + i;
+    k->fflags |= NOTE_LOWAT;
+    k->data = n;
+  } else if (IsNetbsd()) {
+    struct KeventNetbsd *k = (struct KeventNetbsd *)buf + i;
+    k->fflags |= NOTE_LOWAT;
+    k->data = n;
+  } else {
+    struct KeventXnu *k = (struct KeventXnu *)buf + i;
+    k->fflags |= NOTE_LOWAT;
+    k->data = n;
+  }
+}
+
 dontinline static void KeventGet(const void *buf, int i, uint64_t *ident,
                       int *filter, uint32_t *flags, uint32_t *fflags,
                       int64_t *data, uint64_t *udata) {
@@ -224,12 +256,23 @@ static int sys_epoll_create_kq(int flags) {
 // an fd's bit goes when it's closed or dup'd over. a child gets the
 // list from fork() but not the kqueues, so an entry made by another
 // process is dropped
+struct KqStashed {
+  uint64_t ident;
+  struct epoll_event ev;
+};
+
 struct KqSet {
   struct KqSet *next;
   int kq;
   int pid;
   int nbits;
   uint64_t *bits;
+  uint32_t *events;  // what each member was added with, nbits * 64
+  uint64_t *udata;   // and the data to hand back, for the members below
+  uint64_t *pkt;     // xnu: members that are socketpair(SOCK_SEQPACKET) ends
+  uint64_t *said;    // and whose hangup an edge triggered wait has reported
+  int nstash;
+  struct KqStashed *stash;  // edge triggered events a wait had no room for
 };
 
 static struct KqSet *g_kqsets;
@@ -259,6 +302,11 @@ static struct KqSet *KqSetOf(int kq, bool make) {
     if (s->pid != pid) {
       *pp = s->next;
       free(s->bits);
+      free(s->events);
+      free(s->udata);
+      free(s->pkt);
+      free(s->said);
+      free(s->stash);
       free(s);
       continue;
     }
@@ -275,6 +323,15 @@ static struct KqSet *KqSetOf(int kq, bool make) {
   return s;
 }
 
+// under g_kqlock
+static void KqUnstashFd(struct KqSet *s, int fd) {
+  int j = 0;
+  for (int i = 0; i < s->nstash; ++i)
+    if (s->stash[i].ident != fd)
+      s->stash[j++] = s->stash[i];
+  s->nstash = j;
+}
+
 static bool KqHas(const struct KqSet *s, int fd) {
   return s && fd / 64 < s->nbits && (s->bits[fd / 64] >> (fd % 64)) & 1;
 }
@@ -287,8 +344,26 @@ static void KqMark(struct KqSet *s, int fd, bool on) {
     uint64_t *b = realloc(s->bits, n * sizeof(*b));
     if (!b)
       return;
-    bzero(b + s->nbits, (n - s->nbits) * sizeof(*b));
     s->bits = b;
+    uint32_t *e = realloc(s->events, n * 64 * sizeof(*e));
+    if (!e)
+      return;
+    s->events = e;
+    uint64_t *u = realloc(s->udata, n * 64 * sizeof(*u));
+    if (!u)
+      return;
+    s->udata = u;
+    uint64_t *p = realloc(s->pkt, n * sizeof(*p));
+    if (!p)
+      return;
+    s->pkt = p;
+    uint64_t *q = realloc(s->said, n * sizeof(*q));
+    if (!q)
+      return;
+    s->said = q;
+    bzero(b + s->nbits, (n - s->nbits) * sizeof(*b));
+    bzero(p + s->nbits, (n - s->nbits) * sizeof(*p));
+    bzero(q + s->nbits, (n - s->nbits) * sizeof(*q));
     s->nbits = n;
   }
   if (on) {
@@ -296,6 +371,69 @@ static void KqMark(struct KqSet *s, int fd, bool on) {
   } else {
     s->bits[fd / 64] &= ~(1ull << (fd % 64));
   }
+  s->pkt[fd / 64] &= ~(1ull << (fd % 64));
+  s->said[fd / 64] &= ~(1ull << (fd % 64));
+}
+
+// xnu wakes nobody when the peer of a socketpair(SOCK_SEQPACKET) end goes
+// away, and a kqueue filter on the end says nothing either, so a wait on
+// a set with such a member goes in slices that look for it, as poll()
+// does. with `out` the hangups found are added to the k events it holds,
+// and an edge triggered member's is remembered as told; without, they're
+// only counted
+static int KqPktGone(int kq, struct epoll_event *out, int k, int maxevents) {
+  int found = 0;
+  pthread_mutex_lock(&g_kqlock);
+  struct KqSet *s = KqSetOf(kq, false);
+  for (int w = 0; s && w < s->nbits; ++w) {
+    for (uint64_t bits = s->pkt[w] & ~s->said[w]; bits; bits &= bits - 1) {
+      int fd = w * 64 + __builtin_ctzll(bits);
+      uint32_t want = s->events[fd];
+      // asked with POLLIN whatever the member wants, since a hangup is
+      // reported to one that wants nothing
+      struct pollfd p = {fd, POLLIN | (want & EPOLLRDHUP ? POLLRDHUP : 0)};
+      if (!_weaken(__xnu_unix_poll)(&p, 1, true))
+        continue;
+      uint32_t ev = (p.revents & POLLHUP ? EPOLLHUP : 0) |
+                    (p.revents & POLLIN ? want & EPOLLIN : 0) |
+                    (p.revents & POLLRDHUP ? EPOLLRDHUP : 0);
+      // a peer that's gone has stopped writing too
+      if (ev & EPOLLHUP)
+        ev |= want & EPOLLRDHUP;
+      if (!ev)
+        continue;
+      ++found;
+      if (!out)
+        continue;
+      int j;
+      for (j = 0; j < k; ++j)
+        if (out[j].data.u64 == s->udata[fd])
+          break;
+      if (j < k) {
+        out[j].events |= ev;
+      } else if (k < maxevents) {
+        out[k].events = ev;
+        out[k].data.u64 = s->udata[fd];
+        ++k;
+      } else {
+        continue;
+      }
+      if (want & (EPOLLET | EPOLLONESHOT))
+        s->said[w] |= 1ull << (fd % 64);
+    }
+  }
+  pthread_mutex_unlock(&g_kqlock);
+  return out ? k : found;
+}
+
+static bool KqPkt(int kq) {
+  bool r = false;
+  pthread_mutex_lock(&g_kqlock);
+  struct KqSet *s = KqSetOf(kq, false);
+  for (int w = 0; s && w < s->nbits && !r; ++w)
+    r = !!s->pkt[w];
+  pthread_mutex_unlock(&g_kqlock);
+  return r;
 }
 
 /**
@@ -309,10 +447,16 @@ void __epoll_forget_kq(int fd) {
     if (s->kq == fd) {
       *pp = s->next;
       free(s->bits);
+      free(s->events);
+      free(s->udata);
+      free(s->pkt);
+      free(s->said);
+      free(s->stash);
       free(s);
       continue;
     }
     KqMark(s, fd, false);
+    KqUnstashFd(s, fd);
     pp = &s->next;
   }
   pthread_mutex_unlock(&g_kqlock);
@@ -341,6 +485,14 @@ static int sys_epoll_ctl_kq_locked(struct KqSet *s, int kq, int op, int fd,
   bool want[2] = {!!(events & (EPOLLIN | EPOLLPRI | EPOLLRDHUP)),
                   !!(events & EPOLLOUT)};
   int filter[2] = {KqRead(), KqWrite()};
+  // linux reports a hangup and an error to a member added with no events
+  // of interest. it gets a read filter with a low water mark nothing
+  // reaches, which still fires at end of file, on a pipe's write end as
+  // well. xnu caps the mark at a pipe's size, so a full one fires too,
+  // once: the filter is edge triggered
+  bool eofonly = op != EPOLL_CTL_DEL && !want[0] && !want[1];
+  if (eofonly)
+    want[0] = true;
   char changes[4 * KEVENT_MAX_SIZE];
   char receipts[4 * KEVENT_MAX_SIZE];
   bool isdel[4];
@@ -350,8 +502,13 @@ static int sys_epoll_ctl_kq_locked(struct KqSet *s, int kq, int op, int fd,
     KeventSet(changes, n++, fd, filter[i], EV_DELETE | EV_RECEIPT, 0, 0);
     if (want[i]) {
       isdel[n] = false;
-      KeventSet(changes, n++, fd, filter[i], add | (i ? 0 : rdflags),
+      KeventSet(changes, n, fd, filter[i], add | (i ? 0 : rdflags),
                 i ? 0 : rdfflags, data);
+      if (eofonly) {
+        KeventLowat(changes, n, INT_MAX);
+        KeventOr(changes, n, EV_CLEAR);
+      }
+      ++n;
     }
   }
   if (sys_kevent(kq, changes, n, receipts, n, 0) == -1)
@@ -369,13 +526,30 @@ static int sys_epoll_ctl_kq_locked(struct KqSet *s, int kq, int op, int fd,
       ++missing;
       continue;
     }
+    // xnu refuses a kqueue in a loop of them with EINVAL
+    if (err == EINVAL && fd != kq && KqSetOf(fd, false))
+      err = ELOOP;
     errno = err;
     return -1;
   }
-  if (op == EPOLL_CTL_DEL && missing == 2)
+  // an fd that was added with no events of interest has no filter here
+  // while linux keeps it in the set, so the member list has the say and
+  // only a kqueue without one answers from the receipts
+  if (op == EPOLL_CTL_DEL && missing == 2 && !s) {
+    STRACE("kqueue %d has no filter for fd %d", kq, fd);
     return enoent();
-  if (s)
+  }
+  if (s) {
+    KqUnstashFd(s, fd);
     KqMark(s, fd, op != EPOLL_CTL_DEL);
+    if (KqHas(s, fd)) {
+      s->events[fd] = events;
+      s->udata[fd] = data;
+      if (IsXnu() && _weaken(__xnu_seqpacket) && _weaken(__xnu_unix_poll) &&
+          _weaken(__xnu_seqpacket)(fd))
+        s->pkt[fd / 64] |= 1ull << (fd % 64);
+    }
+  }
   return 0;
 }
 
@@ -385,6 +559,8 @@ static int sys_epoll_ctl_kq(int kq, int op, int fd, struct epoll_event *ev) {
   struct KqSet *s = KqSetOf(kq, op == EPOLL_CTL_ADD);
   bool has = KqHas(s, fd);
   if (op == EPOLL_CTL_ADD ? has : !has) {
+    STRACE("kqueue %d member list %s fd %d (set %p)", kq,
+           has ? "already has" : "hasn't", fd, s);
     rc = op == EPOLL_CTL_ADD ? eexist() : enoent();
   } else {
     rc = sys_epoll_ctl_kq_locked(s, kq, op, fd, ev);
@@ -393,24 +569,69 @@ static int sys_epoll_ctl_kq(int kq, int op, int fd, struct epoll_event *ev) {
   return rc;
 }
 
-// the caller's array doubles as the kevent array: a kevent is bigger
-// than an epoll_event, so translating entry i in place never touches
-// an entry that hasn't been read yet
-static int sys_epoll_wait_kq(int kq, struct epoll_event *out, int maxevents,
-                             int timeout, const sigset_t *sigmask) {
-  size_t ksz = KeventSize();
-  int n = (size_t)maxevents * sizeof(*out) / ksz;
-  char one[KEVENT_MAX_SIZE];
-  void *buf = out;
-  if (n < 1) {
-    n = 1;
-    buf = one;
+// what fd was added to kq with, or -1u
+static uint32_t KqInterest(int kq, int fd) {
+  uint32_t ev = -1u;
+  pthread_mutex_lock(&g_kqlock);
+  struct KqSet *s = KqSetOf(kq, false);
+  if (KqHas(s, fd) && s->events)
+    ev = s->events[fd];
+  pthread_mutex_unlock(&g_kqlock);
+  return ev;
+}
+
+// hands out what an earlier wait stashed, see KqStash()
+static int KqUnstash(int kq, struct epoll_event *out, int maxevents) {
+  int k = 0;
+  pthread_mutex_lock(&g_kqlock);
+  struct KqSet *s = KqSetOf(kq, false);
+  if (s && s->nstash) {
+    k = MIN(maxevents, s->nstash);
+    for (int i = 0; i < k; ++i)
+      out[i] = s->stash[i].ev;
+    memmove(s->stash, s->stash + k, (s->nstash - k) * sizeof(*s->stash));
+    s->nstash -= k;
   }
-  struct timespec ts, *tsp = 0;
-  if (timeout >= 0) {
-    ts = timespec_frommillis(timeout);
-    tsp = &ts;
+  pthread_mutex_unlock(&g_kqlock);
+  return k;
+}
+
+// keeps an event of an edge triggered or oneshot filter that didn't fit
+// in the caller's array, which a level triggered one would just report
+// again, for the next wait
+static void KqStash(int kq, uint64_t ident, uint32_t events, uint64_t udata) {
+  pthread_mutex_lock(&g_kqlock);
+  struct KqSet *s = KqSetOf(kq, false);
+  if (s) {
+    int i;
+    for (i = 0; i < s->nstash; ++i)
+      if (s->stash[i].ident == ident && s->stash[i].ev.data.u64 == udata)
+        break;
+    if (i < s->nstash) {
+      s->stash[i].ev.events |= events;
+    } else {
+      struct KqStashed *p =
+          realloc(s->stash, (s->nstash + 1) * sizeof(*s->stash));
+      if (p) {
+        s->stash = p;
+        p[s->nstash].ident = ident;
+        p[s->nstash].ev.events = events;
+        p[s->nstash].ev.data.u64 = udata;
+        ++s->nstash;
+      }
+    }
   }
+  pthread_mutex_unlock(&g_kqlock);
+}
+
+// one kevent() call. a member only watched for its end of file can see
+// a wakeup with nothing to report, which leaves *got at zero
+static int sys_epoll_wait_kq_once(int kq, struct epoll_event *out,
+                                  int maxevents, void *buf, int n,
+                                  const struct timespec *tsp,
+                                  const sigset_t *sigmask, int *got) {
+  if ((*got = KqUnstash(kq, out, maxevents)))
+    return *got;
   sigset_t oldmask, hostmask;
   if (sigmask) {
     hostmask = __linux2mask(*sigmask);
@@ -426,8 +647,8 @@ static int sys_epoll_wait_kq(int kq, struct epoll_event *out, int maxevents,
   // ready both ways comes back twice; the two are handed out as one
   // event, the way epoll reports them. entry k is written after kevent
   // i has been read, and k <= i, so the translation stays in place
-  uint64_t few[64];
-  uint64_t *ids = rc <= 64 ? few : rc > 0 ? malloc(rc * sizeof(*ids)) : 0;
+  uint64_t few[128];
+  uint64_t *ids = rc <= 128 ? few : rc > 0 ? malloc(rc * sizeof(*ids)) : 0;
   char offs[32 * KEVENT_MAX_SIZE];
   char *off = offs;
   int noff = 0;
@@ -442,7 +663,11 @@ static int sys_epoll_wait_kq(int kq, struct epoll_event *out, int maxevents,
       events = EPOLLERR;
     } else if (filter == KqWrite()) {
       events = EPOLLOUT;
-      if (flags & EV_EOF)
+      // a pipe with no readers left is an error on linux, not a hangup
+      struct stat st;
+      if ((flags & EV_EOF) && !fstat(ident, &st) && S_ISFIFO(st.st_mode))
+        events |= EPOLLERR;
+      else if (flags & EV_EOF)
         events |= EPOLLHUP | (fflags ? EPOLLERR : 0);
     } else {
       bool oob = IsXnu() && (fflags & NOTE_OOB);
@@ -451,18 +676,42 @@ static int sys_epoll_wait_kq(int kq, struct epoll_event *out, int maxevents,
         events |= EPOLLIN;
       if (flags & EV_EOF) {
         // a socket's peer that stopped writing is a read hangup, but a
-        // pipe with no writers left is a hangup, as on linux
+        // pipe with no writers left is a hangup, as on linux, and a write
+        // end (seen by a member with no events of interest) with no
+        // readers an error. a pty master whose slaves are gone is a plain
+        // hangup there
         struct stat st;
-        events |= EPOLLRDHUP | (fflags ? EPOLLERR : 0);
-        if (!fstat(ident, &st) && S_ISFIFO(st.st_mode))
-          events |= EPOLLHUP;
+        if (__pty_ismaster((int)ident)) {
+          events = EPOLLHUP | (data > 0 ? EPOLLIN : 0);
+        } else if (!fstat(ident, &st) && S_ISFIFO(st.st_mode)) {
+          if ((__sys_fcntl(ident, F_GETFL) & 3) == 1)
+            events = EPOLLERR;
+          else
+            events = EPOLLHUP | (data > 0 ? EPOLLIN : 0);
+        } else {
+          events |= EPOLLRDHUP | (fflags ? EPOLLERR : 0);
+        }
       }
     }
+    if ((events & EPOLLIN) && _weaken(__pidfd_reaped_xnu) &&
+        _weaken(__pidfd_reaped_xnu)((int)ident))
+      events |= EPOLLHUP;
     // EPOLLONESHOT is EV_DISPATCH on each filter, so the direction that
     // didn't fire is disabled too, until epoll_ctl() arms the fd again
     if ((flags & EV_DISPATCH) && !(flags & EV_ERROR) && noff < 32)
       KeventSet(off, noff++, ident, filter == KqWrite() ? KqRead() : KqWrite(),
                 EV_DISABLE | EV_RECEIPT, 0, 0);
+    // linux hands out what was asked for, and a hangup or an error. an
+    // event that leaves nothing of an fd's interest stays as it is,
+    // unless the fd asked for nothing: its filter is edge triggered
+    uint32_t want = KqInterest(kq, ident);
+    if (want != -1u) {
+      uint32_t mask = events & (want | EPOLLHUP | EPOLLERR);
+      if (mask || !(want & (EPOLLIN | EPOLLOUT | EPOLLPRI | EPOLLRDHUP)))
+        events = mask;
+      if (!events)
+        continue;
+    }
     int j = 0;
     if (ids)
       for (j = 0; j < k; ++j)
@@ -470,6 +719,9 @@ static int sys_epoll_wait_kq(int kq, struct epoll_event *out, int maxevents,
           break;
     if (ids && j < k) {
       out[j].events |= events;
+    } else if (k == maxevents) {
+      if (flags & (EV_CLEAR | EV_DISPATCH))
+        KqStash(kq, ident, events, udata);
     } else {
       if (ids)
         ids[k] = ident;
@@ -486,6 +738,58 @@ static int sys_epoll_wait_kq(int kq, struct epoll_event *out, int maxevents,
   }
   if (ids != few)
     free(ids);
+  *got = k;
+  return rc;
+}
+
+// a large array of the caller's doubles as the kevent array: a kevent
+// is bigger than an epoll_event, so translating entry i in place never
+// touches an entry that hasn't been read yet. it holds fewer kevents
+// than it has entries, so a small one gets a buffer here, of twice as
+// many kevents, as an fd ready both ways takes two
+#define KQ_WAIT_STACK 128
+
+static int sys_epoll_wait_kq(int kq, struct epoll_event *out, int maxevents,
+                             int timeout, const sigset_t *sigmask) {
+  size_t ksz = KeventSize();
+  int n = (size_t)maxevents * sizeof(*out) / ksz;
+  char small[KQ_WAIT_STACK * KEVENT_MAX_SIZE];
+  void *buf = out;
+  if (n < KQ_WAIT_STACK) {
+    n = MIN(2 * (int64_t)maxevents, KQ_WAIT_STACK);
+    buf = small;
+  }
+  struct timespec ts, *tsp = 0, deadline;
+  if (timeout >= 0) {
+    ts = timespec_frommillis(timeout);
+    tsp = &ts;
+    deadline = timespec_add(timespec_mono(), ts);
+  }
+  int rc = 0, k;
+  if (IsXnu() && KqPkt(kq)) {
+    for (;;) {
+      struct timespec slice = {0};
+      if (!KqPktGone(kq, 0, 0, 0)) {
+        slice = timespec_frommillis(50);
+        if (tsp &&
+            timespec_cmp(timespec_subz(deadline, timespec_mono()), slice) < 0)
+          slice = timespec_subz(deadline, timespec_mono());
+      }
+      rc = sys_epoll_wait_kq_once(kq, out, maxevents, buf, n, &slice, sigmask,
+                                  &k);
+      if (rc < 0)
+        return rc;
+      if ((k = KqPktGone(kq, out, k, maxevents)))
+        return k;
+      if (tsp && timespec_cmp(timespec_mono(), deadline) >= 0)
+        return 0;
+    }
+  }
+  do {
+    if (tsp && rc > 0)
+      ts = timespec_subz(deadline, timespec_mono());
+    rc = sys_epoll_wait_kq_once(kq, out, maxevents, buf, n, tsp, sigmask, &k);
+  } while (rc > 0 && !k && (!tsp || ts.tv_sec || ts.tv_nsec));
   return rc > 0 ? k : rc;
 }
 
@@ -533,6 +837,7 @@ __msabi extern typeof(__sys_ioctlsocket_nt) *const __imp_ioctlsocket;
 #define EPOLL_KEY_AFD     2  // overlapped is the entry
 #define EPOLL_KEY_PIPE    3  // overlapped is the entry
 #define EPOLL_KEY_CONSOLE 4  // console input arrived
+#define EPOLL_KEY_ROOM    5  // a pipe here was read, see pipesz-nt.c
 
 #define EPOLL_GROUP_SIZE 32
 #define EPOLL_POLL_MS    10
@@ -576,8 +881,10 @@ struct EpollEntry {
   struct Dll elem;            // the set's socks, misc, or dead list
   struct Dll ready;           // the set's ready list, while got is set
   struct Dll upd;             // the set's update list, while queued is set
+  struct Dll share;           // g_epoll_twice, while shared is set
   struct EpollEntry *fdnext;  // same fd, another set
   struct EpollSet *set;
+  struct EpollSet *inner;     // the set behind fd, when fd is an epoll fd
   struct EpollGroup *group;
   int fd;
   int kind;
@@ -588,6 +895,11 @@ struct EpollEntry {
   bool console;    // poll entry for a console
   bool stream;     // a stream socket, whose input edges are counted
   bool watch;      // waiting for the socket's input to grow past level
+  atomic_bool shared;  // another registration may poll the same socket
+  bool suspect;    // the request went out behind another of its thread's
+  bool rehomed;    // and was already cancelled once to change threads
+  atomic_int tid;  // the thread that issued the request in flight
+  uint64_t sock;   // names the socket across its fds, see EpollSock
   uint32_t level;  // bytes in the socket's input not yet an edge
   int64_t handle;
   int64_t evt;   // pipe: signaled by the zero byte read
@@ -622,16 +934,25 @@ struct EpollSet {
   int npoll;   // misc entries that go through poll()
   int nslice;  // of those, the ones with nothing to wait on
   int nwatch;  // stream sockets watched for input growth
+  int nsuspect;  // requests in flight that may never be answered
+  bool outwait;  // a pipe's write end was full on the last pass
+  bool outaway;  // and one of those has its read end in another process
+  int64_t roomev;   // a room slot, which reads of pipes here set
+  int64_t roompkt;  // posts to the port when roomev is set
+  bool roomarmed;   // roompkt is associated
   uint32_t pass;     // counts the epoll_wait() calls
   int64_t cin;       // console input handle, once a console is added
   int64_t conpkt;    // posts to the port when cin is signaled
   bool conarmed;     // conpkt is associated
   atomic_int waiters;  // threads parked on the port, or about to be
+  int nested;          // sets this one is registered with, see EpollUpdate
   pthread_mutex_t lock;
 };
 
 static struct EpollSet *g_epoll_sets;
 static atomic_int g_epoll_count;
+static struct Dll *g_epoll_twice;
+static pthread_mutex_t g_epoll_twice_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct EpollEntry **g_epoll_byfd;
 static int g_epoll_byfd_n;
 static char g_epoll_dummy;
@@ -649,6 +970,7 @@ void __epoll_nt_fork_parent(void) {
 
 void __epoll_nt_fork_child(void) {
   pthread_mutex_wipe_np(&g_epoll_lock);
+  pthread_mutex_wipe_np(&g_epoll_twice_lock);
 }
 
 static uint32_t EpollDirs(const struct EpollEntry *e) {
@@ -731,6 +1053,8 @@ textwindows static uint32_t EpollShut(int fd) {
 // bytes waiting in a socket's input, or -1 when it can't say
 textwindows static uint32_t EpollAvail(const struct EpollEntry *e) {
   uint32_t n = 0;
+  if (e->kind == kEpollPipe)
+    return PeekNamedPipe(e->handle, 0, 0, 0, &n, 0) ? n : -1u;
   if (__imp_ioctlsocket(e->handle, __ioctl2host(FIONREAD), &n) == -1)
     return -1u;
   return n;
@@ -841,6 +1165,59 @@ static void EpollUnindex(struct EpollEntry *e) {
   }
 }
 
+// when one thread has two requests in flight on a socket, afd answers
+// the one that went out first and leaves the other waiting forever.
+// requests of different threads are all answered. a socket registered
+// twice, by its fd in two sets or by a dup() of it, is kept on a list
+// so a request can tell whether it went out second.
+static void EpollShare(struct EpollEntry *e) {
+  if (e->kind == kEpollSock && !atomic_exchange(&e->shared, true)) {
+    pthread_mutex_lock(&g_epoll_twice_lock);
+    dll_init(&e->share);
+    dll_make_last(&g_epoll_twice, &e->share);
+    pthread_mutex_unlock(&g_epoll_twice_lock);
+  }
+}
+
+static void EpollSuspect(struct EpollEntry *e, bool suspect) {
+  if (e->suspect != suspect) {
+    e->suspect = suspect;
+    e->set->nsuspect += suspect ? 1 : -1;
+  }
+}
+
+static void EpollUnshare(struct EpollEntry *e) {
+  if (atomic_exchange(&e->shared, false)) {
+    pthread_mutex_lock(&g_epoll_twice_lock);
+    dll_remove(&g_epoll_twice, &e->share);
+    pthread_mutex_unlock(&g_epoll_twice_lock);
+  }
+  EpollSuspect(e, false);
+}
+
+// the fds of one socket share a name once dup() gave it one
+static uint64_t EpollSock(int fd) {
+  unsigned id = __get_pib()->fds.p[fd].twinid;
+  return id ? 1ull << 32 | id : fd;
+}
+
+// this thread has another request in flight on e's socket
+static bool EpollBehind(struct EpollEntry *e, int tid) {
+  bool behind = false;
+  pthread_mutex_lock(&g_epoll_twice_lock);
+  for (struct Dll *d = dll_first(g_epoll_twice); d;
+       d = dll_next(g_epoll_twice, d)) {
+    struct EpollEntry *o = DLL_CONTAINER(struct EpollEntry, share, d);
+    if (o != e && o->sock == e->sock && o->pending &&
+        atomic_load_explicit(&o->tid, memory_order_relaxed) == tid) {
+      behind = true;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_epoll_twice_lock);
+  return behind;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // the requests, under the set's lock
 
@@ -915,10 +1292,14 @@ textwindows static void EpollIssueSock(struct EpollEntry *e, uint32_t mask) {
                                       sizeof(e->info));
   STRACE("afd poll fd %d mask %#x → %#x", e->fd, mask, st);
   if (st == kNtStatusSuccess || st == kNtStatusPending) {
+    int tid = gettid();
     e->pending = true;
     e->polled = mask;
     e->issued = e->epoch;
     e->pass = e->set->pass;
+    atomic_store_explicit(&e->tid, tid, memory_order_relaxed);
+    if (atomic_load_explicit(&e->shared, memory_order_relaxed))
+      EpollSuspect(e, EpollBehind(e, tid));
   } else {
     STRACE("afd poll on fd %d failed %#x", e->fd, st);
     EpollGot(e->set, e, EPOLLERR);
@@ -953,7 +1334,12 @@ textwindows static void EpollIssuePipe(struct EpollEntry *e) {
   }
   if (err == kNtErrorBrokenPipe || err == kNtErrorHandleEof ||
       err == kNtErrorPipeNotConnected || err == kNtErrorNoData) {
-    EpollGot(e->set, e, EPOLLHUP);
+    // a socketpair end whose peer went is readable at end of file
+    uint32_t ev = EPOLLHUP;
+    if (e->fd < __get_pib()->fds.n &&
+        (__get_pib()->fds.p[e->fd].mode & 0170000) == 0140000)
+      ev |= EPOLLIN | EPOLLRDNORM | EPOLLRDHUP;
+    EpollGot(e->set, e, ev);
   } else {
     EpollGot(e->set, e, EPOLLERR);
   }
@@ -979,6 +1365,10 @@ textwindows static void EpollSubmit(struct EpollEntry *e) {
   uint32_t m = EpollMask(e);
   if (e->kind == kEpollSock) {
     uint32_t want = m ? EpollToAfd(m) : 0;
+    // the peer's close is an input edge even after the input was reported
+    if (want && (e->events & (EPOLLIN | EPOLLRDNORM)) &&
+        (EpollDirs(e) & EPOLL_ARM_HUP))
+      want |= kNtAfdPollDisconnect;
     if (e->pending) {
       if (want & ~e->polled)
         EpollCancel(e);
@@ -1011,7 +1401,10 @@ textwindows static void EpollUpdate(struct EpollEntry *e) {
     e->queued = true;
     dll_make_last(&s->updates, &e->upd);
   }
-  if (atomic_load_explicit(&s->waiters, memory_order_relaxed) > 0)
+  // a set another set watches keeps its requests in flight without a
+  // waiter of its own
+  if (atomic_load_explicit(&s->waiters, memory_order_relaxed) > 0 ||
+      s->nested > 0)
     EpollFlush(s);
 }
 
@@ -1028,6 +1421,9 @@ textwindows static void EpollComplete(struct EpollSet *s,
                                       struct EpollEntry *e) {
   e->pending = false;
   e->cancelled = false;
+  EpollSuspect(e, false);
+  if (e->kind == kEpollSock && e->iosb.Status != kNtStatusCancelled)
+    e->rehomed = false;
   if (e->dead) {
     dll_remove(&s->dead, &e->elem);
     EpollFree(e);
@@ -1044,10 +1440,17 @@ textwindows static void EpollComplete(struct EpollSet *s,
     }
     if (ev)
       ev |= EpollShut(e->fd);
+    uint32_t afd = e->info.NumberOfHandles ? e->info.Handles[0].Events : 0;
+    // the peer closed: input once more, and no second time
+    if (ev && (afd & kNtAfdPollDisconnect) &&
+        (e->events & (EPOLLET | EPOLLONESHOT)) && !(e->events & EPOLLRDHUP) &&
+        (e->events & (EPOLLIN | EPOLLRDNORM)) && (e->armed & EPOLL_ARM_HUP)) {
+      e->armed = (e->armed | EPOLL_ARM_IN) & ~EPOLL_ARM_HUP;
+      EpollWatch(s, e, false);
+    }
     // input no larger than what the last report already counted is
     // no edge; the entry waits for it to grow. a listener's input is
     // connections, which the count can't see
-    uint32_t afd = e->info.NumberOfHandles ? e->info.Handles[0].Events : 0;
     if ((ev & EPOLLIN) && !(ev & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) &&
         (afd & kNtAfdPollReceive) && !(afd & kNtAfdPollAccept) &&
         EpollCounted(e) && EpollAvail(e) <= e->level) {
@@ -1064,6 +1467,11 @@ textwindows static void EpollComplete(struct EpollSet *s,
     } else if (st == kNtStatusPipeBroken || st == kNtStatusEndOfFile ||
                st == kNtStatusPipeDisconnected || st == kNtStatusPipeClosing) {
       ev = EPOLLHUP;
+      // a socketpair(SOCK_DGRAM/SEQPACKET) end is a message pipe, and a
+      // socket whose peer went is readable at end of file on linux
+      if (e->fd < __get_pib()->fds.n &&
+          (__get_pib()->fds.p[e->fd].mode & 0170000) == 0140000)
+        ev |= EPOLLIN | EPOLLRDNORM | EPOLLRDHUP;
     } else {
       ev = EPOLLERR;
     }
@@ -1093,6 +1501,12 @@ textwindows static void EpollTake(struct EpollSet *s,
         break;
       case EPOLL_KEY_CONSOLE:
         s->conarmed = false;
+        break;
+      case EPOLL_KEY_ROOM:
+        // reset before the pass looks at the pipes again
+        s->roomarmed = false;
+        if (s->roomev)
+          ResetEvent(s->roomev);
         break;
       default:
         break;
@@ -1164,6 +1578,8 @@ textwindows static bool EpollPipeIsAsync(int64_t h) {
   return !(mode & kNtFileSynchronousIo);
 }
 
+textwindows static struct EpollSet *EpollSetOf(int);
+
 textwindows static int EpollAdd(struct EpollSet *s, int fd,
                                 const struct epoll_event *ev) {
   struct Fd *f = __get_pib()->fds.p + fd;
@@ -1186,20 +1602,33 @@ textwindows static int EpollAdd(struct EpollSet *s, int fd,
       return -1;
     }
     e->kind = kEpollSock;
-    e->stream = f->type == SOCK_STREAM;
+    // input that grows is an edge, on a datagram or seqpacket socket as
+    // much as a stream: FIONREAD counts what's queued on any of them
+    e->stream = true;
     e->base = EpollBaseSocket(f->handle);
   } else if (f->kind == kFdFile && GetFileType(f->handle) == kNtFileTypePipe) {
-    if ((f->flags & O_ACCMODE) == O_WRONLY) {
+    // a pty master is left to poll(), the one that knows how its two
+    // pipes and the slaves' comings and goings add up
+    if (f->ptymaster) {
+    } else if ((f->flags & O_ACCMODE) == O_WRONLY) {
       e->kind = kEpollPipe;
     } else if (EpollPipeIsAsync(f->handle) && EpollPipeWatch(e)) {
       e->kind = kEpollPipe;
+      // a socketpair() message end: every message that arrives is an
+      // edge, as on a socket
+      e->stream = (f->mode & 0170000) == 0140000;
     }
-  } else if (f->kind == kFdEvent) {
+  } else if (f->kind == kFdEvent && !(f->evflags & __EFD_PIDFD)) {
+    // a pidfd is left to poll(), which waits on its process
     e->kind = kEpollEvent;
   } else if (f->kind == kFdConsole) {
     e->console = EpollConsoleWatch(s);
+  } else if (f->kind == kFdEpoll && (e->inner = EpollSetOf(fd))) {
+    ++e->inner->nested;
   }
   if (EpollIndex(e) == -1) {
+    if (e->inner)
+      --e->inner->nested;
     if (e->group)
       --e->group->n;
     EpollFree(e);
@@ -1207,6 +1636,12 @@ textwindows static int EpollAdd(struct EpollSet *s, int fd,
   }
   if (e->kind == kEpollSock) {
     dll_make_last(&s->socks, &e->elem);
+    e->sock = EpollSock(fd);
+    if (f->twin)
+      EpollShare(e);
+    if (e->fdnext)
+      for (struct EpollEntry *o = e; o; o = o->fdnext)
+        EpollShare(o);
   } else {
     dll_make_last(&s->misc, &e->elem);
     s->npoll += e->kind == kEpollPoll;
@@ -1220,6 +1655,11 @@ textwindows static int EpollAdd(struct EpollSet *s, int fd,
 // stop, and the entry waits on the dead list until that's been seen.
 textwindows static void EpollDrop(struct EpollSet *s, struct EpollEntry *e) {
   EpollUnindex(e);
+  EpollUnshare(e);
+  if (e->inner) {
+    --e->inner->nested;
+    e->inner = 0;
+  }
   if (e->got) {
     dll_remove(&s->ready, &e->ready);
     e->got = 0;
@@ -1254,6 +1694,20 @@ textwindows static struct EpollSet *EpollSetOf(int epfd) {
   if (!__isfdkind(epfd, kFdEpoll))
     return 0;
   return __get_pib()->fds.p[epfd].epset;
+}
+
+// whether `s` holds `epfd`, directly or through the sets it watches
+textwindows static bool EpollReaches(struct EpollSet *s, int epfd, int depth) {
+  if (!s || depth > 5)
+    return false;
+  for (struct Dll *d = dll_first(s->misc); d; d = dll_next(s->misc, d)) {
+    struct EpollEntry *e = DLL_CONTAINER(struct EpollEntry, elem, d);
+    if (!__isfdkind(e->fd, kFdEpoll))
+      continue;
+    if (e->fd == epfd || EpollReaches(EpollSetOf(e->fd), epfd, depth + 1))
+      return true;
+  }
+  return false;
 }
 
 textwindows static void EpollFreeList(struct Dll **list, int *left) {
@@ -1326,6 +1780,13 @@ textwindows static void EpollDestroy(struct EpollSet *s) {
       NtCancelWaitCompletionPacket(s->conpkt, true);
     CloseHandle(s->conpkt);
   }
+  if (s->roompkt) {
+    if (mine)
+      NtCancelWaitCompletionPacket(s->roompkt, true);
+    CloseHandle(s->roompkt);
+  }
+  if (s->roomev)
+    __pipe_room_unwatch_nt(s->roomev);
   CloseHandle(s->port);
   free(s);
 }
@@ -1342,8 +1803,10 @@ textwindows static void EpollRelease(struct EpollSet *s) {
         break;
       }
     }
-    for (struct Dll *d = dll_first(s->socks); d; d = dll_next(s->socks, d))
+    for (struct Dll *d = dll_first(s->socks); d; d = dll_next(s->socks, d)) {
       EpollUnindex(DLL_CONTAINER(struct EpollEntry, elem, d));
+      EpollUnshare(DLL_CONTAINER(struct EpollEntry, elem, d));
+    }
     for (struct Dll *d = dll_first(s->misc); d; d = dll_next(s->misc, d))
       EpollUnindex(DLL_CONTAINER(struct EpollEntry, elem, d));
     atomic_fetch_sub(&g_epoll_count, 1);
@@ -1430,6 +1893,19 @@ int __epoll_close(struct Fd *f) {
     EpollRelease(s);
   }
   return rc;
+}
+
+// dup() made another descriptor of the socket behind fd
+void __epoll_twin(int fd) {
+  if (!atomic_load_explicit(&g_epoll_count, memory_order_relaxed))
+    return;
+  pthread_mutex_lock(&g_epoll_lock);
+  for (struct EpollEntry *e = fd < g_epoll_byfd_n ? g_epoll_byfd[fd] : 0; e;
+       e = e->fdnext) {
+    e->sock = EpollSock(fd);
+    EpollShare(e);
+  }
+  pthread_mutex_unlock(&g_epoll_lock);
 }
 
 // a closed fd leaves every set it was registered with, like on linux
@@ -1543,6 +2019,8 @@ textwindows static int sys_epoll_ctl_nt(int epfd, int op, int fd,
     case EPOLL_CTL_ADD:
       if (e) {
         rc = eexist();
+      } else if (__isfdkind(fd, kFdEpoll) && EpollReaches(EpollSetOf(fd), epfd, 0)) {
+        rc = eloop();
       } else {
         rc = EpollAdd(s, fd, ev);
       }
@@ -1587,6 +2065,8 @@ textwindows static int sys_epoll_ctl_nt(int epfd, int op, int fd,
 textwindows static int EpollScanMisc(struct EpollSet *s, struct epoll_event *out,
                                      int got, int maxevents,
                                      struct pollfd *pfds, int np) {
+  s->outwait = false;
+  s->outaway = false;
   for (struct Dll *d = dll_first(s->misc); d && got < maxevents;
        d = dll_next(s->misc, d)) {
     struct EpollEntry *e = DLL_CONTAINER(struct EpollEntry, elem, d);
@@ -1595,20 +2075,45 @@ textwindows static int EpollScanMisc(struct EpollSet *s, struct epoll_event *out
     if (!m || e->got)
       continue;
     if (e->kind == kEpollEvent) {
-      if ((m & (EPOLLIN | EPOLLRDNORM)) &&
-          __atomic_load_n(&__get_pib()->fds.p[e->fd].evcount, __ATOMIC_RELAXED))
+      struct Fd *ef = __get_pib()->fds.p + e->fd;
+      uint64_t count = __atomic_load_n(&ef->evcount, __ATOMIC_RELAXED);
+      bool full = count >= 0xfffffffffffffffe;
+      // a message queue is readable while its event is signaled and
+      // writable while it has room, see mqueue-xnu.c
+      if (ef->evflags & __EFD_MQUEUE) {
+        count = !WaitForSingleObject(ef->handle, 0);
+        full = _weaken(__mq_full) && _weaken(__mq_full)(ef);
+      }
+      if ((m & (EPOLLIN | EPOLLRDNORM)) && count)
         ev |= EPOLLIN | EPOLLRDNORM;
-      if (m & EPOLL_OUT_BITS)
+      // a counter at its maximum takes no write
+      if ((m & EPOLL_OUT_BITS) && !full)
         ev |= m & EPOLL_OUT_BITS;
     } else if (e->kind == kEpollPipe) {
       bool rd = (__get_pib()->fds.p[e->fd].flags & O_ACCMODE) == O_RDONLY;
-      if ((m & EPOLL_OUT_BITS) && !rd)
-        ev |= m & EPOLL_OUT_BITS;
+      // a socketpair(SOCK_DGRAM/SEQPACKET) end: a message pipe open both
+      // ways, and a socket whose peer went is readable at end of file
+      bool sock = (__get_pib()->fds.p[e->fd].mode & 0170000) == 0140000;
+      // a write end is writable while a page of its capacity is free,
+      // and has nothing to wait on until then, so the port is looked at
+      // in slices
+      if ((m & EPOLL_OUT_BITS) && !rd) {
+        if (sock || __pipe_writable_nt(__get_pib()->fds.p + e->fd, e->handle)) {
+          ev |= m & EPOLL_OUT_BITS;
+        } else {
+          s->outwait = true;
+          if (!__pipe_reader_here_nt(__get_pib()->fds.p + e->fd, e->handle))
+            s->outaway = true;
+        }
+      }
       // linux hangs up a reader with no writers left, readable too
       // while data is left, and errors a writer with no readers
       if (EpollPipeGone(e->handle)) {
         uint32_t avail;
-        ev |= rd ? EPOLLHUP : EPOLLERR;
+        if (sock)
+          ev |= (m & EPOLL_IN_BITS) | EPOLLHUP | EPOLLRDHUP;
+        else
+          ev |= rd ? EPOLLHUP : EPOLLERR;
         if (rd && PeekNamedPipe(e->handle, 0, 0, 0, &avail, 0) && avail)
           ev |= m & EPOLL_IN_BITS;
       }
@@ -1621,7 +2126,8 @@ textwindows static int EpollScanMisc(struct EpollSet *s, struct epoll_event *out
             ev = PollToEpoll(pfds[i].revents) & m;
             // poll() lights the read hangup along with any hangup,
             // which linux only does for sockets
-            if (__get_pib()->fds.p[e->fd].kind != kFdSocket)
+            if (__get_pib()->fds.p[e->fd].kind != kFdSocket &&
+                (__get_pib()->fds.p[e->fd].mode & 0170000) != 0140000)
               ev &= ~EPOLLRDHUP;
             ev = EpollWithHup(ev);
           }
@@ -1632,7 +2138,7 @@ textwindows static int EpollScanMisc(struct EpollSet *s, struct epoll_event *out
     if (!ev)
       continue;
     STRACE("epoll_wait fd %d → %#x (misc)", e->fd, ev);
-    out[got].events = ev;
+    out[got].events = ev & (e->events | EPOLLERR | EPOLLHUP);
     out[got].data.u64 = e->data;
     ++got;
     EpollDisarm(e, ev);
@@ -1697,12 +2203,16 @@ textwindows static int EpollScanReady(struct EpollSet *s,
       ev = EpollFresh(e, ev, pass);
     if (ev) {
       STRACE("epoll_wait fd %d → %#x", e->fd, ev);
-      out[got].events = ev;
+      out[got].events = ev & (e->events | EPOLLERR | EPOLLHUP);
       out[got].data.u64 = e->data;
       ++got;
       if ((ev & EPOLLIN) && EpollCounted(e)) {
         uint32_t avail = EpollAvail(e);
         e->level = avail == -1u ? 0 : avail;
+        // what arrives on top of this is the next edge, which only a
+        // look at the count can see once the request is disarmed
+        if (!(ev & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) && avail != -1u)
+          EpollWatch(s, e, true);
       }
       EpollDisarm(e, ev);
     }
@@ -1713,6 +2223,46 @@ textwindows static int EpollScanReady(struct EpollSet *s,
     dll_make_first(&s->ready, d);
   }
   return got;
+}
+
+// a request still in flight on a socket that winsock calls ready
+textwindows static bool EpollStarved(struct EpollEntry *e) {
+  uint32_t m = EpollMask(e);
+  struct sys_pollfd_nt p = {e->handle, 0, 0};
+  if (m & (EPOLLIN | EPOLLRDNORM | EPOLLPRI | EPOLLRDBAND))
+    p.events |= POLLRDNORM_ | POLLRDBAND_;
+  if (m & EPOLL_OUT_BITS)
+    p.events |= POLLWRNORM_;
+  short hit = p.events | POLLERR_;
+  // a peer's close is asked about while its edge is still to come
+  if (m && (e->events & (EPOLLIN | EPOLLRDNORM)) &&
+      (EpollDirs(e) & EPOLL_ARM_HUP)) {
+    p.events |= POLLRDNORM_;
+    hit |= POLLHUP_;
+  }
+  if (!p.events || WSAPoll(&p, 1, 0) <= 0)
+    return false;
+  return (p.revents & hit) != 0;
+}
+
+// sockets whose request is between a cancellation and its replacement
+// (2) or was issued by this wait and hasn't answered yet (1)
+textwindows static int EpollSettling(struct EpollSet *s, uint32_t pass) {
+  int r = 0;
+  pthread_mutex_lock(&s->lock);
+  for (struct Dll *d = dll_first(s->socks); d; d = dll_next(s->socks, d)) {
+    struct EpollEntry *e = DLL_CONTAINER(struct EpollEntry, elem, d);
+    if (!e->pending || !EpollMask(e))
+      continue;
+    if (e->cancelled) {
+      r = 2;
+      break;
+    }
+    if (e->pass == pass)
+      r = 1;
+  }
+  pthread_mutex_unlock(&s->lock);
+  return r;
 }
 
 textwindows static int sys_epoll_wait_nt_impl(struct EpollSet *s,
@@ -1743,6 +2293,7 @@ textwindows static int sys_epoll_wait_nt_impl(struct EpollSet *s,
     deadline = timespec_add(timespec_mono(), timespec_frommillis(timeout));
   struct PosixThread *pt = _pthread_self();
   bool parked = false;
+  int settle = 0;
   for (;;) {
     // the leftovers are asked about outside the lock, since poll()
     // takes the fd table lock and close() comes the other way round
@@ -1777,15 +2328,44 @@ textwindows static int sys_epoll_wait_nt_impl(struct EpollSet *s,
       }
     }
     if (s->nwatch) {
+      struct Dll *lists[2] = {s->socks, s->misc};
+      for (int li = 0; li < 2; ++li) {
+        for (struct Dll *d = dll_first(lists[li]); d;
+             d = dll_next(lists[li], d)) {
+          struct EpollEntry *e = DLL_CONTAINER(struct EpollEntry, elem, d);
+          if (!e->watch)
+            continue;
+          uint32_t avail = EpollAvail(e);
+          if (avail > e->level || !avail) {
+            // grown, or gone: the request finds out which, so it asks
+            // about input again
+            EpollWatch(s, e, false);
+            e->armed |= EPOLL_ARM_IN;
+            EpollUpdate(e);
+          }
+        }
+      }
+    }
+    bool shared = false;
+    if (s->nsuspect > 0) {
+      // a request another thread sent out second is sent again by this
+      // one, which may have nothing else on the socket. one of this
+      // thread's own is asked about in slices, and its cancellation's
+      // packet is what issues it again, which the driver then answers
+      // on the spot
+      int tid = gettid();
       for (struct Dll *d = dll_first(s->socks); d; d = dll_next(s->socks, d)) {
         struct EpollEntry *e = DLL_CONTAINER(struct EpollEntry, elem, d);
-        if (!e->watch)
+        if (!e->suspect || !e->pending || e->cancelled || e->got)
           continue;
-        uint32_t avail = EpollAvail(e);
-        if (avail > e->level || !avail) {
-          // grown, or gone: the request finds out which
-          EpollWatch(s, e, false);
-          EpollUpdate(e);
+        if (!e->rehomed &&
+            atomic_load_explicit(&e->tid, memory_order_relaxed) != tid) {
+          e->rehomed = true;
+          EpollCancel(e);
+        } else if (EpollStarved(e)) {
+          EpollCancel(e);
+        } else {
+          shared = true;
         }
       }
     }
@@ -1819,7 +2399,35 @@ textwindows static int sys_epoll_wait_nt_impl(struct EpollSet *s,
               0)))
         s->conarmed = true;
     }
-    bool sliced = s->nslice > 0 || s->nwatch > 0 || (conwant && !s->conarmed);
+    // a write end waiting for room whose reader is here is woken by
+    // the reads; the slot is taken once, and the pass done again then.
+    // it's let go once nothing waits for room and its packet was taken
+    if (s->roomev && !s->roomarmed && (got || closed || !s->outwait)) {
+      __pipe_room_unwatch_nt(s->roomev);
+      s->roomev = 0;
+    }
+    if (!got && !closed && s->outwait && !s->outaway) {
+      if (!s->roomev) {
+        if ((s->roomev = __pipe_room_watch_nt())) {
+          pthread_mutex_unlock(&s->lock);
+          continue;
+        }
+      } else if (!s->roomarmed) {
+        struct NtObjectAttributes oa = {sizeof(oa), 0, 0, kNtObjInherit, 0, 0};
+        if (!s->roompkt &&
+            !NtSuccess(NtCreateWaitCompletionPacket(&s->roompkt, kNtGenericAll,
+                                                    &oa)))
+          s->roompkt = 0;
+        if (s->roompkt &&
+            NtSuccess(NtAssociateWaitCompletionPacket(
+                s->roompkt, s->port, s->roomev, (void *)EPOLL_KEY_ROOM, 0, 0,
+                0, 0)))
+          s->roomarmed = true;
+      }
+    }
+    bool sliced = s->nslice > 0 || s->nwatch > 0 || shared ||
+                  (s->outwait && (s->outaway || !s->roomarmed)) ||
+                  (conwant && !s->conarmed);
     bool parking = !got && !closed;
     if (parking)
       atomic_fetch_add_explicit(&s->waiters, 1, memory_order_relaxed);
@@ -1843,10 +2451,21 @@ textwindows static int sys_epoll_wait_nt_impl(struct EpollSet *s,
       struct timespec now = timespec_mono();
       if (timespec_cmp(now, deadline) >= 0) {
         if (parked) {
-          atomic_fetch_sub_explicit(&s->waiters, 1, memory_order_relaxed);
-          break;
+          // a changed registration cancels the request in flight, the
+          // cancellation's packet is what issues the replacement, and a
+          // socket that's ready answers that with one more packet. linux
+          // reports a changed registration at once, so the port gets
+          // another look or two while such a change is under way
+          int settling = settle < 3 ? EpollSettling(s, pass) : 0;
+          if (!settling) {
+            atomic_fetch_sub_explicit(&s->waiters, 1, memory_order_relaxed);
+            break;
+          }
+          settle++;
+          ms = settling > 1 ? 1 : 0;
+        } else {
+          ms = 0;
         }
-        ms = 0;
       } else {
         int64_t left = timespec_tomillis(timespec_subz(deadline, now));
         ms = left < 0xfffffffe ? left : 0xfffffffe;

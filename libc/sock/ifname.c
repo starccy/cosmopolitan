@@ -114,6 +114,9 @@ static int ListFromXnu(ifname_t *out, unsigned *idx, int max) {
         sdl[5] < IFNAMSIZ && 8 + sdl[5] <= msglen - 112) {
       memcpy(out[n], sdl + 8, sdl[5]);
       out[n][sdl[5]] = 0;
+      // the loopback is listed as lo, its name on linux
+      if (!strcmp(out[n], "lo0"))
+        strcpy(out[n], "lo");
       idx[n++] = index;
     }
     i += msglen;
@@ -125,6 +128,8 @@ static int ListFromXnu(ifname_t *out, unsigned *idx, int max) {
 static unsigned XnuIndex(const char *name) {
   ifname_t names[MAX_IFS];
   unsigned idx[MAX_IFS];
+  if (!strcmp(name, "lo0"))
+    name = "lo";
   int n = ListFromXnu(names, idx, MAX_IFS);
   for (int i = 0; i < n; ++i)
     if (!strcmp(names[i], name))

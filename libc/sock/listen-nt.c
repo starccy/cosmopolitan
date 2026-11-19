@@ -25,6 +25,8 @@
 #include "libc/sock/syscall_fd.internal.h"
 #include "libc/sysv/consts/af.h"
 #include "libc/sysv/consts/fio.h"
+#include "libc/sysv/consts/sock.h"
+#include "libc/sysv/errfuns.h"
 #if SupportsWindows()
 
 __msabi extern typeof(__sys_listen_nt) *const __imp_listen;
@@ -32,15 +34,30 @@ __msabi extern typeof(__sys_listen_nt) *const __imp_listen;
 textwindows int sys_listen_nt(struct Fd *f, int backlog) {
   unassert(f->kind == kFdSocket);
 
-  // winsock listen() requires bind() be called beforehand
+  // only a stream socket listens, as linux says
+  if (f->type != SOCK_STREAM && f->type != SOCK_SEQPACKET)
+    return eopnotsupp();
+
+  // winsock listen() requires bind() be called beforehand; a unix
+  // socket has to have been given a name, as linux says
   if (!f->isbound) {
-    struct sockaddr_in sin = {AF_INET};
-    if (sys_bind_nt(f, (struct sockaddr *)&sin, sizeof(sin)) == -1)
+    if (f->family == AF_UNIX)
+      return einval();
+    struct sockaddr_storage any = {.ss_family = f->family};
+    if (sys_bind_nt(f, &any, f->family == AF_INET6 ? sizeof(struct sockaddr_in6)
+                                                   : sizeof(struct sockaddr_in)) ==
+        -1)
       return -1;
   }
 
+  // a listener shut down, see shutdown-nt.c
+  if (!f->listening && (f->shut & 1) && f->family != AF_UNIX)
+    f->shut = 0;
+
   if (__imp_listen(f->handle, backlog) == -1)
     return __winsockerr();
+  if (f->family == AF_UNIX)
+    __peer_listen_nt(f);
 
   return 0;
 }

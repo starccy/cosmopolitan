@@ -44,12 +44,12 @@
 #include "libc/thread/posixthread.internal.h"
 #if SupportsWindows()
 
-textwindows ssize_t
-__winsock_block(int64_t handle, uint32_t flags, bool nonblock,
-                uint32_t srwtimeout, sigset_t waitmask,
-                int StartSocketOp(int64_t handle, struct NtOverlapped *overlap,
-                                  uint32_t *flags, void *arg),
-                void *arg) {
+textwindows static ssize_t
+winsock_block(int64_t handle, uint32_t flags, bool nonblock,
+              uint32_t srwtimeout, sigset_t waitmask,
+              int StartSocketOp(int64_t handle, struct NtOverlapped *overlap,
+                                uint32_t *flags, void *arg),
+              void *arg, size_t sendlen, int *over) {
 
   // convert relative to absolute timeout
   struct timespec deadline;
@@ -110,6 +110,11 @@ __winsock_block(int64_t handle, uint32_t flags, bool nonblock,
           } else if (_weaken(__sig_get) &&
                      (got_sig = _weaken(__sig_get)(waitmask))) {
             CancelIoEx(handle, &overlap);
+          } else if (!over && _weaken(__winsock_shutrd_nt) &&
+                     _weaken(__winsock_shutrd_nt)(handle)) {
+            // shut for reading between the caller's look at the mark
+            // and this receive, whose cancel found nothing to cancel
+            CancelIoEx(handle, &overlap);
           } else {
             struct timespec now = sys_clock_gettime_monotonic_nt();
             struct timespec remain = timespec_subz(deadline, now);
@@ -143,6 +148,12 @@ __winsock_block(int64_t handle, uint32_t flags, bool nonblock,
     uint32_t io_error = WSAGetLastError();
     CloseEventTls(event);
 
+    // the process is leaving and closed the socket under this call, see
+    // __sock_exit_nt(): nothing more reaches the caller
+    if (!ok && atomic_load_explicit(&__sock_exiting, memory_order_acquire))
+      for (;;)
+        SleepEx(-1u, false);
+
     // check if i/o completed
     // this could forseeably happen even if CancelIoEx was called
     if (ok) {
@@ -157,6 +168,26 @@ __winsock_block(int64_t handle, uint32_t flags, bool nonblock,
         _weaken(__sig_relay)(got_sig, SI_KERNEL, waitmask);
       errno = __winerrno(io_error);
       return -1;
+    }
+
+    // winsock copies a send it holds back and only keeps the caller
+    // waiting, so one that was canceled went out whole. the signals
+    // that ended the wait are delivered and the bytes are reported
+    if (over) {
+      int handled = 0;
+      if (_check_cancel() == -1)
+        return -1;
+      if (_weaken(__sig_get)) {
+        do {
+          if (got_sig)
+            handled |= _weaken(__sig_relay)(got_sig, SI_KERNEL, waitmask);
+        } while ((got_sig = _weaken(__sig_get)(waitmask)));
+        if (_check_cancel() == -1)
+          return -1;
+      }
+      // a signal nobody handles doesn't end a send on linux
+      *over = handled || got_eagain || other_error ? 1 : 2;
+      return sendlen;
     }
 
     // it's now reasonable to report semaphore creation error
@@ -200,8 +231,42 @@ __winsock_block(int64_t handle, uint32_t flags, bool nonblock,
           return eintr();
     }
 
+    // a datagram socket another thread shut for reading, whose
+    // CancelIoEx() ended this receive, reads end of file rather than
+    // starting over, see shutdown-nt.c
+    if (_weaken(__winsock_shutrd_nt) && _weaken(__winsock_shutrd_nt)(handle))
+      return eshutdown();
+
     // otherwise try the i/o operation again
   }
+}
+
+textwindows ssize_t
+__winsock_block(int64_t handle, uint32_t flags, bool nonblock,
+                uint32_t srwtimeout, sigset_t waitmask,
+                int StartSocketOp(int64_t handle, struct NtOverlapped *overlap,
+                                  uint32_t *flags, void *arg),
+                void *arg) {
+  return winsock_block(handle, flags, nonblock, srwtimeout, waitmask,
+                       StartSocketOp, arg, 0, 0);
+}
+
+/**
+ * Runs a waiting send of `sendlen` bytes. One whose wait a signal or
+ * the timeout ended is counted as sent, which it was, and `*over` is
+ * set: the socket holds more than its buffer until the peer reads. 1
+ * says the caller's send ends here, 2 that nothing happened the
+ * program gets to see.
+ */
+textwindows ssize_t
+__winsock_block_send(int64_t handle, uint32_t flags, uint32_t srwtimeout,
+                     sigset_t waitmask,
+                     int StartSocketOp(int64_t handle,
+                                       struct NtOverlapped *overlap,
+                                       uint32_t *flags, void *arg),
+                     void *arg, size_t sendlen, int *over) {
+  return winsock_block(handle, flags, false, srwtimeout, waitmask,
+                       StartSocketOp, arg, sendlen, over);
 }
 
 #endif /* __x86_64__ */

@@ -1,6 +1,7 @@
 #include "libc/calls/internal.h"
 #include "libc/calls/state.internal.h"
 #include "libc/dce.h"
+#include "libc/errno.h"
 #include "libc/intrin/fds.h"
 #include "libc/macros.h"
 #include "libc/sock/internal.h"
@@ -112,7 +113,12 @@ static int GetXnu(int fd, struct tcp_info_linux *li) {
   li->tcpi_state = xi.state < ARRAYLEN(kXnuStates) ? kXnuStates[xi.state] : 0;
   li->tcpi_options = xi.options & 15;
   li->tcpi_wscale = (xi.snd_wscale & 15) | (xi.rcv_wscale << 4);
-  li->tcpi_rto = xi.rto * 1000;
+  // xnu's rto is zero unless the timer runs; linux always has one,
+  // srtt plus four rttvar floored at 200ms, or the initial second
+  li->tcpi_rto = (xi.rto ? xi.rto
+                  : xi.srtt ? xi.srtt + MAX(4 * xi.rttvar, 200)
+                            : 1000) *
+                 1000;
   li->tcpi_snd_mss = xi.snd_mss;
   li->tcpi_rcv_mss = xi.rcv_mss;
   li->tcpi_rtt = xi.srtt * 1000;
@@ -137,6 +143,19 @@ static int GetXnu(int fd, struct tcp_info_linux *li) {
   li->tcpi_reord_seen = xi.reordered_pkts;
   li->tcpi_dsack_dups = xi.dsack_recvd;
   return 0;
+}
+
+/**
+ * Returns a tcp socket's linux state number on xnu, or -1.
+ */
+int __tcp_state_xnu(int fd) {
+  struct tcp_info_linux li = {0};
+  int e = errno;
+  if (GetXnu(fd, &li) == -1) {
+    errno = e;
+    return -1;
+  }
+  return li.tcpi_state;
 }
 
 int __tcpinfo_get(int fd, void *optval, uint32_t *optlen) {

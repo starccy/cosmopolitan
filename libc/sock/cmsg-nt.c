@@ -1,6 +1,7 @@
 #include "libc/dce.h"
 #include "libc/errno.h"
 #include "libc/intrin/fds.h"
+#include "libc/macros.h"
 #include "libc/nt/enum/sio.h"
 #include "libc/nt/winsock.h"
 #include "libc/sock/internal.h"
@@ -39,11 +40,13 @@ struct NtInPktinfo {
   uint32_t ipi_ifindex;
 };
 
+// linux's put_cmsg(): a message fits when its unpadded length does, and
+// the padding goes in only as far as the buffer reaches
 static bool put(unsigned char *d, size_t cap, size_t *di, int level, int type,
                 const void *data, size_t len) {
-  size_t space = CMSG_SPACE(len);
-  if (space > cap - *di)
+  if (CMSG_LEN(len) > cap - *di)
     return false;
+  size_t space = MIN(CMSG_SPACE(len), cap - *di);
   struct cmsghdr h = {
       .cmsg_len = CMSG_LEN(len), .cmsg_level = level, .cmsg_type = type};
   memcpy(d + *di, &h, sizeof(h));
@@ -57,13 +60,15 @@ static bool put(unsigned char *d, size_t cap, size_t *di, int level, int type,
  * Converts the control messages of a Linux sendmsg() for WSASendMsg().
  *
  * IP_TOS and IPV6_TCLASS become IP_ECN and IPV6_ECN, which is all
- * winsock lets a sender set, so the DSCP bits are dropped.
+ * winsock lets a sender set, so the DSCP bits are dropped. An IP_TTL
+ * message is winsock's to refuse; it comes back in `*ttl` for the
+ * caller to set on the socket around the send.
  *
  * @return byte length written to `dst`, or -1 w/ EINVAL if a message
  *     has no winsock counterpart
  */
 textwindows ssize_t __cmsg2nt(const void *src, size_t srclen, void *dst,
-                              size_t dstcap) {
+                              size_t dstcap, int *ttl) {
   const unsigned char *s = src;
   size_t si = 0, di = 0;
   while (si + sizeof(struct cmsghdr) <= srclen) {
@@ -83,6 +88,14 @@ textwindows ssize_t __cmsg2nt(const void *src, size_t srclen, void *dst,
       memcpy(&v, p, sizeof(v));
       v &= 3;
       ok = put(dst, dstcap, &di, IPPROTO_IPV6, NT_IPV6_ECN, &v, sizeof(v));
+    } else if (h.cmsg_level == SOL_IP && h.cmsg_type == IP_TTL &&
+               n >= sizeof(int) && ttl) {
+      memcpy(ttl, p, sizeof(int));
+      ok = *ttl >= 0 && *ttl <= 255;
+    } else if (h.cmsg_level == SOL_IPV6 && h.cmsg_type == IPV6_HOPLIMIT &&
+               n >= sizeof(int)) {
+      memcpy(&v, p, sizeof(v));
+      ok = put(dst, dstcap, &di, IPPROTO_IPV6, NT_IPV6_HOPLIMIT, &v, sizeof(v));
     } else if (h.cmsg_level == SOL_IP && h.cmsg_type == IP_PKTINFO &&
                n >= sizeof(struct in_pktinfo)) {
       struct in_pktinfo pi;

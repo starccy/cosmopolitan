@@ -29,9 +29,12 @@
 #include "libc/nt/winsock.h"
 #include "libc/intrin/maps.h"
 #include "libc/sock/internal.h"
+#include "libc/sock/struct/msghdr.h"
 #include "libc/sock/struct/sockaddr.h"
 #include "libc/sock/syscall_fd.internal.h"
+#include "libc/mem/mem.h"
 #include "libc/sysv/consts/msg.h"
+#include "libc/sysv/consts/sock.h"
 #include "libc/sysv/consts/o.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
@@ -105,17 +108,82 @@ textwindows ssize_t __winsock_recvfrom_nt(int fd, const struct iovec *iov,
     return sys_recv_packet_nt(__get_pib()->fds.p + fd, iov, iovlen, flags,
                               opt_out_srcaddr, opt_inout_srcaddrsize);
 
+  bool trunc = flags & MSG_TRUNC;
+  // MSG_WAITALL means something on a stream, where the receive below
+  // is repeated until the buffers are full; a datagram comes whole
+  bool waitall = flags & MSG_WAITALL;
+  flags &= ~(MSG_TRUNC | MSG_CMSG_CLOEXEC | MSG_NOSIGNAL | MSG_WAITALL |
+             MSG_CTRUNC);
   if (flags & ~(MSG_DONTWAIT | MSG_OOB | MSG_PEEK))
     return einval();
 
   ssize_t rc;
   struct Fd *f = __get_pib()->fds.p + fd;
+
+  // MSG_TRUNC on a datagram socket answers with the datagram's length
+  // rather than what fit. winsock cuts a datagram to the buffers and
+  // doesn't say how long it was, so it's taken whole and cut here
+  if (trunc && f->type != SOCK_STREAM && !__scm_stream_nt(f)) {
+    size_t room = 0;
+    for (size_t i = 0; i < iovlen; ++i)
+      room += iov[i].iov_len;
+    unsigned char *buf;
+    if (!(buf = malloc(65536)))
+      return enomem();
+    rc = __winsock_recvfrom_nt(fd, &(struct iovec){buf, 65536}, 1, flags,
+                               opt_out_srcaddr, opt_inout_srcaddrsize, msg);
+    if (rc > 0) {
+      size_t done = 0;
+      for (size_t i = 0; i < iovlen && done < (size_t)rc; ++i) {
+        size_t k = MIN(iov[i].iov_len, (size_t)rc - done);
+        memcpy(iov[i].iov_base, buf + done, k);
+        done += k;
+      }
+      if ((size_t)rc > room && msg)
+        msg->dwFlags |= kNtMsgTrunc;
+    }
+    int e = errno;
+    free(buf);
+    errno = e;
+    return rc;
+  }
+
   sigset_t waitmask = __sig_block();
   uint32_t addrcapacity = opt_inout_srcaddrsize ? *opt_inout_srcaddrsize : 0;
-  
+
   bool nonblock = (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT);
+  // a shut read side reads end of file once nothing's queued, except
+  // that a datagram socket that wouldn't wait says so
+  if ((f->shut & 1) && !__winsock_recv_ready(f->handle, flags)) {
+    __sig_unblock(waitmask);
+    if (opt_inout_srcaddrsize)
+      *opt_inout_srcaddrsize = 0;
+    if (f->type == SOCK_DGRAM && nonblock)
+      return eagain();
+    return 0;
+  }
+  // what linux answers before asking the network, see inetsock-nt.c
+  ssize_t checked = __inet_recv_check_nt(f, flags, nonblock);
+  if (checked != 1) {
+    __sig_unblock(waitmask);
+    return checked;
+  }
   if (__scm_stream_nt(f)) {
-    rc = __scm_recv_nt(f, iov, iovlen, flags, nonblock, waitmask);
+    // a SOCK_SEQPACKET socket answers MSG_TRUNC with the message's length
+    rc = __scm_recv_nt(f, iov, iovlen, flags | (trunc ? MSG_TRUNC : 0),
+                       nonblock, waitmask);
+    if (rc > 0 && waitall && !(flags & MSG_PEEK) && f->type == SOCK_STREAM &&
+        iovlen <= 16) {
+      size_t total = __iovec_total(iov, iovlen);
+      struct iovec rest[16];
+      while ((size_t)rc < total) {
+        size_t n = __iovec_skip(rest, iov, iovlen, rc);
+        ssize_t more = __scm_recv_nt(f, rest, n, flags, nonblock, waitmask);
+        if (more <= 0)
+          break;
+        rc += more;
+      }
+    }
     if (opt_inout_srcaddrsize)
       *opt_inout_srcaddrsize = 0;
   } else if (msg && (f->flags & O_NONBLOCK)) {
@@ -136,14 +204,29 @@ textwindows ssize_t __winsock_recvfrom_nt(int fd, const struct iovec *iov,
   } else if (nonblock && !__winsock_recv_ready(f->handle, flags)) {
     rc = eagain();
   } else {
-    rc = __winsock_block(f->handle, __msg2host(flags & ~MSG_DONTWAIT),
+    int64_t handle = f->handle;
+    __winsock_inflight_enter(f);
+    rc = __winsock_block(handle, __msg2host(flags & ~MSG_DONTWAIT),
                          nonblock, f->rcvtimeo, waitmask,
                          sys_recvfrom_nt_start,
                          &(struct RecvFromArgs){iov, iovlen, opt_out_srcaddr,
                                                 opt_inout_srcaddrsize, msg});
+    __winsock_inflight_leave(f, handle);
   }
   bool truncated = false;
   rc = __winsock_dgram_rc(f, rc, iov, iovlen, &truncated);
+  // winsock fails a receive after shutdown(SHUT_RD), linux reads eof
+  if (rc == -1 && errno == ESHUTDOWN) {
+    errno = 0;
+    rc = 0;
+    if (opt_inout_srcaddrsize)
+      *opt_inout_srcaddrsize = 0;
+  }
+  // an ICMP error is one error on linux; winsock queues one per message
+  if (rc == -1 && errno == ECONNREFUSED)
+    __udp_drain_errors_nt(f);
+  if (rc >= 0 && f->type == SOCK_DGRAM && !(flags & MSG_PEEK))
+    __sock_stamp_nt(f);
   if (truncated && msg)
     msg->dwFlags |= kNtMsgTrunc;
   if (rc != -1 && msg && opt_inout_srcaddrsize)
@@ -153,9 +236,9 @@ textwindows ssize_t __winsock_recvfrom_nt(int fd, const struct iovec *iov,
     if (opt_out_srcaddr && opt_inout_srcaddrsize && *opt_inout_srcaddrsize >= 2)
       ((struct sockaddr *)opt_out_srcaddr)->sa_family =
           __af2linux(((struct sockaddr *)opt_out_srcaddr)->sa_family);
-    // a seqpacket message comes with its sender's name, as on linux,
-    // and an unbound peer has none
-    if (__scm_seqpacket_nt(f) && opt_out_srcaddr && opt_inout_srcaddrsize) {
+    // what a unix stream or seqpacket socket reads comes with its
+    // sender's name, as on linux, and an unbound peer has none
+    if (__scm_stream_nt(f) && opt_out_srcaddr && opt_inout_srcaddrsize) {
       uint32_t cap = addrcapacity;
       if (!getpeername(fd, opt_out_srcaddr, &cap) && cap > sizeof(uint16_t))
         *opt_inout_srcaddrsize = cap;
@@ -171,6 +254,7 @@ textwindows static ssize_t sys_recvfrom_nt_rearm(int fd, const struct iovec *iov
                                                  uint32_t *opt_inout_srcaddrsize,
                                                  struct NtMsgHdr *msg) {
   ssize_t rc;
+  int e = errno;
   if (__udg_nt(__get_pib()->fds.p + fd)) {
     rc = __udg_recv_nt(fd, iov, iovlen, flags, opt_out_srcaddr,
                        opt_inout_srcaddrsize, 0);
@@ -188,16 +272,37 @@ textwindows static ssize_t sys_recvfrom_nt_rearm(int fd, const struct iovec *iov
         rc = __winsock_recvfrom_nt(fd, iov, iovlen, flags, opt_out_srcaddr,
                                    opt_inout_srcaddrsize, msg);
     }
+    rc = __tcp_recv_rc_nt(__get_pib()->fds.p + fd, rc, e);
   }
   if ((rc > 0 || (rc == -1 && errno == EAGAIN)) && _weaken(__epoll_rearm_in))
     _weaken(__epoll_rearm_in)(fd, (flags & MSG_PEEK) ? 0 : rc);
   return rc;
 }
 
+textwindows ssize_t __recvfrom_raw_nt(int fd, const struct iovec *iov,
+                                      size_t iovlen, uint32_t flags,
+                                      void *opt_out_srcaddr,
+                                      uint32_t *opt_inout_srcaddrsize) {
+  return sys_recvfrom_nt_rearm(fd, iov, iovlen, flags, opt_out_srcaddr,
+                               opt_inout_srcaddrsize, 0);
+}
+
 textwindows ssize_t sys_recvfrom_nt(int fd, const struct iovec *iov,
                                     size_t iovlen, uint32_t flags,
                                     void *opt_out_srcaddr,
                                     uint32_t *opt_inout_srcaddrsize) {
+  if (__icmp_nt(__get_pib()->fds.p + fd)) {
+    struct msghdr m = {.msg_iov = (struct iovec *)iov,
+                       .msg_iovlen = iovlen,
+                       .msg_name = opt_out_srcaddr,
+                       .msg_namelen = opt_inout_srcaddrsize
+                                          ? *opt_inout_srcaddrsize
+                                          : 0};
+    ssize_t rc = __icmp_recvmsg_nt(fd, &m, flags);
+    if (rc != -1 && opt_inout_srcaddrsize)
+      *opt_inout_srcaddrsize = m.msg_namelen;
+    return rc;
+  }
   return sys_recvfrom_nt_rearm(fd, iov, iovlen, flags, opt_out_srcaddr,
                                opt_inout_srcaddrsize, 0);
 }
@@ -205,7 +310,10 @@ textwindows ssize_t sys_recvfrom_nt(int fd, const struct iovec *iov,
 // recvmsg() with room for ancillary data on a datagram or raw socket
 textwindows ssize_t sys_recvmsg_nt(int fd, struct msghdr *msg,
                                    uint32_t flags) {
+  if (__icmp_nt(__get_pib()->fds.p + fd))
+    return __icmp_recvmsg_nt(fd, msg, flags);
   size_t cap = MAX(msg->msg_controllen, 256);
+  size_t usercap = msg->msg_controllen;
 #pragma GCC push_options
 #pragma GCC diagnostic ignored "-Walloca-larger-than="
   void *control = alloca(cap);
@@ -218,9 +326,22 @@ textwindows ssize_t sys_recvmsg_nt(int fd, struct msghdr *msg,
   if (rc == -1)
     return -1;
   bool truncated = !!(m.dwFlags & kNtMsgCtrunc);
+  // the messages the socket's options ask for and winsock doesn't
+  // give come first, as on linux
+  size_t ours = msg->msg_control ? __inet_cmsgs_nt(__get_pib()->fds.p + fd,
+                                                   msg->msg_control,
+                                                   msg->msg_controllen)
+                                 : 0;
   msg->msg_controllen =
-      __cmsg2linux_nt(control, m.Control.len, msg->msg_control,
-                      msg->msg_controllen, &truncated);
+      ours + __cmsg2linux_nt(control, m.Control.len,
+                             (char *)msg->msg_control + ours,
+                             msg->msg_controllen - ours, &truncated);
+  // an ipv4 packet on an ipv6 socket asking for IPV6_RECVPKTINFO brings
+  // both packet infos on linux; winsock gives the ipv4 one
+  if (msg->msg_control)
+    msg->msg_controllen = __inet_pktinfo6_nt(__get_pib()->fds.p + fd,
+                                             msg->msg_control,
+                                             msg->msg_controllen, usercap);
   msg->msg_flags = 0;
   if (truncated)
     msg->msg_flags |= MSG_CTRUNC;

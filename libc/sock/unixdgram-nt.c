@@ -1,6 +1,9 @@
 #include "libc/calls/internal.h"
+#include "libc/calls/sig.internal.h"
 #include "libc/calls/state.internal.h"
 #include "libc/calls/struct/iovec.h"
+#include "libc/sysv/consts/sicode.h"
+#include "libc/sysv/consts/sig.h"
 #include "libc/calls/syscall_support-nt.internal.h"
 #include "libc/dce.h"
 #include "libc/errno.h"
@@ -23,6 +26,7 @@
 #include "libc/nt/files.h"
 #include "libc/nt/process.h"
 #include "libc/nt/runtime.h"
+#include "libc/nt/events.h"
 #include "libc/nt/synchronization.h"
 #include "libc/nt/systeminfo.h"
 #include "libc/nt/thunk/msabi.h"
@@ -35,6 +39,7 @@
 #include "libc/sysv/consts/af.h"
 #include "libc/sysv/consts/msg.h"
 #include "libc/sysv/consts/o.h"
+#include "libc/sysv/consts/shut.h"
 #include "libc/sysv/consts/sock.h"
 #include "libc/sysv/consts/sol.h"
 #include "libc/sysv/consts/host.internal.h"
@@ -110,6 +115,8 @@ struct UnixDgram {
   uint16_t boundlen;
   uint16_t peerlen;
   uint32_t peerpid;
+  int64_t credev;  // the event that asks senders for their credentials
+  int64_t shutev;  // the event that tells them the read side is shut
   char bound[UDG_PATH_MAX];
   char peer[UDG_PATH_MAX];
   // the destination last looked up
@@ -126,6 +133,10 @@ textwindows bool __udg_nt(const struct Fd *f) {
   return f->kind == kFdSocket && f->udg;
 }
 
+textwindows bool __udg_bound_nt(const struct Fd *f) {
+  return f->udg && ((struct UnixDgram *)f->udg)->boundlen;
+}
+
 // the path bytes of an AF_UNIX address: a filesystem path ends at its
 // first NUL, an abstract name (leading NUL) is taken whole
 textwindows static int udg_parse(const void *addr, uint32_t addrsize,
@@ -134,7 +145,7 @@ textwindows static int udg_parse(const void *addr, uint32_t addrsize,
   if (!addr || addrsize < sizeof(sun->sun_family))
     return einval();
   if (sun->sun_family != AF_UNIX)
-    return eafnosupport();
+    return einval();
   size_t n = addrsize - offsetof(struct sockaddr_un, sun_path);
   if (n > UDG_PATH_MAX)
     n = UDG_PATH_MAX;
@@ -146,7 +157,8 @@ textwindows static int udg_parse(const void *addr, uint32_t addrsize,
 }
 
 // where the record for a name lives: the path itself, or for an abstract
-// name a file named by the bytes under the temp directory
+// name a file under the temp directory named by a hash of its bytes, all
+// of them, since on linux the trailing zeroes of one are part of it
 textwindows static int udg_record_path(const char *name, uint16_t len,
                                        char16_t path[PATH_MAX]) {
   if (!len)
@@ -158,22 +170,25 @@ textwindows static int udg_record_path(const char *name, uint16_t len,
     return __mkntpath(tmp, path);
   }
   uint32_t n = GetTempPath(PATH_MAX, path);
-  if (!n || n + 32 + len * 2 + 8 >= PATH_MAX)
+  if (!n || n + 64 >= PATH_MAX)
     return enametoolong();
   static const char16_t dir[] = u"cosmo-unix-dgram";
   memcpy(path + n, dir, sizeof(dir));
   n += sizeof(dir) / sizeof(dir[0]) - 1;
   CreateDirectory(path, 0);
   path[n++] = '\\';
-  for (int i = 1; i < len; ++i) {
-    path[n++] = "0123456789abcdef"[(name[i] >> 4) & 15];
-    path[n++] = "0123456789abcdef"[name[i] & 15];
-  }
+  uint64_t h = 0xcbf29ce484222325;
+  for (int i = 1; i < len; ++i)
+    h = (h ^ (name[i] & 255)) * 0x100000001b3;
+  h = (h ^ len) * 0x100000001b3;
+  for (int i = 60; i >= 0; i -= 4)
+    path[n++] = "0123456789abcdef"[(h >> i) & 15];
   path[n] = 0;
   return 0;
 }
 
-textwindows static int udg_record_write(const char16_t *path, uint16_t port) {
+textwindows static int udg_record_write(const char16_t *path, uint16_t port,
+                                        uint32_t mode) {
   int64_t h = CreateFile(path, kNtGenericRead | kNtGenericWrite, 0, 0,
                          kNtCreateNew,
                          kNtFileAttributeNormal | kNtFileFlagOpenReparsePoint,
@@ -198,6 +213,8 @@ textwindows static int udg_record_write(const char16_t *path, uint16_t port) {
   bool ok = DeviceIoControl(h, kNtFsctlSetReparsePoint, &rd, sizeof(rd), 0, 0,
                             &br, 0);
   int e = ok ? 0 : __winerr();
+  if (ok && mode)
+    __lxmode_put_nt(h, mode);
   CloseHandle(h);
   if (!ok) {
     DeleteFile(path);
@@ -289,6 +306,81 @@ textwindows static int64_t udg_port_owner(uint16_t port) {
   return owner;
 }
 
+// the events a bound receiver holds, named by its address, which tell a
+// sender anywhere what it can't see of the socket: that it wants the
+// sender's credentials (linux records them when either end has
+// SO_PASSCRED as the datagram goes out), and that its read side is shut
+// (a send there is EPIPE). each lives as long as the socket
+static const char16_t kUdgPasscred[] = u"Local\\cosmo.passcred.udg.";
+static const char16_t kUdgShutRd[] = u"Local\\cosmo.shutrd.udg.";
+
+textwindows static void udg_event_name(const char16_t *prefix, size_t plen,
+                                       const char *name, uint16_t len,
+                                       char16_t out[64]) {
+  uint64_t h = 0xcbf29ce484222325;
+  for (int i = 0; i < len; ++i)
+    h = (h ^ (name[i] & 255)) * 0x100000001b3;
+  h = (h ^ len) * 0x100000001b3;
+  memcpy(out, prefix, plen * sizeof(char16_t));
+  char16_t *p = out + plen - 1;
+  for (int i = 60; i >= 0; i -= 4)
+    *p++ = "0123456789abcdef"[(h >> i) & 15];
+  *p = 0;
+}
+
+textwindows static bool udg_event_held(const char16_t *prefix, size_t plen,
+                                       const char *name, uint16_t len) {
+  char16_t ev[64];
+  int64_t h;
+  if (!len)
+    return false;
+  udg_event_name(prefix, plen, name, len, ev);
+  if (!(h = OpenEvent(kNtSynchronize, false, ev)))
+    return false;
+  CloseHandle(h);
+  return true;
+}
+
+textwindows static bool udg_passcred_wanted(const char *name, uint16_t len) {
+  return udg_event_held(kUdgPasscred, ARRAYLEN(kUdgPasscred), name, len);
+}
+
+textwindows static bool udg_shutrd(const char *name, uint16_t len) {
+  return udg_event_held(kUdgShutRd, ARRAYLEN(kUdgShutRd), name, len);
+}
+
+/**
+ * Tells senders whether this datagram socket wants their credentials,
+ * see udg_passcred_wanted().
+ */
+textwindows void __udg_passcred_nt(struct Fd *f, bool on) {
+  struct UnixDgram *u = f->udg;
+  char16_t ev[64];
+  if (!u || !u->boundlen)
+    return;
+  if (on && !u->credev) {
+    udg_event_name(kUdgPasscred, ARRAYLEN(kUdgPasscred), u->bound,
+                   u->boundlen, ev);
+    u->credev = CreateEvent(0, true, false, ev);
+  } else if (!on && u->credev) {
+    CloseHandle(u->credev);
+    u->credev = 0;
+  }
+}
+
+/**
+ * Tells senders that this datagram socket's read side is shut, which
+ * makes their sends EPIPE on linux; see udg_shutrd().
+ */
+textwindows void __udg_shutdown_nt(struct Fd *f, int how) {
+  struct UnixDgram *u = f->udg;
+  char16_t ev[64];
+  if (!u || !u->boundlen || how == SHUT_WR || u->shutev)
+    return;
+  udg_event_name(kUdgShutRd, ARRAYLEN(kUdgShutRd), u->bound, u->boundlen, ev);
+  u->shutev = CreateEvent(0, true, false, ev);
+}
+
 // the port and pid behind a name, remembered for a moment since a
 // program tends to keep talking to the same socket
 textwindows static int udg_resolve(struct UnixDgram *u, const char *name,
@@ -304,8 +396,13 @@ textwindows static int udg_resolve(struct UnixDgram *u, const char *name,
   char16_t path[PATH_MAX];
   if (udg_record_path(name, len, path) == -1)
     return -1;
-  if (udg_record_read(path, port, pid) == -1)
+  if (udg_record_read(path, port, pid) == -1) {
+    // an abstract name nobody holds is a refused connection on linux,
+    // where a path that isn't there is a missing file
+    if (!name[0] && errno == ENOENT)
+      return econnrefused();
     return -1;
+  }
   int64_t owner = udg_port_owner(*port);
   if (!owner)
     return econnrefused();
@@ -365,7 +462,7 @@ textwindows int __udg_socket_nt(int fd, int type, int protocol) {
   f->protocol = protocol;
   f->flags = O_RDWR | ((type & SOCK_CLOEXEC) ? O_CLOEXEC : 0) |
              ((type & SOCK_NONBLOCK) ? O_NONBLOCK : 0);
-  f->mode = 0140666;
+  f->mode = 0140777;
   f->handle = h;
   f->isbound = true;  // the UDP socket is; the name comes with bind()
   f->was_created_during_vfork = __vforked;
@@ -379,27 +476,32 @@ textwindows int __udg_bind_nt(struct Fd *f, const void *addr,
   struct UnixDgram *u = f->udg;
   char name[UDG_PATH_MAX];
   uint16_t len;
+  if (u->boundlen)
+    return __unix_bind_taken_nt(addr, addrsize);
   if (udg_parse(addr, addrsize, name, &len) == -1)
     return -1;
-  if (u->boundlen)
-    return einval();
   if (!len)
     return 0;  // linux would make up an abstract name; we stay unnamed
   char16_t path[PATH_MAX];
   if (udg_record_path(name, len, path) == -1)
     return -1;
-  if (udg_record_write(path, u->port) == -1) {
+  int e = errno;
+  uint32_t mode = name[0] ? __unix_sockmode_nt(f) : 0;
+  if (udg_record_write(path, u->port, mode) == -1) {
     // an abstract name dies with its socket on linux, so one left by a
     // socket that's gone gives way; a path stays taken until unlinked
     uint16_t port;
     uint32_t pid;
     if (name[0] || errno != EADDRINUSE ||
         udg_record_read(path, &port, &pid) == -1 || udg_port_owner(port) ||
-        !DeleteFile(path) || udg_record_write(path, u->port) == -1)
+        !DeleteFile(path) || udg_record_write(path, u->port, mode) == -1)
       return -1;
+    errno = e;
   }
   memcpy(u->bound, name, len);
   u->boundlen = len;
+  if (f->passcred)
+    __udg_passcred_nt(f, true);  // SO_PASSCRED set before the name
   return 0;
 }
 
@@ -454,6 +556,11 @@ textwindows ssize_t __udg_sendto_nt(int fd, const struct iovec *iov,
   const void *ntaddr = 0;
   uint32_t ntaddrsize = 0;
   uint32_t pid = u->peerpid;
+  // a shut write side sends nothing, and neither does a receiver whose
+  // read side is shut; linux raises no SIGPIPE on a datagram socket
+  if (f->shut & 2)
+    return epipe();
+  bool credwant = false;
   if (addr && addrsize) {
     char name[UDG_PATH_MAX];
     uint16_t len, port;
@@ -463,11 +570,18 @@ textwindows ssize_t __udg_sendto_nt(int fd, const struct iovec *iov,
       return einval();
     if (udg_resolve(u, name, len, &port, &pid) == -1)
       return -1;
+    if (udg_shutrd(name, len))
+      return epipe();
     udg_loopback(&sin, port);
     ntaddr = &sin;
     ntaddrsize = sizeof(sin);
+    credwant = udg_passcred_wanted(name, len);
   } else if (!u->peerlen) {
     return edestaddrreq();
+  } else {
+    if (udg_shutrd(u->peer, u->peerlen))
+      return epipe();
+    credwant = udg_passcred_wanted(u->peer, u->peerlen);
   }
   size_t datalen = 0;
   for (size_t i = 0; i < iovlen; ++i)
@@ -476,7 +590,14 @@ textwindows ssize_t __udg_sendto_nt(int fd, const struct iovec *iov,
   ssize_t nfds = 0;
   if (msg && (nfds = __scm_frame_build_nt(&fr, msg, pid, datalen)) == -1)
     return -1;
-  int32_t credpid = getpid();
+  // linux records who sent a datagram when either end has SO_PASSCRED
+  // as it's sent; the receiver's end says so with an event named by
+  // its address, see __udg_passcred_nt()
+  int32_t credpid = 0;
+  if (f->passcred || credwant)
+    credpid = getpid();
+  if (!credpid && msg)
+    credpid = __scm_creds_in_nt(msg);  // named by the sender itself
   size_t hlen =
       sizeof(struct UdgHead) + sizeof(credpid) + u->boundlen + fr.hlen;
   if (hlen + datalen > UDG_MAX_DGRAM) {
@@ -484,7 +605,12 @@ textwindows ssize_t __udg_sendto_nt(int fd, const struct iovec *iov,
       __scm_frame_done_nt(&fr, false);
     return emsgsize();
   }
-  unsigned char *buf = malloc(hlen + datalen);
+  // the data stays in the caller's buffers and goes out gathered behind
+  // the head, so a buffer that can't be read is winsock's EFAULT; a
+  // message in more pieces than a gather takes is copied
+  struct iovec gather[16];
+  bool gathered = iovlen < ARRAYLEN(gather);
+  unsigned char *buf = malloc(gathered ? hlen : hlen + datalen);
   if (!buf) {
     if (nfds)
       __scm_frame_done_nt(&fr, false);
@@ -505,12 +631,22 @@ textwindows ssize_t __udg_sendto_nt(int fd, const struct iovec *iov,
     memcpy(p, fr.p, fr.hlen);
     p += fr.hlen;
   }
-  for (size_t i = 0; i < iovlen; ++i) {
-    memcpy(p, iov[i].iov_base, iov[i].iov_len);
-    p += iov[i].iov_len;
+  ssize_t rc;
+  if (gathered) {
+    gather[0].iov_base = buf;
+    gather[0].iov_len = hlen;
+    for (size_t i = 0; i < iovlen; ++i)
+      gather[1 + i] = iov[i];
+    rc = __winsock_sendto_nt(fd, gather, 1 + iovlen, flags, ntaddr, ntaddrsize,
+                             0, 0);
+  } else {
+    for (size_t i = 0; i < iovlen; ++i) {
+      memcpy(p, iov[i].iov_base, iov[i].iov_len);
+      p += iov[i].iov_len;
+    }
+    rc = __winsock_sendto_nt(fd, &(struct iovec){buf, hlen + datalen}, 1,
+                             flags, ntaddr, ntaddrsize, 0, 0);
   }
-  ssize_t rc = __winsock_sendto_nt(fd, &(struct iovec){buf, hlen + datalen}, 1,
-                                   flags, ntaddr, ntaddrsize, 0, 0);
   int e = errno;
   free(buf);
   if (nfds)
@@ -541,10 +677,15 @@ textwindows ssize_t __udg_recv_nt(int fd, const struct iovec *iov,
                                   size_t iovlen, int flags, void *addr,
                                   uint32_t *addrsize, bool *truncated) {
   struct Fd *f = __get_pib()->fds.p + fd;
+  // a shut read side reads end of file once nothing's queued, when it
+  // waits; one that doesn't wait is told there's nothing, as on linux
+  if ((f->shut & 1) && !__winsock_recv_ready(f->handle, flags))
+    return ((flags & MSG_DONTWAIT) || (f->flags & O_NONBLOCK)) ? eagain() : 0;
   unsigned char *buf = malloc(65536);
   if (!buf)
     return enomem();
-  uint32_t hostflags = flags & ~MSG_WAITALL;
+  uint32_t hostflags = flags & ~(MSG_WAITALL | MSG_TRUNC | MSG_CMSG_CLOEXEC |
+                                 MSG_NOSIGNAL | MSG_CTRUNC);
   for (;;) {
     struct sockaddr_in sin;
     uint32_t sinlen = sizeof(sin);
@@ -578,12 +719,12 @@ textwindows ssize_t __udg_recv_nt(int fd, const struct iovec *iov,
       memcpy(&credpid, p, sizeof(credpid));
       p += sizeof(credpid);
     }
-    f->credfrom = credpid ? credpid : __pid_of_winpid(head->srcpid);
+    f->credfrom = credpid;  // 0 when sent without credentials, as linux
     const unsigned char *src = p;
     p += head->srclen;
     if (head->flags & UDG_SCM) {
-      ssize_t hlen =
-          __scm_frame_take_nt(f, p, rc - (p - buf), !(flags & MSG_PEEK));
+      ssize_t hlen = __scm_frame_take_nt(f, p, rc - (p - buf),
+                                         (flags & MSG_PEEK) ? 2 : 1);
       if (hlen == -1) {
         if (flags & MSG_PEEK)
           __winsock_recvfrom_nt(fd, &(struct iovec){buf, 65536}, 1,
@@ -611,7 +752,8 @@ textwindows ssize_t __udg_recv_nt(int fd, const struct iovec *iov,
       *addrsize = outlen;
     }
     free(buf);
-    return got;
+    // MSG_TRUNC answers with the datagram's length, as on linux
+    return (flags & MSG_TRUNC) ? (ssize_t)datalen : (ssize_t)got;
   }
 }
 
@@ -625,9 +767,11 @@ textwindows ssize_t __udg_recvmsg_nt(int fd, struct msghdr *msg, int flags,
     return -1;
   msg->msg_flags = truncated ? MSG_TRUNC : 0;
   if (msg->msg_control) {
-    __scm_take_nt(__get_pib()->fds.p + fd, msg, cloexec);
+    __scm_take_nt(__get_pib()->fds.p + fd, msg, cloexec, false);
   } else {
     msg->msg_controllen = 0;
+    if (__scm_discard_nt(__get_pib()->fds.p + fd))
+      msg->msg_flags |= MSG_CTRUNC;
   }
   return rc;
 }
@@ -659,8 +803,13 @@ textwindows void __udg_close_nt(struct Fd *f) {
   if (!u)
     return;
   f->udg = 0;
-  if (!--u->refs)
-    free(u);
+  if (--u->refs)
+    return;
+  if (u->credev)
+    CloseHandle(u->credev);
+  if (u->shutev)
+    CloseHandle(u->shutev);
+  free(u);
 }
 
 #endif /* __x86_64__ */

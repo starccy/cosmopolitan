@@ -21,6 +21,7 @@
 #include "libc/calls/struct/iovec.h"
 #include "libc/calls/struct/iovec.internal.h"
 #include "libc/dce.h"
+#include "libc/errno.h"
 #include "libc/intrin/describeflags.h"
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/strace.h"
@@ -63,6 +64,7 @@ ssize_t recvfrom(int fd, void *buf, size_t size, int flags,
   memset(&addr, 0, sizeof(addr));
   if (!IsLinux())
     flags &= __MSG_NAMED;
+  uint32_t cap_name = opt_inout_srcaddrsize ? *opt_inout_srcaddrsize : 0;
   BEGIN_CANCELATION_POINT;
 
   if ((size && kisdangerous(buf)) ||
@@ -74,8 +76,19 @@ ssize_t recvfrom(int fd, void *buf, size_t size, int flags,
     rc = enotsock();
   } else if (!IsWindows()) {
     int hflags = __msg2host(flags);
-    if (IsXnu()) {
+    int ue;
+    if (IsXnu() && __xnu_udp(fd) && (ue = __xnu_udp_take_error(fd, 0))) {
+      errno = ue;
+      rc = -1;
+    } else if (IsXnu()) {
       rc = __xnu_unix_recvfrom(fd, buf, size, flags, &addr, &addrsize);
+      if (__xnu_udp(fd)) {
+        if (rc == -1)
+          __xnu_udp_failed(fd, errno);
+        else if (addrsize)
+          __xnu_udp_mapname(fd, (union sockaddr_storage_bsd *)&addr,
+                            &addrsize);
+      }
     } else if (hflags != -1) {
       rc = sys_recvfrom(fd, buf, size, hflags, &addr, &addrsize);
     } else {
@@ -88,6 +101,11 @@ ssize_t recvfrom(int fd, void *buf, size_t size, int flags,
       if (rc != -1 && addrsize == sizeof(addr)) {
         addrsize = 0;
       }
+      // descriptors a unix stream message carried are closed when the
+      // receive that took it has no control buffer, as on linux
+      if (!(flags & MSG_PEEK) && (__scm_stream_nt(__get_pib()->fds.p + fd) ||
+                                  __udg_nt(__get_pib()->fds.p + fd)))
+        __scm_discard_nt(__get_pib()->fds.p + fd);
     } else if (__sockpair_nt(__get_pib()->fds.p + fd) &&
                __isfdkind(fd, kFdFile)) {
       // a message pair has no addresses, so the peer is unnamed, which
@@ -107,7 +125,13 @@ ssize_t recvfrom(int fd, void *buf, size_t size, int flags,
       if (IsBsd()) {
         __convert_bsd_to_sockaddr(&addr);
       }
-      __write_sockaddr(&addr, IsWindows() ? 0 : addrsize, opt_out_srcaddr,
+      // a windows path is measured as a string, as linux measures one;
+      // an abstract name (a nul first) is as long as it was given
+      bool measured = IsWindows() &&
+                      !(addr.ss_family == AF_UNIX &&
+                        addrsize > offsetof(struct sockaddr_un, sun_path) &&
+                        !((struct sockaddr_un *)&addr)->sun_path[0]);
+      __write_sockaddr(&addr, measured ? 0 : addrsize, opt_out_srcaddr,
                        opt_inout_srcaddrsize);
       // linux gives an unnamed sender no address at all, where getpeername()
       // says sizeof(sa_family_t)
@@ -117,6 +141,11 @@ ssize_t recvfrom(int fd, void *buf, size_t size, int flags,
     } else if (opt_inout_srcaddrsize) {
       *opt_inout_srcaddrsize = 0;
     }
+    // a unix stream's bound peer, which xnu never names
+    if (IsXnu() && opt_out_srcaddr && opt_inout_srcaddrsize &&
+        !*opt_inout_srcaddrsize)
+      __xnu_unix_stream_sender(fd, opt_out_srcaddr, opt_inout_srcaddrsize,
+                               cap_name);
   }
 
   END_CANCELATION_POINT;

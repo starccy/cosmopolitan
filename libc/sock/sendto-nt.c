@@ -34,14 +34,20 @@
 #include "libc/sock/struct/sockaddr.h"
 #include "libc/sock/syscall_fd.internal.h"
 #include "libc/sysv/consts/af.h"
+#include "libc/sysv/consts/ip.h"
+#include "libc/sysv/consts/ipproto.h"
+#include "libc/sysv/consts/sol.h"
 #include "libc/sysv/consts/o.h"
 #include "libc/sysv/consts/host.internal.h"
 #include "libc/sysv/consts/msg.h"
 #include "libc/sysv/consts/sicode.h"
+#include "libc/sysv/consts/sock.h"
 #include "libc/sysv/consts/sig.h"
 #include "libc/sysv/errfuns.h"
 #include "libc/sysv/pib.h"
 #if SupportsWindows()
+
+__msabi extern typeof(__sys_getpeername_nt) *const __imp_getpeername;
 
 struct SendToArgs {
   const struct iovec *iov;
@@ -90,8 +96,22 @@ textwindows static ssize_t sys_sendto_nt_impl(int fd, const struct iovec *iov,
   if (__udg_nt(__get_pib()->fds.p + fd))
     return __udg_sendto_nt(fd, iov, iovlen, flags, opt_in_addr, in_addrsize,
                            0);
+  if (__icmp_nt(__get_pib()->fds.p + fd))
+    return __icmp_send_nt(fd, iov, iovlen, opt_in_addr, in_addrsize);
   if (!in_addrsize && __scm_stream_nt(__get_pib()->fds.p + fd))
     return sys_send_nt(fd, iov, iovlen, flags);
+  // a unix stream takes no address, as linux has it: EISCONN when it
+  // has a peer, EOPNOTSUPP when it doesn't. a SOCK_SEQPACKET socket
+  // ignores the address and sends to its peer, ENOTCONN without one
+  if (__scm_stream_nt(__get_pib()->fds.p + fd)) {
+    struct sockaddr_storage ss;
+    uint32_t len = sizeof(ss);
+    bool connected =
+        !__imp_getpeername(__get_pib()->fds.p[fd].handle, &ss, &len);
+    if (__get_pib()->fds.p[fd].type == SOCK_SEQPACKET)
+      return connected ? sys_send_nt(fd, iov, iovlen, flags) : enotconn();
+    return connected ? eisconn() : eopnotsupp();
+  }
 
   // normalize unix socket filenames
   struct sockaddr_un sun;
@@ -103,6 +123,30 @@ textwindows static ssize_t sys_sendto_nt_impl(int fd, const struct iovec *iov,
   if (in_addrsize >= 2 &&
       ((struct sockaddr *)opt_in_addr)->sa_family == AF_UNIX)
     return eafnosupport();
+
+  // what linux refuses before any bytes move, see inetsock-nt.c
+  struct Fd *f = __get_pib()->fds.p + fd;
+  ssize_t checked = __inet_send_check_nt(f, flags);
+  if (checked != 1)
+    return checked;
+  // a connected tcp socket ignores the address, and its waiting send
+  // goes a piece at a time, see send-nt.c
+  if (!control && __inet_stream_nt(f))
+    return sys_send_nt(fd, iov, iovlen, flags);
+  // a datagram to port 0 is EINVAL on linux, and the unspecified
+  // address means this host
+  struct sockaddr_storage fixed;
+  if (in_addrsize && __inet_dgram_nt(f)) {
+    if (in_addrsize >= sizeof(struct sockaddr_in) &&
+        !((const struct sockaddr_in *)opt_in_addr)->sin_port)
+      return einval();
+    opt_in_addr = __inet_fixaddr_nt(f, opt_in_addr, &in_addrsize, &fixed);
+    int mismatch;
+    if ((mismatch = __inet6_mismatch_nt(f, opt_in_addr, in_addrsize))) {
+      errno = mismatch;
+      return -1;
+    }
+  }
 
   struct sockaddr_storage ss;
   opt_in_addr = __sockaddr2nt(opt_in_addr, in_addrsize, &ss);
@@ -145,11 +189,24 @@ textwindows ssize_t __winsock_sendto_nt(int fd, const struct iovec *iov,
       }
     }
     sigset_t waitmask = __sig_block();
-    rc = __winsock_block(f->handle, hostflags, false, f->sndtimeo, waitmask,
-                         sys_sendto_nt_start,
-                         &(struct SendToArgs){iov, iovlen,  //
-                                              opt_in_addr, in_addrsize,
-                                              control, controllen});
+    int64_t handle = f->handle;
+    __winsock_inflight_enter(f);
+    // a datagram socket's SHUT_RD from another thread ends a blocked
+    // send too, see winsockblock.c; the send goes again
+    size_t total = 0;
+    for (size_t i = 0; i < iovlen; ++i)
+      total += iov[i].iov_len;
+    int over = 0;
+    do {
+      rc = __winsock_block_send(handle, hostflags, f->sndtimeo, waitmask,
+                                sys_sendto_nt_start,
+                                &(struct SendToArgs){iov, iovlen,  //
+                                                     opt_in_addr, in_addrsize,
+                                                     control, controllen},
+                                total, &over);
+    } while (rc == -1 && errno == ESHUTDOWN && !(f->shut & 2) &&
+             __inet_dgram_nt(f));
+    __winsock_inflight_leave(f, handle);
     __sig_unblock(waitmask);
   }
 
@@ -190,6 +247,9 @@ textwindows ssize_t sys_sendto_nt(int fd, const struct iovec *iov,
                              0, 0);
 }
 
+__msabi extern typeof(__sys_getsockopt_nt) *const __imp_getsockopt;
+__msabi extern typeof(__sys_setsockopt_nt) *const __imp_setsockopt;
+
 // sendmsg() with ancillary data on a datagram or raw socket
 textwindows ssize_t sys_sendmsg_nt(int fd, const struct msghdr *msg,
                                    uint32_t flags) {
@@ -199,12 +259,32 @@ textwindows ssize_t sys_sendmsg_nt(int fd, const struct msghdr *msg,
   void *control = alloca(cap);
 #pragma GCC pop_options
   CheckLargeStackAllocation(control, cap);
-  ssize_t n = __cmsg2nt(msg->msg_control, msg->msg_controllen, control, cap);
+  int ttl = -1;
+  ssize_t n =
+      __cmsg2nt(msg->msg_control, msg->msg_controllen, control, cap, &ttl);
   if (n == -1)
     return -1;
-  return sys_sendto_nt_rearm(fd, msg->msg_iov, msg->msg_iovlen, flags,
-                             msg->msg_name, msg->msg_namelen,
-                             n ? control : 0, n);
+  // winsock takes no IP_TTL control message, so one is the socket's
+  // ttl for the length of this send
+  struct Fd *f = __get_pib()->fds.p + fd;
+  int old = -1;
+  uint32_t oldlen = sizeof(old);
+  if (ttl != -1 &&
+      (__imp_getsockopt(f->handle, IPPROTO_IP, __sockopt2host(SOL_IP, IP_TTL),
+                        &old, &oldlen) == -1 ||
+       __imp_setsockopt(f->handle, IPPROTO_IP, __sockopt2host(SOL_IP, IP_TTL),
+                        &ttl, sizeof(ttl)) == -1))
+    return __winsockerr();
+  ssize_t rc = sys_sendto_nt_rearm(fd, msg->msg_iov, msg->msg_iovlen, flags,
+                                   msg->msg_name, msg->msg_namelen,
+                                   n ? control : 0, n);
+  if (ttl != -1) {
+    int e = errno;
+    __imp_setsockopt(f->handle, IPPROTO_IP, __sockopt2host(SOL_IP, IP_TTL),
+                     &old, sizeof(old));
+    errno = e;
+  }
+  return rc;
 }
 
 #endif /* __x86_64__ */

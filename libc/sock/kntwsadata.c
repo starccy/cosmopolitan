@@ -23,7 +23,14 @@
 #include "libc/nt/runtime.h"
 #include "libc/nt/winsock.h"
 #include "libc/runtime/runtime.h"
+#include "libc/intrin/atomic.h"
+#include "libc/intrin/fds.h"
 #include "libc/sock/internal.h"
+#include "libc/sysv/consts/af.h"
+#include "libc/sysv/consts/sock.h"
+#include "libc/sysv/pib.h"
+
+__msabi extern typeof(__sys_closesocket_nt) *const __imp_closesocket;
 
 #define VERSION 0x0202 /* Windows Vista+ */
 
@@ -44,6 +51,44 @@ textwindows void WinSockInit(void) {
   if ((rc = WSAStartup(VERSION, &kNtWsaData)) != 0 ||
       kNtWsaData.wVersion != VERSION) {
     _Exit(1);
+  }
+}
+
+atomic_bool __sock_exiting;
+
+/**
+ * Closes the tcp connections of a process on its way out.
+ *
+ * Windows resets a connection whose last handle goes with a process,
+ * where linux closes it: the peer reads what was sent and then the end
+ * of the stream. A handle another process also holds is only let go of.
+ * Threads still inside a call on one of the sockets stay there, see
+ * __winsock_block().
+ */
+textwindows void __sock_exit_nt(void) {
+  struct Fds *fds = &__get_pib()->fds;
+  atomic_store_explicit(&__sock_exiting, true, memory_order_release);
+  for (int fd = 0; fd < fds->n; ++fd) {
+    struct Fd *f = fds->p + fd;
+    if (f->kind == kFdSocket && f->type == SOCK_STREAM && !f->listening &&
+        (f->family == AF_INET || f->family == AF_INET6))
+      __imp_closesocket(f->handle);
+  }
+}
+
+/**
+ * Closes every socket handle of a process that stays only to wait for
+ * the image execve() started, which has handles of its own, and leaves
+ * the descriptors empty. Nothing close() does besides is done.
+ */
+textwindows void __sock_letgo_nt(void) {
+  struct Fds *fds = &__get_pib()->fds;
+  for (int fd = 0; fd < fds->n; ++fd) {
+    struct Fd *f = fds->p + fd;
+    if (f->kind == kFdSocket && !f->pty) {
+      __imp_closesocket(f->handle);
+      f->kind = kFdEmpty;
+    }
   }
 }
 
