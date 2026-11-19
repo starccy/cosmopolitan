@@ -99,6 +99,7 @@ ifeq ($(ARCH), x86_64)
 # https://devblogs.microsoft.com/oldnewthing/20190111-00/?p=100685
 DEFAULT_COPTS +=							\
 	-mno-red-zone							\
+	-fstack-clash-protection					\
 	-mno-tls-direct-seg-refs
 endif
 endif

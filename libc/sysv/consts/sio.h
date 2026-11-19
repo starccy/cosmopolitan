@@ -32,6 +32,8 @@
 #define SIOCGIFSLAVE       0x8929
 #define SIOCGIFTXQLEN      0x8942
 #define SIOCGPGRP          0x8904
+#define FIOSETOWN          0x8901
+#define FIOGETOWN          0x8903
 #define SIOCGRARP          0x8961
 #define SIOCGSTAMP         0x8906
 #define SIOCGSTAMPNS       0x8907

@@ -9,11 +9,13 @@
 # KERNEL32.DLL
 #
 #	Name							Actual							DLL		Arity
+imp	'AssignProcessToJobObject'				AssignProcessToJobObject				kernel32	2
 imp	''							CreateDirectoryW					kernel32	2
 imp	''							CreateFileA						kernel32	7
 imp	''							CreateFileMappingNumaW					kernel32	7
 imp	''							CreateFileMappingW					kernel32	6
 imp	''							CreateFileW						kernel32	7
+imp	'CreateJobObject'					CreateJobObjectW					kernel32	2
 imp	''							CreateNamedPipeW					kernel32	8
 imp	''							CreatePipe						kernel32	4
 imp	''							CreateProcessW						kernel32	10
@@ -50,6 +52,7 @@ imp	''							VirtualProtect						kernel32	4
 imp	''							VirtualProtectEx					kernel32	5
 imp	''							WaitForMultipleObjects					kernel32	4
 imp	''							WaitForSingleObject					kernel32	2
+imp	''							ReadProcessMemory					kernel32	5
 imp	''							WriteProcessMemory					kernel32	5
 imp	'AcquireSRWLockExclusive'				AcquireSRWLockExclusive					kernel32	1
 imp	'AcquireSRWLockShared'					AcquireSRWLockShared					kernel32	1
@@ -182,9 +185,11 @@ imp	'GetSystemTimeAsFileTime'				GetSystemTimeAsFileTime					kernel32	1
 imp	'GetSystemTimePreciseAsFileTime'			GetSystemTimePreciseAsFileTime				kernel32	1
 imp	'GetSystemTimes'					GetSystemTimes						kernel32	3
 imp	'GetTempPath'						GetTempPathW						kernel32	2
+imp	'GetUserDefaultLocaleName'				GetUserDefaultLocaleName				kernel32	2
 imp	'GetTempPathA'						GetTempPathA						kernel32	2
 imp	'GetThreadContext'					GetThreadContext					kernel32	2
 imp	'GetThreadDescription'					GetThreadDescription					kernel32	2
+imp	'GetThreadGroupAffinity'				GetThreadGroupAffinity					kernel32	2
 imp	'GetThreadIOPendingFlag'				GetThreadIOPendingFlag					kernel32	2
 imp	'GetThreadId'						GetThreadId						kernel32	1
 imp	'GetThreadPriority'					GetThreadPriority					kernel32	1
@@ -284,6 +289,7 @@ imp	'SetFileTime'						SetFileTime						kernel32	4
 imp	'SetFileValidData'					SetFileValidData					kernel32	2
 imp	'SetHandleCount'					SetHandleCount						kernel32	1
 imp	'SetHandleInformation'					SetHandleInformation					kernel32	3
+imp	'SetInformationJobObject'				SetInformationJobObject					kernel32	4
 imp	'SetLastError'						SetLastError						kernel32	1
 imp	'SetNamedPipeHandleState'				SetNamedPipeHandleState					kernel32	4
 imp	'SetProcessAffinityMask'				SetProcessAffinityMask					kernel32	2
@@ -812,6 +818,7 @@ imp	'NtResumeProcess'					NtResumeProcess					ntdll		1
 imp	'NtResumeThread'					NtResumeThread						ntdll		2
 imp	'NtSetContextThread'					NtSetContextThread					ntdll		2
 imp	'NtSetEvent'						NtSetEvent						ntdll		2
+imp	'NtSetEaFile'						NtSetEaFile						ntdll		4
 imp	'NtSetInformationFile'					NtSetInformationFile					ntdll		5
 imp	'NtSetInformationThread'				NtSetInformationThread					ntdll		4
 imp	'NtSetIntervalProfile'					NtSetIntervalProfile					ntdll		2
@@ -842,6 +849,7 @@ imp	'RtlDeleteCriticalSection'				RtlDeleteCriticalSection				ntdll		1
 imp	'RtlDestroyHeap'					RtlDestroyHeap						ntdll		1
 imp	'RtlDestroyProcessParameters'				RtlDestroyProcessParameters				ntdll		1
 imp	'RtlEnterCriticalSection'				RtlEnterCriticalSection					ntdll		1
+imp	'RtlDosPathNameToNtPathName_U_WithStatus'		RtlDosPathNameToNtPathName_U_WithStatus			ntdll		4
 imp	'RtlFreeHeap'						RtlFreeHeap						ntdll		3
 imp	'RtlFreeUnicodeString'					RtlFreeUnicodeString					ntdll		1
 imp	'RtlGetProcessHeaps'					RtlGetProcessHeaps					ntdll		2
@@ -850,6 +858,7 @@ imp	'RtlInitializeCriticalSection'				RtlInitializeCriticalSection				ntdll		1
 imp	'RtlLeaveCriticalSection'				RtlLeaveCriticalSection					ntdll		1
 imp	'RtlLockHeap'						RtlLockHeap						ntdll		1
 imp	'RtlNtStatusToDosError'					RtlNtStatusToDosError					ntdll		1
+imp	'RtlGetLastNtStatus'					RtlGetLastNtStatus					ntdll		0
 imp	'RtlQueryEnvironmentVariable'				RtlQueryEnvironmentVariable				ntdll		3
 imp	'RtlReAllocateHeap'					RtlReAllocateHeap					ntdll		4
 imp	'RtlSizeHeap'						RtlSizeHeap						ntdll		3
@@ -857,4 +866,5 @@ imp	'RtlTryEnterCriticalSection'				RtlTryEnterCriticalSection				ntdll		1
 imp	'RtlUnlockHeap'						RtlUnlockHeap						ntdll		1
 imp	'RtlValidateHeap'					RtlValidateHeap						ntdll		3
 imp	'RtlWalkHeap'						RtlWalkHeap						ntdll		2
+imp	'RtlWaitOnAddress'					RtlWaitOnAddress					ntdll		4
 imp	'ZwAreMappedFilesTheSame'				ZwAreMappedFilesTheSame					ntdll		2

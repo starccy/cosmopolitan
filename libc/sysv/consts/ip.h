@@ -31,4 +31,13 @@
 #define IP_PMTUDISC_INTERFACE 4
 #define IP_PMTUDISC_OMIT      5
 
+
+#ifndef IP_RECVORIGDSTADDR
+#define IP_RECVORIGDSTADDR 20
+#define IP_ORIGDSTADDR     20
+#endif
+
+
+#define IP_RECVERR 11
+
 #endif /* COSMOPOLITAN_LIBC_SYSV_CONSTS_IP_H_ */

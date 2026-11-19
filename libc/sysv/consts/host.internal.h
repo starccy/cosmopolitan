@@ -15,6 +15,7 @@ int __af2host(int) libcesque;
 int __at2host(int) libcesque;
 unsigned long __auxv2host(unsigned long) libcesque;
 ssize_t __cmsg2bsd(const void *, size_t, void *, size_t);
+_Bool __cmsg_musl_lengths(void *, size_t, _Bool);
 size_t __cmsg2linux(const void *, size_t, void *, size_t);
 int __af2linux(int) libcesque;
 int __clock2host(int) libcesque;

@@ -4,6 +4,7 @@
 #include "libc/calls/sigtimedwait.h"
 #include "libc/calls/struct/sigaction.h"
 #include "libc/calls/struct/sigaltstack.h"
+#include "libc/calls/struct/sigevent.h"
 #include "libc/calls/struct/siginfo.h"
 #include "libc/calls/ucontext.h"
 #include "libc/sysv/consts/sa.h"

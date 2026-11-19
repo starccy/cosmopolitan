@@ -1,0 +1,10 @@
+#ifndef COSMOPOLITAN_LIBC_NT_STRUCT_GROUPAFFINITY_H_
+#define COSMOPOLITAN_LIBC_NT_STRUCT_GROUPAFFINITY_H_
+
+struct NtGroupAffinity {
+  uint64_t Mask;
+  uint16_t Group;
+  uint16_t Reserved[3];
+};
+
+#endif /* COSMOPOLITAN_LIBC_NT_STRUCT_GROUPAFFINITY_H_ */

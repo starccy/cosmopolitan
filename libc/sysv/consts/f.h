@@ -17,6 +17,25 @@
 #define F_SETLK  6
 #define F_SETLKW 7
 
+// open file description locks: owned by the open file, not the process
+#define F_OFD_GETLK  36
+#define F_OFD_SETLK  37
+#define F_OFD_SETLKW 38
+
+#define F_SETOWN        8
+#define F_GETOWN        9
+#define F_SETSIG        10
+#define F_GETSIG        11
+#define F_SETOWN_EX     15
+#define F_GETOWN_EX     16
+#define F_GETOWNER_UIDS 17
+#define F_OWNER_TID     0
+#define F_OWNER_PID     1
+#define F_OWNER_PGRP    2
+#define F_SETLEASE      1024
+#define F_GETLEASE      1025
+#define F_NOTIFY        1026
+#define F_DUPFD_QUERY   1027
 #define F_SETPIPE_SZ 1031
 #define F_GETPIPE_SZ 1032
 
@@ -26,6 +45,11 @@
 
 COSMOPOLITAN_C_START_
 
+
+struct f_owner_ex {
+  int type;
+  int pid;
+};
 
 int fcntl(int fd, int cmd, ...) libcesque;
 

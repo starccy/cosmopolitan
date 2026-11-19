@@ -12,9 +12,10 @@ struct sigaction {
     sighandler_t sa_handler;
     sigaction_f sa_sigaction;
   };
+  sigset_t sa_mask;
+  uint64_t __sa_pad[15]; /* the rest of a 1024 bit signal set */
   uint32_t sa_flags;
   void (*sa_restorer)(void);
-  sigset_t sa_mask;
 };
 
 sighandler_t signal(int, sighandler_t) libcesque;

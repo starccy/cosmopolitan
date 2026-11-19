@@ -64,4 +64,8 @@ char __is_stack_overflow(siginfo_t *, void *) libcesque;
 #endif
 
 COSMOPOLITAN_C_END_
+
+#define si_int si_value.sival_int
+#define si_ptr si_value.sival_ptr
+
 #endif /* COSMOPOLITAN_LIBC_CALLS_STRUCT_SIGINFO_H_ */

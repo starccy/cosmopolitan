@@ -31,6 +31,9 @@ int LoadZipArgs(int *, char ***) libcesque;
 
 int cosmo_futex_wake(cosmo_futex_t *, int, char);
 int cosmo_futex_wait(cosmo_futex_t *, int, char, int, const struct timespec *);
+int cosmo_futex_wake_bitset(cosmo_futex_t *, int, char, uint32_t);
+int cosmo_futex_wait_bitset(cosmo_futex_t *, int, char, int,
+                            const struct timespec *, uint32_t);
 
 libcesque void *cosmo_permalloc(size_t) attributeallocsize((1))
     returnsaligned((8)) returnspointerwithnoaliases;

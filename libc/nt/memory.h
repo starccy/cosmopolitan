@@ -84,6 +84,9 @@ void *VirtualAllocEx(int64_t hProcess, void *lpAddress, uint64_t dwSize,
                      uint32_t flAllocationType, uint32_t flProtect);
 bool32 VirtualProtectEx(int64_t hProcess, void *lpAddress, uint64_t dwSize,
                         uint32_t flNewProtect, uint32_t *out_lpflOldProtect);
+bool32 ReadProcessMemory(int64_t hProcess, const void *lpBaseAddress,
+                         void *lpBuffer, uint64_t nSize,
+                         uint64_t *opt_out_lpNumberOfBytesRead);
 bool32 WriteProcessMemory(int64_t hProcess, void *lpBaseAddress,
                           const void *lpBuffer, uint64_t nSize,
                           uint64_t *opt_out_lpNumberOfBytesWritten);

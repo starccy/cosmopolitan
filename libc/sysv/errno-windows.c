@@ -98,9 +98,11 @@ __privileged int __errno_windows2linux(int e) {
     case WSAEFAULT:
     case kNtErrorNoaccess:
     case kNtErrorInvalidAddress:
+    case kNtErrorInvalidUserBuffer:
       return EFAULT;
     case kNtErrorNotDosDisk:
       return ENOTBLK;
+    case kNtErrorUserMappedFile:
     case kNtErrorBusy:
       return EBUSY;
     case kNtErrorAlreadyExists:
@@ -174,7 +176,6 @@ __privileged int __errno_windows2linux(int e) {
     case WSAEDESTADDRREQ:
       return EDESTADDRREQ;
     case WSAEMSGSIZE:
-    case kNtErrorInvalidUserBuffer:
     case kNtErrorMoreData:
       return EMSGSIZE;
     case WSAEPROTOTYPE:

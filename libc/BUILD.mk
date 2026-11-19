@@ -78,7 +78,12 @@ libc/isystem/net/if_arp.h \
 libc/isystem/netdb.h \
 libc/isystem/netinet/in.h \
 libc/isystem/netinet/in_systm.h \
+libc/isystem/netinet/icmp6.h \
+libc/isystem/netinet/if_ether.h \
+libc/isystem/netinet/igmp.h \
 libc/isystem/netinet/ip.h \
+libc/isystem/netinet/ip6.h \
+libc/isystem/netinet/ip_icmp.h \
 libc/isystem/netinet/tcp.h \
 libc/isystem/netinet/udp.h \
 libc/isystem/nl_types.h \
@@ -139,6 +144,10 @@ libc/isystem/sys/fcntl.h \
 libc/isystem/sys/file.h \
 libc/isystem/sys/ioctl.h \
 libc/isystem/sys/ipc.h \
+libc/isystem/sys/sem.h \
+libc/isystem/sys/shm.h \
+libc/isystem/sys/klog.h \
+libc/isystem/bits/types/struct_iovec.h \
 libc/isystem/sys/mman.h \
 libc/isystem/sys/mount.h \
 libc/isystem/sys/msg.h \
@@ -156,6 +165,7 @@ libc/isystem/sys/socket.h \
 libc/isystem/sys/stat.h \
 libc/isystem/sys/statfs.h \
 libc/isystem/sys/statvfs.h \
+libc/isystem/sys/personality.h \
 libc/isystem/sys/syscall.h \
 libc/isystem/sys/sysinfo.h \
 libc/isystem/sys/sysmacros.h \

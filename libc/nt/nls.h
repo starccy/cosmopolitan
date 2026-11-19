@@ -29,6 +29,7 @@ COSMOPOLITAN_C_START_
 
 uint32_t GetOEMCP();
 uint32_t GetACP();
+int GetUserDefaultLocaleName(char16_t *out_lpLocaleName, int cchLocaleName);
 bool32 GetCPInfoEx(uint32_t CodePage, uint32_t dwFlags, struct NtCpInfoEx *out_lpCPInfoEx) paramsnonnull((3));
 
 COSMOPOLITAN_C_END_

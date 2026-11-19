@@ -1,19 +1,6 @@
 #ifndef COSMOPOLITAN_LIBC_SYSV_CONSTS_SIG_H_
 #define COSMOPOLITAN_LIBC_SYSV_CONSTS_SIG_H_
 
-/*
- * - No macro is defined for SIGIO and SIGPOLL in order to persuade
- *   ./configure scripts to favor using poll() or select() instead of
- *   interrupt-based i/o.
- *
- * - No macros are defined for SIGRTMIN and SIGRTMAX because the project
- *   hasn't fleshed them out yet. The glibc/musl function pair below
- *   still answers 35 and 64, so code built against those headers links.
- *
- * - SIGSTKFLT is Linux-only, intended for the x87 coprocessor stack,
- *   and Linux doesn't actually use it for that so no macro is defined.
- */
-
 #define SIGHUP    1  /* hangup */
 #define SIGINT    2  /* interrupt */
 #define SIGQUIT   3  /* quit */
@@ -42,6 +29,9 @@
 #define SIGPROF   27 /* profiling time alarm */
 #define SIGWINCH  28 /* window size changes */
 #define SIGSYS    31 /* bad argument to system call */
+#define SIGSTKFLT 16 /* stack fault */
+#define SIGIO     29 /* i/o possible */
+#define SIGPOLL   SIGIO
 #define SIGTHR    32 /* internal to pthreads */
 #define SIGIOT    SIGABRT
 
@@ -50,8 +40,12 @@
 #define SIG_SETMASK 2
 
 #if !(__ASSEMBLER__ + __LINKER__ + 0)
+COSMOPOLITAN_C_START_
 int __libc_current_sigrtmin(void);
 int __libc_current_sigrtmax(void);
+COSMOPOLITAN_C_END_
+#define SIGRTMIN (__libc_current_sigrtmin())
+#define SIGRTMAX (__libc_current_sigrtmax())
 #endif
 
 #endif /* COSMOPOLITAN_LIBC_SYSV_CONSTS_SIG_H_ */

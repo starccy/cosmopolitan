@@ -24,6 +24,8 @@ struct sigevent {
   } _sigev_un;
 };
 
+typedef struct sigevent sigevent_t;
+
 #define sigev_notify_function   _sigev_un._thread._function
 #define sigev_notify_attributes _sigev_un._thread._attribute
 #define sigev_notify_thread_id  _sigev_un._tid

@@ -220,6 +220,9 @@ NtStatus RtlDestroyHeap(void *base);
 void *RtlAllocateHeap(int64_t heap, uint32_t flags, size_t size);
 void *RtlReAllocateHeap(int64_t heap, uint32_t flags, void *ptr, size_t size);
 NtStatus RtlFreeHeap(int64_t heap, uint32_t flags, void *ptr);
+NtStatus RtlDosPathNameToNtPathName_U_WithStatus(
+    const char16_t *DosName, struct NtUnicodeString *out_NtName,
+    char16_t **opt_out_FilePart, void *opt_out_RelativeName);
 size_t RtlSizeHeap(int64_t heap, uint32_t flags, void *ptr);
 NtStatus RtlValidateHeap(int64_t heap, uint32_t flags, void *ptr);
 NtStatus RtlLockHeap(int64_t heap);
@@ -236,6 +239,10 @@ NtStatus NtSetTimerResolution(uint32_t DesiredResolution, bool32 SetResolution,
 NtStatus NtQueryTimerResolution(uint32_t *out_MinimumResolution,
                                 uint32_t *out_MaximumResolution,
                                 uint32_t *out_CurrentResolution);
+
+NtStatus RtlWaitOnAddress(volatile void *Address, void *CompareAddress,
+                          size_t AddressSize, const int64_t *Timeout);
+NtStatus RtlGetLastNtStatus(void);
 
 #if ShouldUseMsabiAttribute()
 #include "libc/nt/thunk/ntdll.inc"
