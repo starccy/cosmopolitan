@@ -158,6 +158,38 @@ textwindows const void *__inet_fixaddr_nt(const struct Fd *f, const void *addr,
 }
 
 /**
+ * Brings what winsock keeps for a handle up to date with a connection
+ * that is established.
+ *
+ * Winsock reads a socket's state when it first sees a handle. One it
+ * first sees while a nonblocking connect is still being recorded, a
+ * dup() or an inherited handle, is taken for unconnected from then
+ * on, and getpeername() and shutdown() are refused on it. Returns
+ * whether winsock took the update.
+ */
+textwindows bool __winsock_connected_nt(int64_t handle) {
+  return !__imp_setsockopt(handle, __host_SOL_SOCKET,
+                           0x7010 /* SO_UPDATE_CONNECT_CONTEXT */, 0, 0);
+}
+
+/**
+ * Gives the other descriptors dup() made of a socket the state its
+ * connect has come to.
+ */
+textwindows void __connect_share_nt(struct Fd *f) {
+  if (!f->twinid)
+    return;
+  struct Fds *fds = &__get_pib()->fds;
+  for (int i = 0; i < fds->n; ++i) {
+    struct Fd *g = fds->p + i;
+    if (g != f && g->kind == kFdSocket && g->twinid == f->twinid) {
+      g->connecting = f->connecting;
+      g->soerror = f->soerror;
+    }
+  }
+}
+
+/**
  * Asks winsock whether a connect under way has failed.
  *
  * The socket becomes kSockFailed, with the error kept for the one
@@ -181,10 +213,12 @@ textwindows bool __connect_failed_nt(struct Fd *f) {
                      &len);
     f->soerror = err ? __winerrno(err) : ECONNREFUSED;
     f->connecting = kSockFailed;
+    __connect_share_nt(f);
     return true;
   }
   f->connecting = kSockConnected;
   f->connreport = true;
+  __connect_share_nt(f);
   __sockopt_replay(f);
   return false;
 }

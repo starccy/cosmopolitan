@@ -240,24 +240,27 @@ textwindows void __peer_listen_nt(struct Fd *f) {
   if (!__scm_stream_nt(f) || !(reg = pp_reg()) || !(key = pl_key(f)))
     return;
   uint32_t me = __imp_GetCurrentProcessId();
-  int spare = -1;
-  for (int i = 0; i < PL_SLOTS; ++i) {
-    struct PeerListener *s = reg->listener + i;
-    uint32_t st = atomic_load_explicit(&s->state, memory_order_acquire);
-    if (st == PL_LIVE && s->key == key && (s->pid == me || !pp_alive(s->pid))) {
-      // the name's earlier listener, ours or dead
-      if (!pl_take(s, PL_LIVE))
-        continue;
-      s->pid = me;
-      s->type = f->type;
-      atomic_store_explicit(&s->state, PL_LIVE, memory_order_release);
-      return;
-    }
-    if (st == PL_FREE && spare == -1)
-      spare = i;
-  }
-  if (spare != -1 && !pl_take(reg->listener + spare, PL_FREE))
+  int spare;
+  // a free slot another process takes first is looked for again
+  do {
     spare = -1;
+    for (int i = 0; i < PL_SLOTS; ++i) {
+      struct PeerListener *s = reg->listener + i;
+      uint32_t st = atomic_load_explicit(&s->state, memory_order_acquire);
+      if (st == PL_LIVE && s->key == key &&
+          (s->pid == me || !pp_alive(s->pid))) {
+        // the name's earlier listener, ours or dead
+        if (!pl_take(s, PL_LIVE))
+          continue;
+        s->pid = me;
+        s->type = f->type;
+        atomic_store_explicit(&s->state, PL_LIVE, memory_order_release);
+        return;
+      }
+      if (st == PL_FREE && spare == -1)
+        spare = i;
+    }
+  } while (spare != -1 && !pl_take(reg->listener + spare, PL_FREE));
   // none free: one whose process died without closing its listener
   for (int i = 0; spare == -1 && i < PL_SLOTS; ++i) {
     struct PeerListener *s = reg->listener + i;
@@ -274,11 +277,13 @@ textwindows void __peer_listen_nt(struct Fd *f) {
                         memory_order_release);
 }
 
-// called when a listening unix socket closes
+// called when a listening unix socket closes, by which time close() has
+// taken the entry's kind away
 textwindows void __peer_unlisten_nt(struct Fd *f) {
   struct PeerReg *reg;
   uint64_t key;
-  if (!__scm_stream_nt(f) || !(reg = pp_reg()) || !(key = pl_key(f)))
+  if ((f->type != SOCK_STREAM && f->type != SOCK_SEQPACKET) ||
+      !(reg = pp_reg()) || !(key = pl_key(f)))
     return;
   uint32_t me = __imp_GetCurrentProcessId();
   for (int i = 0; i < PP_SLOTS; ++i) {

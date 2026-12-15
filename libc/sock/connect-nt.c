@@ -380,6 +380,8 @@ textwindows int sys_connect_nt(struct Fd *f, const void *addr,
   int rc;
   BLOCK_SIGNALS;
   rc = sys_connect_nt_impl(f, addr, addrsize, _SigMask);
+  if (__inet_stream_nt(f))
+    __connect_share_nt(f);
   ALLOW_SIGNALS;
   return rc;
 }

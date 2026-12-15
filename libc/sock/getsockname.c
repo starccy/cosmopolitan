@@ -109,14 +109,24 @@ static int __getsockpeername(int fd, struct sockaddr *out_addr,
     } else if (__isfdkind(fd, kFdSocket) &&
                impl_win32 == getpeername_nt &&
                __inet_stream_nt(__get_pib()->fds.p + fd) &&
-               (__get_pib()->fds.p[fd].connecting != kSockConnected ||
+               (__connect_failed_nt(__get_pib()->fds.p + fd) ||
+                __get_pib()->fds.p[fd].connecting != kSockConnected ||
                 __tcp_was_reset_nt(__get_pib()->fds.p + fd))) {
       // winsock would say so of a socket whose connect failed too,
       // but one still has the old peer until a new socket replaces it.
       // a reset connection has no peer either
       rc = enotconn();
     } else if (__isfdkind(fd, kFdSocket)) {
-      if ((rc = impl_win32(__get_pib()->fds.p[fd].handle, &ss, &size))) {
+      rc = impl_win32(__get_pib()->fds.p[fd].handle, &ss, &size);
+      // a handle winsock has yet to learn is connected, see inetsock-nt.c
+      if (rc && impl_win32 == getpeername_nt &&
+          WSAGetLastError() == WSAENOTCONN &&
+          __get_pib()->fds.p[fd].connecting == kSockConnected &&
+          __winsock_connected_nt(__get_pib()->fds.p[fd].handle)) {
+        size = sizeof(ss);
+        rc = impl_win32(__get_pib()->fds.p[fd].handle, &ss, &size);
+      }
+      if (rc) {
         if (impl_win32 == getsockname_nt && WSAGetLastError() == WSAEINVAL) {
           // The socket has not been bound to an address with bind, or
           // ADDR_ANY is specified in bind but connection has not yet

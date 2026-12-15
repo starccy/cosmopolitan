@@ -81,7 +81,9 @@ static int close_impl(int fd) {
   int rc = 0;
   struct Fd *f = __get_pib()->fds.p + fd;
   f->zipdir = 0;
-  f->listening = false;
+  // windows reads it when it closes the socket, see closesocket-nt.c
+  if (!IsWindows())
+    f->listening = false;
   if (IsXnu() && _weaken(__epoll_forget_kq))
     _weaken(__epoll_forget_kq)(fd);
   if (f->xnuseq && _weaken(__xnu_unix_seq_closing))
@@ -272,6 +274,7 @@ static int close_impl(int fd) {
     _weaken(__fasync_close)(fd);
   if (IsWindows() && f->pipelock && _weaken(__flockpipe_close))
     _weaken(__flockpipe_close)(f);
+  f->listening = false;
   __releasefd(fd);
 
   return rc;

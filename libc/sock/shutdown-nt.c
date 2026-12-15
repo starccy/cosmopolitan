@@ -24,6 +24,7 @@
 #include "libc/sysv/pib.h"
 #include "libc/nt/thread.h"
 #include "libc/nt/thunk/msabi.h"
+#include "libc/nt/errors.h"
 #include "libc/nt/winsock.h"
 #include "libc/sock/internal.h"
 #include "libc/str/str.h"
@@ -82,19 +83,24 @@ struct ConnName {
 static textwindows bool shutdown_nt_name(int64_t h, struct ConnName *c) {
   c->nlocal = sizeof(c->local);
   c->npeer = sizeof(c->peer);
-  return !__imp_getsockname(h, c->local, &c->nlocal) &&
+  if (__imp_getsockname(h, c->local, &c->nlocal))
+    return false;
+  if (!__imp_getpeername(h, c->peer, &c->npeer))
+    return true;
+  // a handle winsock has yet to learn is connected, see inetsock-nt.c
+  c->npeer = sizeof(c->peer);
+  return WSAGetLastError() == WSAENOTCONN && __winsock_connected_nt(h) &&
          !__imp_getpeername(h, c->peer, &c->npeer);
 }
 
-// marks the other descriptors of the same tcp connection, the ones
-// whose two names match. only dup() and a socket handed over by another
-// process make such a descriptor, and both leave a note
+// marks the other descriptors of the same tcp connection. a dup() gives
+// both descriptors one twinid. a socket handed over by another process
+// has none, and is the same connection when its two names match
 static textwindows void shutdown_nt_dups(struct Fd *fd, int how) {
   if (!fd->twin && !__sock_foreign_nt)
     return;
   struct ConnName mine, theirs;
-  if (!shutdown_nt_name(fd->handle, &mine))
-    return;
+  bool named = shutdown_nt_name(fd->handle, &mine);
   // every one is marked before any is cancelled, see sys_shutdown_nt()
   int n = 0;
   int64_t hands[64];
@@ -104,10 +110,11 @@ static textwindows void shutdown_nt_dups(struct Fd *fd, int how) {
     if (g == fd || g->kind != kFdSocket || !__inet_stream_nt(g) ||
         (!g->twin && !__sock_foreign_nt))
       continue;
-    if (!shutdown_nt_name(g->handle, &theirs) ||
-        theirs.nlocal != mine.nlocal || theirs.npeer != mine.npeer ||
-        memcmp(theirs.local, mine.local, mine.nlocal) ||
-        memcmp(theirs.peer, mine.peer, mine.npeer))
+    if (!(fd->twinid && g->twinid == fd->twinid) &&
+        (!named || !shutdown_nt_name(g->handle, &theirs) ||
+         theirs.nlocal != mine.nlocal || theirs.npeer != mine.npeer ||
+         memcmp(theirs.local, mine.local, mine.nlocal) ||
+         memcmp(theirs.peer, mine.peer, mine.npeer)))
       continue;
     g->shut |= how == SHUT_RD ? 1 : how == SHUT_WR ? 2 : 3;
     if (n < ARRAYLEN(hands))
@@ -167,8 +174,14 @@ textwindows int sys_shutdown_nt(struct Fd *fd, int how) {
   if (__udg_nt(fd))
     __udg_shutdown_nt(fd, how);
   if (!notconn && !(ours && how == SHUT_RD) &&
-      __imp_shutdown(fd->handle, host) == -1)
-    return __winsockerr();
+      __imp_shutdown(fd->handle, host) == -1) {
+    // a handle winsock has yet to learn is connected, see inetsock-nt.c
+    if (WSAGetLastError() != WSAENOTCONN ||
+        fd->connecting != kSockConnected ||
+        !__winsock_connected_nt(fd->handle) ||
+        __imp_shutdown(fd->handle, host) == -1)
+      return __winsockerr();
+  }
   // cancels the socket's pending i/o, on dup()'d descriptors as well;
   // a cancelled receive starts over and reads eof, a send starts over.
   // the mark goes first: the cancelled receive looks for it. a tcp
