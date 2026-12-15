@@ -193,10 +193,12 @@ static void set_comm(struct pfs_proc *p, const char16_t *name, int len) {
 
 // Children reaped in the last moment. NT goes on listing a process,
 // threads and all, for a few milliseconds after its handle signals,
-// where linux drops it at the wait.
+// where linux drops it at the wait. `at` is the time of the wait as a
+// filetime: a process made after it is a new one with the same pid
 static struct {
   uint32_t pid;
   int64_t ms;
+  uint64_t at;
 } g_reaped[16];
 static int g_reaped_at;
 
@@ -204,15 +206,20 @@ void pfs_note_reaped(uint32_t pid) {
   pthread_mutex_lock(&g_snap_lock);
   g_reaped[g_reaped_at].pid = pid;
   g_reaped[g_reaped_at].ms = pfs_now_ms();
+  struct NtFileTime ft;
+  GetSystemTimeAsFileTime(&ft);
+  g_reaped[g_reaped_at].at = (uint64_t)ft.dwHighDateTime << 32 | ft.dwLowDateTime;
   g_reaped_at = (g_reaped_at + 1) % (int)(sizeof g_reaped / sizeof g_reaped[0]);
   pthread_mutex_unlock(&g_snap_lock);
 }
 
 // under g_snap_lock
-static bool just_reaped(uint32_t pid) {
+// `created` is the listed process's creation filetime, 0 if not known
+static bool just_reaped(uint32_t pid, uint64_t created) {
   int64_t now = pfs_now_ms();
   for (int i = 0; i < (int)(sizeof g_reaped / sizeof g_reaped[0]); i++)
-    if (g_reaped[i].pid == pid && now - g_reaped[i].ms < 2000)
+    if (g_reaped[i].pid == pid && now - g_reaped[i].ms < 2000 &&
+        created <= g_reaped[i].at)
       return true;
   return false;
 }
@@ -274,7 +281,7 @@ static bool snap_query_locked(void) {
     // handle keeps the object. linux shows only our zombie children
     bool zombie = false;
     struct pfs_proc *p = 0;
-    if (!just_reaped(pid) &&
+    if (!just_reaped(pid, (uint64_t)e->CreateTime) &&
         (e->NumberOfThreads || !pid || (zombie = is_zombie_child(pid))))
       p = next_proc();
     if (p) {
@@ -401,7 +408,7 @@ static void snap_refresh_locked(void) {
   e.dwSize = sizeof e;
   for (bool32 ok = Process32First(snap, &e); ok; ok = Process32Next(snap, &e)) {
     bool zombie = false;
-    if (just_reaped(e.th32ProcessID) ||
+    if (just_reaped(e.th32ProcessID, 0) ||
         (!e.cntThreads && e.th32ProcessID &&
          !(zombie = is_zombie_child(e.th32ProcessID))))
       continue;  // exited, see above

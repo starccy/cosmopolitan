@@ -193,13 +193,14 @@ static void cpuid(uint32_t leaf, uint32_t sub, uint32_t o[4]) {
 #ifdef __x86_64__
 // the flags line of /proc/cpuinfo, named as linux names them, from cpuid.
 // the avx and avx-512 ones are left out when the os doesn't save their
-// registers, which is what linux does too
+// registers, which is what linux does too. the order is linux's, which
+// goes by its feature words and not by cpuid leaf
 struct pfs_x86_flag {
   uint32_t leaf;
   uint8_t sub, reg, bit, os;  // reg: 0 eax 1 ebx 2 ecx 3 edx
   const char name[19];
 };
-enum { OS_NONE, OS_AVX, OS_AVX512 };
+enum { OS_NONE, OS_AVX, OS_AVX512, OS_ALWAYS, OS_TOPO };
 static const struct pfs_x86_flag pfs_x86_flags[] = {
     {1, 0, 3, 0, 0, "fpu"},
     {1, 0, 3, 1, 0, "vme"},
@@ -219,6 +220,8 @@ static const struct pfs_x86_flag pfs_x86_flags[] = {
     {1, 0, 3, 16, 0, "pat"},
     {1, 0, 3, 17, 0, "pse36"},
     {1, 0, 3, 19, 0, "clflush"},
+    {1, 0, 3, 21, 0, "dts"},
+    {1, 0, 3, 22, 0, "acpi"},
     {1, 0, 3, 23, 0, "mmx"},
     {1, 0, 3, 24, 0, "fxsr"},
     {1, 0, 3, 25, 0, "sse"},
@@ -234,6 +237,13 @@ static const struct pfs_x86_flag pfs_x86_flags[] = {
     {0x80000001, 0, 3, 26, 0, "pdpe1gb"},
     {0x80000001, 0, 3, 27, 0, "rdtscp"},
     {0x80000001, 0, 3, 29, 0, "lm"},
+    {0x80000007, 0, 3, 8, 0, "constant_tsc"},
+    {0, 0, 0, 0, OS_ALWAYS, "rep_good"},
+    {0, 0, 0, 0, OS_ALWAYS, "nopl"},
+    {0xb, 0, 1, 0, OS_TOPO, "xtopology"},
+    {0x80000007, 0, 3, 8, 0, "nonstop_tsc"},
+    {0, 0, 0, 0, OS_ALWAYS, "cpuid"},
+    {6, 0, 2, 0, 0, "aperfmperf"},
     {1, 0, 2, 0, 0, "pni"},
     {1, 0, 2, 1, 0, "pclmulqdq"},
     {1, 0, 2, 2, 0, "dtes64"},
@@ -276,6 +286,10 @@ static const struct pfs_x86_flag pfs_x86_flags[] = {
     {0x80000001, 0, 2, 16, OS_AVX, "fma4"},
     {0x80000001, 0, 2, 21, 0, "tbm"},
     {0x80000001, 0, 2, 22, 0, "topoext"},
+    {7, 0, 3, 31, 0, "ssbd"},
+    {7, 0, 3, 26, 0, "ibrs"},
+    {7, 0, 3, 26, 0, "ibpb"},
+    {7, 0, 3, 27, 0, "stibp"},
     {7, 0, 1, 0, 0, "fsgsbase"},
     {7, 0, 1, 1, 0, "tsc_adjust"},
     {7, 0, 1, 2, 0, "sgx"},
@@ -287,6 +301,9 @@ static const struct pfs_x86_flag pfs_x86_flags[] = {
     {7, 0, 1, 9, 0, "erms"},
     {7, 0, 1, 10, 0, "invpcid"},
     {7, 0, 1, 11, 0, "rtm"},
+    {7, 0, 1, 12, 0, "cqm"},
+    {7, 0, 1, 14, 0, "mpx"},
+    {7, 0, 1, 15, 0, "rdt_a"},
     {7, 0, 1, 16, OS_AVX512, "avx512f"},
     {7, 0, 1, 17, OS_AVX512, "avx512dq"},
     {7, 0, 1, 18, 0, "rdseed"},
@@ -295,15 +312,37 @@ static const struct pfs_x86_flag pfs_x86_flags[] = {
     {7, 0, 1, 21, OS_AVX512, "avx512ifma"},
     {7, 0, 1, 23, 0, "clflushopt"},
     {7, 0, 1, 24, 0, "clwb"},
+    {7, 0, 1, 25, 0, "intel_pt"},
     {7, 0, 1, 26, OS_AVX512, "avx512pf"},
     {7, 0, 1, 27, OS_AVX512, "avx512er"},
     {7, 0, 1, 28, OS_AVX512, "avx512cd"},
     {7, 0, 1, 29, 0, "sha_ni"},
     {7, 0, 1, 30, OS_AVX512, "avx512bw"},
     {7, 0, 1, 31, OS_AVX512, "avx512vl"},
+    {0xd, 1, 0, 0, 0, "xsaveopt"},
+    {0xd, 1, 0, 1, 0, "xsavec"},
+    {0xd, 1, 0, 2, 0, "xgetbv1"},
+    {0xd, 1, 0, 3, 0, "xsaves"},
+    {7, 1, 0, 4, OS_AVX, "avx_vnni"},
+    {7, 1, 0, 5, OS_AVX512, "avx512_bf16"},
+    {7, 1, 0, 6, 0, "lass"},
+    {7, 1, 0, 26, 0, "lam"},
+    {0x80000008, 0, 1, 9, 0, "wbnoinvd"},
+    {6, 0, 0, 0, 0, "dtherm"},
+    {6, 0, 0, 1, 0, "ida"},
+    {6, 0, 0, 2, 0, "arat"},
+    {6, 0, 0, 4, 0, "pln"},
+    {6, 0, 0, 6, 0, "pts"},
+    {6, 0, 0, 7, 0, "hwp"},
+    {6, 0, 0, 8, 0, "hwp_notify"},
+    {6, 0, 0, 9, 0, "hwp_act_window"},
+    {6, 0, 0, 10, 0, "hwp_epp"},
+    {6, 0, 0, 11, 0, "hwp_pkg_req"},
+    {6, 0, 0, 19, 0, "hfi"},
     {7, 0, 2, 1, OS_AVX512, "avx512vbmi"},
     {7, 0, 2, 2, 0, "umip"},
     {7, 0, 2, 3, 0, "pku"},
+    {7, 0, 2, 4, 0, "ospke"},
     {7, 0, 2, 5, 0, "waitpkg"},
     {7, 0, 2, 6, OS_AVX512, "avx512_vbmi2"},
     {7, 0, 2, 8, 0, "gfni"},
@@ -314,6 +353,7 @@ static const struct pfs_x86_flag pfs_x86_flags[] = {
     {7, 0, 2, 14, OS_AVX512, "avx512_vpopcntdq"},
     {7, 0, 2, 16, 0, "la57"},
     {7, 0, 2, 22, 0, "rdpid"},
+    {7, 0, 2, 24, 0, "bus_lock_detect"},
     {7, 0, 2, 25, 0, "cldemote"},
     {7, 0, 2, 27, 0, "movdiri"},
     {7, 0, 2, 28, 0, "movdir64b"},
@@ -324,6 +364,7 @@ static const struct pfs_x86_flag pfs_x86_flags[] = {
     {7, 0, 3, 10, 0, "md_clear"},
     {7, 0, 3, 14, 0, "serialize"},
     {7, 0, 3, 16, 0, "tsxldtrk"},
+    {7, 0, 3, 19, 0, "arch_lbr"},
     {7, 0, 3, 20, 0, "ibt"},
     {7, 0, 3, 22, 0, "amx_bf16"},
     {7, 0, 3, 23, OS_AVX512, "avx512_fp16"},
@@ -331,12 +372,6 @@ static const struct pfs_x86_flag pfs_x86_flags[] = {
     {7, 0, 3, 25, 0, "amx_int8"},
     {7, 0, 3, 28, 0, "flush_l1d"},
     {7, 0, 3, 29, 0, "arch_capabilities"},
-    {7, 1, 0, 4, OS_AVX, "avx_vnni"},
-    {7, 1, 0, 5, OS_AVX512, "avx512_bf16"},
-    {0xd, 1, 0, 0, 0, "xsaveopt"},
-    {0xd, 1, 0, 1, 0, "xsavec"},
-    {0xd, 1, 0, 2, 0, "xgetbv1"},
-    {0xd, 1, 0, 3, 0, "xsaves"},
 };
 
 static void pfs_x86_flags_line(struct pfs_buf *b) {
@@ -361,10 +396,66 @@ static void pfs_x86_flags_line(struct pfs_buf *b) {
     if ((f->os == OS_AVX && !avx) || (f->os == OS_AVX512 && !avx512))
       continue;
     cpuid(f->leaf, f->sub, r);
-    if (r[f->reg] >> f->bit & 1)
+    // what every x86-64 processor has, and a topology leaf that answers
+    if (f->os == OS_ALWAYS ||
+        (f->os == OS_TOPO ? r[1] != 0 : r[f->reg] >> f->bit & 1))
       pfs_printf(b, " %s", f->name);
   }
   pfs_printf(b, "\n");
+}
+#endif
+
+#ifdef __x86_64__
+// the size linux calls a processor's cache: its level 3 cache, or level 2
+// where there is none, in KB
+static uint32_t pfs_x86_cache_kb(uint32_t max, uint32_t maxext) {
+  uint32_t r[4], l2 = 0, l3 = 0;
+  for (int leaf = 0; leaf < 2; leaf++) {
+    // intel's cache leaf, and amd's which has the same layout
+    uint32_t id = leaf ? 0x8000001du : 4;
+    if (leaf ? maxext < id : max < id)
+      continue;
+    for (uint32_t i = 0; i < 16; i++) {
+      cpuid(id, i, r);
+      if (!(r[0] & 31))
+        break;
+      uint32_t level = r[0] >> 5 & 7;
+      uint64_t size = (uint64_t)((r[1] >> 22) + 1) * ((r[1] >> 12 & 1023) + 1) *
+                      ((r[1] & 4095) + 1) * ((uint64_t)r[2] + 1);
+      if (level == 2)
+        l2 = size >> 10;
+      else if (level == 3)
+        l3 = size >> 10;
+    }
+    if (l2 || l3)
+      return l3 ? l3 : l2;
+  }
+  if (maxext >= 0x80000006u) {
+    cpuid(0x80000006u, 0, r);
+    l2 = r[2] >> 16;
+    l3 = (r[3] >> 18) * 512;
+  }
+  return l3 ? l3 : l2;
+}
+
+// the microcode revision windows keeps for a processor, 0 when it has none
+static uint32_t pfs_x86_microcode(int cpu) {
+  char16_t key[64] = u"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\";
+  int n = 0;
+  while (key[n])
+    n++;
+  if (cpu >= 100)
+    key[n++] = u'0' + cpu / 100;
+  if (cpu >= 10)
+    key[n++] = u'0' + cpu / 10 % 10;
+  key[n++] = u'0' + cpu % 10;
+  key[n] = 0;
+  uint32_t rev[2] = {0}, len = sizeof(rev);
+  if (RegGetValue(kNtHkeyLocalMachine, key, u"Update Revision",
+                  kNtRrfRtRegBinary, 0, rev, &len))
+    return 0;
+  // eight bytes with the revision in the upper half, or four on a guest
+  return rev[1] ? rev[1] : rev[0];
 }
 #endif
 
@@ -408,6 +499,7 @@ static void gen_cpuinfo(struct pfs_buf *b) {
     pbits = r[0] & 255;
     vbits = r[0] >> 8 & 255;
   }
+  uint32_t cache = pfs_x86_cache_kb(level, maxext);
   char *bp = brand;
   while (*bp == ' ')
     bp++;
@@ -417,8 +509,11 @@ static void gen_cpuinfo(struct pfs_buf *b) {
     pfs_printf(b, "cpu family\t: %u\nmodel\t\t: %u\n", fam, model);
     pfs_printf(b, "model name\t: %s\n", bp);
     pfs_printf(b, "stepping\t: %u\n", step);
-    pfs_printf(b, "cpu MHz\t\t: %u.000\ncache size\t: 0 KB\n",
-               c < 64 ? mhz_cur[c] : 0);
+    uint32_t ucode = pfs_x86_microcode(c);
+    if (ucode)
+      pfs_printf(b, "microcode\t: 0x%x\n", ucode);
+    pfs_printf(b, "cpu MHz\t\t: %u.000\ncache size\t: %u KB\n",
+               c < 64 ? mhz_cur[c] : 0, cache);
     int phys = topo && c < topo ? pkg[c] : 0;
     int cid = topo && c < topo ? core[c] : c;
     int sib = 0, cores = 0;
@@ -441,7 +536,8 @@ static void gen_cpuinfo(struct pfs_buf *b) {
     pfs_printf(b, "fpu\t\t: yes\nfpu_exception\t: yes\n");
     pfs_printf(b, "cpuid level\t: %u\nwp\t\t: yes\n", level);
     pfs_x86_flags_line(b);
-    pfs_printf(b, "bogomips\t: 0.00\n");
+    // linux's figure is twice the tsc frequency in MHz
+    pfs_printf(b, "bogomips\t: %u.00\n", c < 64 ? mhz_max[c] * 2 : 0);
     pfs_printf(b, "clflush size\t: %u\ncache_alignment\t: %u\n",
                clflush ? clflush : 64, clflush ? clflush : 64);
     pfs_printf(b, "address sizes\t: %u bits physical, %u bits virtual\n",

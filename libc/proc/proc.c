@@ -272,6 +272,17 @@ textwindows static void __proc_unpgrp(struct Proc *pr) {
   pr->pgrppid = 0;
 }
 
+// Gives a child the handle of the process it has become. The old one
+// is signaled, and a wait4() that read it under the lock may not be
+// waiting on it yet, so it stays open until the next change or the end
+// of the child: a closed handle's number goes to the next object made.
+textwindows static void __proc_rehandle(struct Proc *pr, intptr_t handle) {
+  if (pr->hRetired)
+    CloseHandle(pr->hRetired);
+  pr->hRetired = pr->hProcess;
+  pr->hProcess = handle;
+}
+
 // multiple threads can wait on a process
 // it's important that only one calls this
 textwindows int __proc_harvest(struct Proc *pr, bool iswait4) {
@@ -282,8 +293,7 @@ textwindows int __proc_harvest(struct Proc *pr, bool iswait4) {
     if (pr->hProcess2) {
       // vfork() process called execve() and wants to replace its event
       // handle with the process handle it obtained from CreateProcess()
-      CloseHandle(pr->hProcess);
-      pr->hProcess = pr->hProcess2;
+      __proc_rehandle(pr, pr->hProcess2);
       pr->hProcess2 = 0;
       pr->isvfork = false;
       return 0;
@@ -308,8 +318,7 @@ textwindows int __proc_harvest(struct Proc *pr, bool iswait4) {
     rusage_add(&pr->ru, &ru);
   if ((dwExitCode & 0xFF000000u) == 0x23000000u) {
     // handle child execve()
-    CloseHandle(pr->hProcess);
-    pr->hProcess = dwExitCode & 0x00FFFFFF;
+    __proc_rehandle(pr, dwExitCode & 0x00FFFFFF);
     __proc_unguard(pr, false);
   } else {
     // handle child _Exit()
@@ -391,6 +400,8 @@ textwindows dontinstrument static uint32_t __proc_worker(void *arg) {
         CloseHandle(pr->hStopEvent);
         if (pr->hProcess2)
           CloseHandle(pr->hProcess2);
+        if (pr->hRetired)
+          CloseHandle(pr->hRetired);
         __proc_unguard(pr, true);
         __proc_unpgrp(pr);
       }
@@ -950,8 +961,7 @@ textwindows int64_t __proc_search(int pid) {
       uint32_t code;
       if (GetExitCodeProcess(pr->hProcess, &code) &&
           (code & 0xFF000000u) == 0x23000000u) {
-        CloseHandle(pr->hProcess);
-        pr->hProcess = code & 0x00FFFFFF;
+        __proc_rehandle(pr, code & 0x00FFFFFF);
         __proc_unguard(pr, false);
       }
       handle = pr->hProcess;

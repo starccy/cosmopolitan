@@ -18,6 +18,7 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/assert.h"
 #include "libc/calls/fifo.internal.h"
+#include "libc/intrin/maps.h"
 #include "libc/intrin/weaken.h"
 #include "libc/calls/internal.h"
 #include "libc/calls/pty.internal.h"
@@ -255,11 +256,15 @@ textwindows static intptr_t sys_open_nt_impl(int dirfd, const char *path,
     attr |= kNtFileFlagBackupSemantics;
   }
 
-  // kNtTruncateExisting always returns kNtErrorInvalidParameter :'(
-  if (disp == kNtTruncateExisting) {
+  // a file that exists is opened as it is and cut below, which keeps
+  // its attributes and extended attributes, the stored mode among them.
+  // kNtTruncateExisting and kNtCreateAlways would replace them
+  bool cut = false;
+  if (flags & O_TRUNC) {
     if (fattr != -1u) {
-      disp = kNtCreateAlways;  // file exists (wish it could be more atomic)
-    } else {
+      disp = (flags & O_CREAT) ? kNtOpenAlways : kNtOpenExisting;
+      cut = true;
+    } else if (disp == kNtTruncateExisting) {
       return __fix_enotdir(enotdir(), path16);
     }
   }
@@ -376,6 +381,37 @@ textwindows static intptr_t sys_open_nt_impl(int dirfd, const char *path,
     if (tag.FileAttributes & kNtFileAttributeReparsePoint) {
       CloseHandle(hand);
       return eloop();
+    }
+  }
+
+  // O_TRUNC of a file that was there. a handle without write access
+  // to the data (read-only, append-only) is cut through a second one
+  if (hand != -1 && cut) {
+    int64_t zero = 0;
+    int64_t h2 = -1;
+    bool ok = SetFileInformationByHandle(hand, kNtFileEndOfFileInfo, &zero,
+                                         sizeof(zero));
+    if (!ok && GetLastError() == kNtErrorAccessDenied &&
+        (h2 = ReOpenFile(hand, kNtFileWriteData,
+                         kNtFileShareRead | kNtFileShareWrite |
+                             kNtFileShareDelete,
+                         0)) != -1)
+      ok = SetFileInformationByHandle(h2, kNtFileEndOfFileInfo, &zero,
+                                      sizeof(zero));
+    // a view of ours stops the cut, see mmap.c
+    if (!ok && GetLastError() == kNtErrorUserMappedFile &&
+        _weaken(__nt_truncate_views))
+      ok = !_weaken(__nt_truncate_views)(h2 != -1 ? h2 : hand, 0);
+    else if (!ok && GetLastError() == kNtErrorSharingViolation &&
+             __nt_image_busy(path16))
+      etxtbsy();
+    else if (!ok)
+      __winerr();
+    if (h2 != -1)
+      CloseHandle(h2);
+    if (!ok) {
+      CloseHandle(hand);
+      return -1;
     }
   }
 

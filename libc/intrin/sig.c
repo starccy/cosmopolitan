@@ -1169,6 +1169,26 @@ textwindows int __sig_check(void) {
   return res;
 }
 
+// the signals a thread could take now: the ones some thread leaves
+// unblocked, or will once the wait it's in is over
+textwindows static sigset_t __sig_open(void) {
+  sigset_t open = 0;
+  _pthread_lock();
+  for (struct Dll *e = dll_first(_pthread_list); e;
+       e = dll_next(_pthread_list, e)) {
+    struct PosixThread *pt = POSIXTHREAD_CONTAINER(e);
+    if (atomic_load(&pt->pt_status) >= kPosixThreadTerminated)
+      continue;
+    if (pt->tib->tib_flags & TIB_FLAG_VFORKED)
+      continue;
+    open |= ~atomic_load(&pt->tib->tib_sigmask);
+    if (atomic_load(&pt->pt_blocker))
+      open |= ~pt->pt_blkmask;
+  }
+  _pthread_unlock();
+  return open;
+}
+
 // background thread for delivering inter-process signals asynchronously
 // this checks for undelivered process-wide signals, once per scheduling
 // quantum, which on windows should be every ~15ms or so, unless somehow
@@ -1188,13 +1208,21 @@ HAIRY static uint32_t __sig_worker(void *arg) {
   for (;;) {
     __sig_worker_lock();
 
-    // dequeue all pending signals and fire them off. if there's no
-    // thread that can handle them then __sig_generate will requeue
-    // those signals back to __get_pib()->sigpending; hence the need for xchg
+    // dequeue the pending signals some thread can take and fire them
+    // off. a signal every thread blocks stays where it is, so it's
+    // pending the whole time for sigpending(), sigtimedwait() and a
+    // signalfd. if no thread takes one after all then __sig_generate
+    // will requeue it back to __get_pib()->sigpending
+    sigset_t open = __sig_open() | 1ull << (SIGKILL - 1) |
+                    1ull << (SIGCONT - 1) | 1ull << (SIGSTOP - 1);
     __sig_lock();
-    unsigned long sigs = atomic_exchange(__get_pib()->sigpending, 0);
+    unsigned long held = atomic_load(__get_pib()->sigpending);
+    unsigned long sigs = held & open;
+    atomic_fetch_and(__get_pib()->sigpending, ~sigs);
     __sig_taken(sigs);
     __sig_unlock();
+    for (held &= ~sigs; held; held &= held - 1)
+      __sig_pended(bsfl(held) + 1);
     // a bitmap can't tell which of a stop and a continue was sent
     // first: when both are pending the continue wins and the stops are
     // dropped

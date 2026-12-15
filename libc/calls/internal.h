@@ -100,6 +100,7 @@ int __eventfd_wait_nt(int64_t, sigset_t);
 ssize_t __inotify_read(int, struct Fd *, void *, size_t);
 int __inotify_fionread(int, struct Fd *, uint32_t *);
 ssize_t __signalfd_read(int, struct Fd *, void *, size_t);
+bool __signalfd_ready(struct Fd *);
 int sys_signalfd_nt(int, const sigset_t *, int);
 void __inotify_ref(struct Fd *);
 void __inotify_close(struct Fd *);

@@ -668,8 +668,11 @@ textwindows static int sys_poll_nt_actual_impl(
                                   !(ef->evflags & __EFD_PIDFD)
                               ? fds[fi].events & POLLWRNORM_
                               : 0;
+        // a signalfd is readable while a signal is there for this thread
         if ((fds[fi].events & POLLRDNORM_) &&
-            !WaitForSingleObject(filehands[i], 0))
+            !WaitForSingleObject(filehands[i], 0) &&
+            (kind != kFdEvent || !(ef->evflags & __EFD_SIGNALFD) ||
+             !_weaken(__signalfd_ready) || _weaken(__signalfd_ready)(ef)))
           fds[fi].revents |= POLLRDNORM_;
       } else if (kind == kFdFile &&
                  (__get_pib()->fds.p[fds[fi].fd].mode & 0170000) == 0140000) {
