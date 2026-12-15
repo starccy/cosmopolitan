@@ -70,13 +70,17 @@ int mkdirat(int dirfd, const char *path, unsigned mode) {
              (rc = __zipos_notat(dirfd, path)) == -1) {
     rc = erofs();
   } else if (!IsWindows()) {
+    ++__ino_going;
     rc = sys_mkdirat(__dirfd2host(dirfd), path, mode);
     if (!rc && __inotify_watching && _weaken(__ino_path))
       _weaken(__ino_path)(dirfd, path, IN_CREATE, true);
+    --__ino_going;
   } else {
+    ++__ino_going;
     rc = sys_mkdirat_nt(dirfd, path, mode);
     if (!rc && __inotify_watching && _weaken(__ino_path))
       _weaken(__ino_path)(dirfd, path, IN_CREATE, true);
+    --__ino_going;
   }
   STRACE("mkdirat(%s, %#s, %#o) → %d% m", DescribeDirfd(dirfd), path, mode, rc);
   return rc;

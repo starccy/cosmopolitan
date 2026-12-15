@@ -251,6 +251,8 @@ int openat(int dirfd, const char *path, int flags, ...) {
     // for the inotify events on a file this process makes, see inoself.c
     bool existed = !IsXnu() || !__inotify_watching || !(flags & O_CREAT) ||
                    !fstatat(dirfd, path, &(struct stat){0}, 0);
+    if (!existed)
+      ++__ino_going;
     // linux opens a file for neither reading nor writing with O_WRONLY
     // | O_RDWR, which xnu refuses; see __opath_xnu() for the mark
     bool noacc = IsXnu() && (flags & O_ACCMODE) == O_ACCMODE;
@@ -332,6 +334,8 @@ int openat(int dirfd, const char *path, int flags, ...) {
       }
       if (rc != -1 && IsXnu() && __inotify_watching)
         __ino_open(rc, dirfd, path, flags, existed);
+      if (!existed)
+        --__ino_going;
       if (rc != -1 && IsXnu() && (flags & _O_PATH)) {
         if (!(flags & O_NONBLOCK))
           __sys_fcntl(rc, F_SETFL, 0);
@@ -348,6 +352,8 @@ int openat(int dirfd, const char *path, int flags, ...) {
       }
     } else {
       // openat failed
+      if (!existed)
+        --__ino_going;
       size_t n;
       if (IsXnu() && (flags & O_CREAT) && errno == ENOENT &&
           (n = strlen(path)) > 1 && path[n - 1] == '/' && n < PATH_MAX) {
@@ -381,6 +387,8 @@ int openat(int dirfd, const char *path, int flags, ...) {
     // for the inotify events on a file this process makes, see inoself.c
     bool existed = !__inotify_watching || !(flags & O_CREAT) ||
                    !fstatat(dirfd, path, &(struct stat){0}, 0);
+    if (!existed)
+      ++__ino_going;
     // O_CREAT of "name/" is EISDIR on linux, unless name is a file
     size_t n = strlen(path);
     struct stat st;
@@ -396,6 +404,8 @@ int openat(int dirfd, const char *path, int flags, ...) {
       __get_pib()->fds.p[rc].flags |= O_LARGEFILE;
     if (rc != -1 && __inotify_watching)
       __ino_open(rc, dirfd, path, flags, existed);
+    if (!existed)
+      --__ino_going;
   } else {
     rc = enosys();
   }

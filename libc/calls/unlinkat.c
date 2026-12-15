@@ -104,15 +104,23 @@ int unlinkat(int dirfd, const char *path, int flags) {
     path = __xnu_devshm(path, devshm, sizeof(devshm));
     struct stat was;
     bool known = _weaken(__ino_before) && _weaken(__ino_before)(dirfd, path, &was);
+    if (known)
+      ++__ino_going;
     rc = sys_unlinkat(__dirfd2host(dirfd), path, hflags);
     if (!rc && known && _weaken(__ino_gone))
       _weaken(__ino_gone)(dirfd, path, &was);
+    if (known)
+      --__ino_going;
   } else {
     struct stat was;
     bool known = _weaken(__ino_before) && _weaken(__ino_before)(dirfd, path, &was);
+    if (known)
+      ++__ino_going;
     rc = sys_unlinkat_nt(dirfd, path, flags);
     if (!rc && known && _weaken(__ino_gone))
       _weaken(__ino_gone)(dirfd, path, &was);
+    if (known)
+      --__ino_going;
   }
 
   // POSIX.1 says unlink(directory) raises EPERM but on Linux

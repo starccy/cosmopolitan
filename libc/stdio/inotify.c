@@ -286,6 +286,7 @@ struct InotifyWatch {
   bool isdir;
   bool dropped;  // IN_IGNORED is queued; reaped after the scan
   bool dirty;    // the request landed or the directory changed
+  int deferred;  // scans put off for a call of ours in progress
   uint32_t scanned;  // the round that last compared it
   int64_t listed;    // when kids was listed, in wall clock seconds
   int vfd;       // xnu: the O_EVTONLY descriptor on the kqueue, or -1
@@ -966,21 +967,28 @@ static void InotifyIoOpen(struct Inotify *, struct InotifyWatch *);
 // a watched file or directory that isn't at its path anymore is looked
 // up by its inode number. found elsewhere, it was moved, and the watch
 // follows it as it would on linux. xnu's kqueue watches do this through
-// their descriptor instead
-static bool InotifyRelocate(struct Inotify *in, struct InotifyWatch *w) {
+// their descriptor instead. returns 1 when the watch has its new path,
+// 0 when the inode is gone, and -1 when it exists but moved again before
+// its path could be looked at, which the next scan settles
+static int InotifyRelocate(struct Inotify *in, struct InotifyWatch *w) {
   char buf[PATH_MAX];
   struct stat st;
   if (!in->fs && !IsWindows())
-    return false;
-  if (!InotifyInoPath(w, w->vino, buf, sizeof(buf)) || lstat(buf, &st) ||
-      st.st_ino != w->vino)
-    return false;
+    return 0;
+  for (int tries = 0;; ++tries) {
+    if (!InotifyInoPath(w, w->vino, buf, sizeof(buf)))
+      return 0;
+    if (!lstat(buf, &st) && st.st_ino == w->vino)
+      break;
+    if (tries == 3)
+      return -1;
+  }
   char *path = strdup(buf);
   char *real = in->fs ? realpath(buf, 0) : 0;
   if (!path || (in->fs && !real)) {
     free(path);
     free(real);
-    return false;
+    return -1;
   }
   free(w->path);
   free(w->real);
@@ -993,7 +1001,7 @@ static bool InotifyRelocate(struct Inotify *in, struct InotifyWatch *w) {
     InotifyIoOpen(in, w);
   }
   InotifyEmit(in, w, IN_MOVE_SELF, 0, 0);
-  return true;
+  return 1;
 }
 
 static struct InotifyWatch *InotifyWatchByWd(struct Inotify *in, int wd);
@@ -1340,9 +1348,11 @@ static void InotifyScanDir(struct Inotify *in, struct InotifyWatch *w) {
   }
   if (InotifyList(w->path, &now, &n)) {
     if (errno == ENOENT || errno == ENOTDIR) {
-      if (InotifyRelocate(in, w)) {
-        if (!InotifyList(w->path, &now, &n))
+      int moved = InotifyRelocate(in, w);
+      if (moved) {
+        if (moved > 0 && !InotifyList(w->path, &now, &n))
           goto Listed;
+        w->dirty = true;
       } else if (!InotifyVnodePath(w)) {
         InotifyEmit(in, w, IN_DELETE_SELF, 0, 0);
         InotifyDrop(in, w);
@@ -1495,9 +1505,14 @@ static void InotifyScanFile(struct Inotify *in, struct InotifyWatch *w) {
   if ((in->fs || IsWindows()) && (rc ? errno == ENOENT || errno == ENOTDIR
                                     : st.st_ino != w->self.ino)) {
     // xnu: moved, or unlinked and maybe replaced under the same name
-    if (InotifyRelocate(in, w)) {
-      rc = lstat(w->path, &st);
-    } else {
+    int moved = InotifyRelocate(in, w);
+    if (moved > 0 && (rc = lstat(w->path, &st)))
+      moved = -1;
+    if (moved < 0) {
+      w->dirty = true;
+      return;
+    }
+    if (!moved) {
       if (!w->selfquiet)
         InotifyEmit(in, w, IN_ATTRIB, 0, 0);
       InotifyEmit(in, w, IN_DELETE_SELF, 0, 0);
@@ -1539,6 +1554,15 @@ static void InotifyScanWatch(struct Inotify *in, struct InotifyWatch *w) {
   w->scanned = in->roundno;
   if (w->dropped)
     return;
+  // a call of this process that changed a file and hasn't reported it
+  // yet (see inoself.c) would have its change told twice, so the watch
+  // waits for a later round, a limited number of times
+  if (__ino_going && w->deferred < 20) {
+    ++w->deferred;
+    w->dirty = true;
+    return;
+  }
+  w->deferred = 0;
   if (w->isdir) {
     InotifyScanDir(in, w);
   } else {
