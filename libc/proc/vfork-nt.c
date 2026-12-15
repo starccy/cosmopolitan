@@ -166,11 +166,19 @@ AllocateFdsMap:
     CloseHandle(proc->hStopEvent);
     goto RaiseEnomem3;
   }
+  // a slot for every fd's cursor, allocated before the fd lock is taken
+  size_t refc = parent->fds.n;
+  struct Cursor **refs = malloc((refc + !refc) * sizeof(*refs));
+  if (!refs) {
+    munmap(fdp, c);
+    goto RaiseEnomem4;
+  }
   __fds_lock();
   memcpy(child, parent, sizeof(struct CosmoPib));
   memcpy(child->vforkret, jb, sizeof(jmp_buf));
-  if (c != child->fds.c) {
+  if (c != child->fds.c || child->fds.n > refc) {
     __fds_unlock();
+    free(refs);
     munmap(fdp, c);
     goto AllocateFdsMap;
   }
@@ -183,29 +191,16 @@ AllocateFdsMap:
   child->proc = proc;
   child->fds.p = fdp;
   child->fds.freed_cursors = 0;
+  child->refedcursors.p = refs;
+  child->refedcursors.c = refc;
+  child->refedcursors.n = 0;
   for (int fd = 0; fd < child->fds.n; ++fd) {
     if (child->fds.p[fd].kind == kFdEmpty)
       continue;
     if (child->fds.p[fd].kind == kFdReserved)
       continue;
-    if (__cursor_ref(child->fds.p[fd].cursor)) {
-      if (child->refedcursors.n == child->refedcursors.c) {
-        size_t c2 = child->refedcursors.c + 4;
-        c2 += c2 >> 1;
-        struct Cursor **p2 =
-            realloc(child->refedcursors.p, c2 * sizeof(*child->refedcursors.p));
-        if (!p2) {
-          __fds_unlock();
-          __cursor_unref(child->fds.p[fd].cursor);
-          sys_vfork_nt_unref_cursors(child->refedcursors);
-          munmap(child->fds.p, child->fds.c);
-          goto RaiseEnomem4;
-        }
-        child->refedcursors.p = p2;
-        child->refedcursors.c = c2;
-      }
+    if (__cursor_ref(child->fds.p[fd].cursor))
       child->refedcursors.p[child->refedcursors.n++] = child->fds.p[fd].cursor;
-    }
   }
   __fds_unlock();
   proc->pid = child->pid = __generate_pid(&child->sigpending);

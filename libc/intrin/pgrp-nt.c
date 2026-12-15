@@ -333,11 +333,30 @@ textwindows static int Snapshot(struct Parent **out) {
   return n;
 }
 
+textwindows static uint64_t Born(int64_t hProcess) {
+  struct NtFileTime c, e, k, u;
+  if (!GetProcessTimes(hProcess, &c, &e, &k, &u))
+    return 0;
+  return (uint64_t)c.dwHighDateTime << 32 | c.dwLowDateTime;
+}
+
+// when the process `winpid` was made, 0 if it can't be asked
+textwindows static uint64_t BornPid(uint32_t winpid) {
+  int64_t h;
+  if (!(h = OpenProcess(kNtProcessQueryLimitedInformation, false, winpid)))
+    return 0;
+  uint64_t t = Born(h);
+  CloseHandle(h);
+  return t;
+}
+
 // the group of a host program, which is that of its nearest ancestor
-// with an entry, or 0
+// with an entry, or 0. a parent pid outlives the parent, and whoever
+// got the number next is younger than the child
 textwindows static int InheritedGroup(uint32_t winpid, struct Parent *v,
                                       int n) {
-  for (int depth = 0; depth < 32; ++depth) {
+  uint64_t born = BornPid(winpid);
+  for (int depth = 0; born && depth < 32; ++depth) {
     uint32_t ppid = 0;
     for (int i = 0; i < n; ++i)
       if (v[i].pid == winpid) {
@@ -346,11 +365,15 @@ textwindows static int InheritedGroup(uint32_t winpid, struct Parent *v,
       }
     if (!ppid || ppid == winpid)
       return 0;
+    uint64_t pborn = BornPid(ppid);
+    if (!pborn || pborn > born)
+      return 0;
     int pid, pgid;
     bool cosmo;
     if (Lookup(ppid, &pid, &pgid, &cosmo))
       return pgid;
     winpid = ppid;
+    born = pborn;
   }
   return 0;
 }
@@ -408,13 +431,6 @@ textwindows void __pgrp_post(int pgid, int sig) {
     }
     UnmapViewOfFile(sigs);
   }
-}
-
-textwindows static uint64_t Born(int64_t hProcess) {
-  struct NtFileTime c, e, k, u;
-  if (!GetProcessTimes(hProcess, &c, &e, &k, &u))
-    return 0;
-  return (uint64_t)c.dwHighDateTime << 32 | c.dwLowDateTime;
 }
 
 textwindows static struct TtyJob *GetTtyJob(bool create) {

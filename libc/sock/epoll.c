@@ -2084,6 +2084,9 @@ textwindows static int EpollScanMisc(struct EpollSet *s, struct epoll_event *out
         count = !WaitForSingleObject(ef->handle, 0);
         full = _weaken(__mq_full) && _weaken(__mq_full)(ef);
       }
+      // a signalfd is readable while a signal is there for this thread
+      if (count && (ef->evflags & __EFD_SIGNALFD) && _weaken(__signalfd_ready))
+        count = _weaken(__signalfd_ready)(ef);
       if ((m & (EPOLLIN | EPOLLRDNORM)) && count)
         ev |= EPOLLIN | EPOLLRDNORM;
       // a counter at its maximum takes no write

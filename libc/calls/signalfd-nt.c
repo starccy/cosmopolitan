@@ -63,6 +63,22 @@ textwindows void __signalfd_pended(int sig) {
   }
 }
 
+// whether a read on this thread would get a signal. an event left set
+// with nothing behind it is reset
+textwindows bool __signalfd_ready(struct Fd *f) {
+  if (signalfd_pending() & f->evsigs)
+    return true;
+  if (__atomic_load_n(&f->evcount, __ATOMIC_RELAXED)) {
+    signalfd_mark(f, false);
+    // a signal that landed between the look and the reset
+    if (signalfd_pending() & f->evsigs) {
+      signalfd_mark(f, true);
+      return true;
+    }
+  }
+  return false;
+}
+
 textwindows int sys_signalfd_nt(int fd, const sigset_t *mask, int flags) {
   sigset_t sigs = *mask & ~(1ull << (SIGKILL - 1)) & ~(1ull << (SIGSTOP - 1)) &
                   ~(1ull << (SIGTHR - 1));
@@ -158,6 +174,8 @@ textwindows ssize_t __signalfd_read(int fd, struct Fd *f, void *buf,
       }
       break;
     }
+    if (__signalfd_ready(f))
+      continue;
     if (f->flags & O_NONBLOCK) {
       rc = eagain();
       break;

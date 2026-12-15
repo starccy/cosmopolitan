@@ -1120,11 +1120,12 @@ textwindows static ssize_t CoalesceEscape(char *data, size_t size, ssize_t rc,
 
 // conhost drops the \e[200~ and \e[201~ markers a terminal wraps a paste
 // in, so when the program asked for them they're put back. A read hands
-// out what's queued, and plain text with a line break in it that was
-// queued up before one read is something typing doesn't produce. What
+// out what's queued, and plain text that goes on after a line break and
+// was queued up before one read is something typing doesn't produce. What
 // the terminal is still typing out is gathered without blocking, and
 // the leading run of plain text is returned inside the markers; a
-// control sequence ends that run, as the closing marker would
+// control sequence ends that run, as the closing marker would. A run
+// whose only line breaks are at its end is a line followed by enter
 textwindows static ssize_t WrapPaste(char *b, size_t cap, ssize_t n) {
   if (!__keystroke.bracketed || cap < (size_t)n + 12)
     return n;
@@ -1137,20 +1138,19 @@ textwindows static ssize_t WrapPaste(char *b, size_t cap, ssize_t n) {
       break;
     n += more;
   }
-  bool got_break = false, got_text = false;
+  bool got_break = false, got_more = false;
   ssize_t p = 0;
   for (; p < n; ++p) {
     unsigned char c = b[p];
     if (c == '\r' || c == '\n') {
       got_break = true;
     } else if (c == '\t' || (c >= 0x20 && c != 0x7f)) {
-      got_text = true;
+      got_more = got_break;
     } else {
       break;
     }
   }
-  // a lone enter, one line, or key repeat is typing
-  if (p < 3 || !got_break || !got_text)
+  if (p < 3 || !got_more)
     return n;
   memmove(b + 6, b, n);
   memcpy(b, "\033[200~", 6);

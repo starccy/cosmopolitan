@@ -31,6 +31,7 @@ struct Proc {
   int tid;      // the thread that created it, for __WNOTHREAD
   intptr_t hProcess;
   intptr_t hProcess2;
+  intptr_t hRetired;  // what hProcess was before, see __proc_rehandle()
   intptr_t hStopEvent;
   intptr_t hSigGuard;
   intptr_t hPgrp;
