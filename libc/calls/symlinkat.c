@@ -54,13 +54,17 @@ int symlinkat(const char *target, int newdirfd, const char *linkpath) {
   } else if (!*target || !*linkpath) {
     rc = enoent();
   } else if (!IsWindows()) {
+    ++__ino_going;
     rc = sys_symlinkat(target, __dirfd2host(newdirfd), linkpath);
     if (rc != -1 && IsXnu() && __inotify_watching && _weaken(__ino_path))
       _weaken(__ino_path)(newdirfd, linkpath, IN_CREATE, true);
+    --__ino_going;
   } else {
+    ++__ino_going;
     rc = sys_symlinkat_nt(target, newdirfd, linkpath);
     if (rc != -1 && __inotify_watching && _weaken(__ino_path))
       _weaken(__ino_path)(newdirfd, linkpath, IN_CREATE, true);
+    --__ino_going;
   }
   STRACE("symlinkat(%#s, %s, %#s) → %d% m", target, DescribeDirfd(newdirfd),
          linkpath, rc);

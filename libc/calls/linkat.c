@@ -65,14 +65,18 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
       rc = sys_linkat(AT_FDCWD, p, __dirfd2host(newdirfd), newpath, 0);
     }
   } else if (!IsWindows()) {
+    ++__ino_going;
     rc = sys_linkat(__dirfd2host(olddirfd), oldpath, __dirfd2host(newdirfd),
                     newpath, hflags);
     if (!rc && __inotify_watching && _weaken(__ino_linked))
       _weaken(__ino_linked)(olddirfd, oldpath, newdirfd, newpath);
+    --__ino_going;
   } else {
+    ++__ino_going;
     rc = sys_linkat_nt(olddirfd, oldpath, newdirfd, newpath, flags);
     if (!rc && __inotify_watching && _weaken(__ino_linked))
       _weaken(__ino_linked)(olddirfd, oldpath, newdirfd, newpath);
+    --__ino_going;
   }
   STRACE("linkat(%s, %#s, %s, %#s, %#b) → %d% m", DescribeDirfd(olddirfd),
          oldpath, DescribeDirfd(newdirfd), newpath, flags, rc);

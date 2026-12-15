@@ -36,6 +36,7 @@ int mknodat(int dirfd, const char *path, uint32_t mode, uint64_t dev) {
     rc = eilseq();
   } else if ((mode & S_IFMT) == S_IFREG) {
     // made with open(), which isn't an open to inotify
+    ++__ino_going;
     __inotify_busy = true;
     rc = openat(dirfd, path, O_WRONLY | O_CREAT | O_EXCL, mode & ~S_IFMT);
     if (rc != -1) {
@@ -45,6 +46,7 @@ int mknodat(int dirfd, const char *path, uint32_t mode, uint64_t dev) {
     __inotify_busy = false;
     if (!rc && __inotify_watching && _weaken(__ino_path))
       _weaken(__ino_path)(dirfd, path, IN_CREATE, true);
+    --__ino_going;
   } else if ((mode & S_IFMT) == S_IFDIR) {
     rc = mkdirat(dirfd, path, mode & ~S_IFMT);
   } else if (!IsWindows()) {

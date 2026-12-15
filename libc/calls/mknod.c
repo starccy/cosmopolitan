@@ -55,6 +55,7 @@ int mknod(const char *path, uint32_t mode, uint64_t dev) {
   path = __xnu_devshm(path, devshm, sizeof(devshm));
   if (!IsLinux() && ((mode & S_IFMT) == S_IFREG || !(mode & S_IFMT))) {
     // made with open(), which isn't an open to inotify
+    ++__ino_going;
     __inotify_busy = true;
     if ((rc = open(path, O_WRONLY | O_CREAT | O_EXCL, mode & ~S_IFMT)) != -1) {
       close(rc);
@@ -63,6 +64,7 @@ int mknod(const char *path, uint32_t mode, uint64_t dev) {
     __inotify_busy = false;
     if (!rc && __inotify_watching && _weaken(__ino_path))
       _weaken(__ino_path)(AT_FDCWD, path, IN_CREATE, true);
+    --__ino_going;
     return rc;
   }
   if ((mode & S_IFMT) == S_IFDIR)

@@ -30,6 +30,7 @@
 
 bool __inotify_watching;
 _Thread_local bool __inotify_busy;  // the inotify machinery's own calls
+atomic_int __ino_going;  // calls that changed a file and haven't reported it
 static atomic_uint g_desc;          // numbers the open file descriptions
 
 // a mask bit for __inotify_self(): the inode's watch alone, not the

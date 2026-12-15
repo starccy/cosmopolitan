@@ -216,6 +216,7 @@ void __sig_hold_xnu(uint32_t, uint32_t);
 struct stat;
 extern bool __inotify_watching;
 extern _Thread_local bool __inotify_busy;
+extern atomic_int __ino_going;
 void __inotify_self(const struct stat *, int64_t, int64_t, const char *, uint64_t, uint32_t);
 void __inotify_closed(uint64_t);
 uint64_t __ino_hash(const char *);
