@@ -71,10 +71,14 @@ int __zipos_resolve_slow(int *, const char **, char *, size_t,
                          struct ZiposUri *);
 extern int __zipos_bundle_state;  // 0 not loaded, 1 no mappings, 2 otherwise
 extern bool __zipos_incwd;        // the working directory is in the zip
+// room for "_COSMO_CWD=", a length, the host's directory and the virtual one
+#define ZIPOS_CWDVAR_MAX (11 + 21 + 1 + PATH_MAX + ZIPOS_PATH_MAX)
 int __zipos_chdir(const char **, char *, size_t);
 int __zipos_fchdir(int);
 int __zipos_getcwd(char *, size_t);
 int __zipos_setcwd(const char *);
+bool __zipos_exportcwd(char *, size_t);
+extern const char *__zipos_cwdvar;
 const char *__zipos_cwdjoin(const char *, char *, size_t);
 
 // resolves a path for openat() and friends; see __zipos_resolve_slow().

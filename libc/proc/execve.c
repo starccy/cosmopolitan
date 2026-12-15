@@ -46,20 +46,11 @@
 #include "libc/sysv/consts/map.h"
 #include "libc/sysv/consts/prot.h"
 
-// the environment with $_NNP=1 added, which __strip_cosmo_env() takes
-// out again in the child
 static size_t EnvCount(char *const envp[]) {
   size_t n = 0;
   while (envp[n])
     ++n;
   return n;
-}
-
-static void AddNnp(char *const envp[], char **out, size_t n) {
-  for (size_t i = 0; i < n; ++i)
-    out[i] = envp[i];
-  out[n] = "_NNP=1";
-  out[n + 1] = 0;
 }
 
 /**
@@ -202,25 +193,38 @@ int execve(const char *prog, char *const argv[], char *const envp[]) {
         }
       }
     } else if (!IsWindows()) {
-      char **nnp = 0;
-      size_t nnpsize = 0;
-      if (IsXnu() && _weaken(prctl) &&
-          _weaken(prctl)(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) > 0) {
+      // the environment with $_NNP and $_COSMO_CWD added, which
+      // __strip_cosmo_env() takes out again in the child
+      char **env2 = 0;
+      size_t env2size = 0;
+      bool nnp = IsXnu() && _weaken(prctl) &&
+                 _weaken(prctl)(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) > 0;
+      bool vcwd = _weaken(__zipos_exportcwd) && _weaken(__zipos_incwd) &&
+                  *_weaken(__zipos_incwd);
+      if (nnp || vcwd) {
         size_t n = EnvCount(envp);
-        nnpsize = (n + 2) * sizeof(char *);
-        nnp = mmap(0, nnpsize, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (nnp != MAP_FAILED) {
-          AddNnp(envp, nnp, n);
-          envp = nnp;
+        size_t ptrs = (n + 3) * sizeof(char *);
+        env2size = ptrs + (vcwd ? ZIPOS_CWDVAR_MAX : 0);
+        env2 = mmap(0, env2size, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (env2 != MAP_FAILED) {
+          for (size_t i = 0; i < n; ++i)
+            env2[i] = envp[i];
+          if (nnp)
+            env2[n++] = "_NNP=1";
+          char *cwdvar = (char *)env2 + ptrs;
+          if (vcwd && _weaken(__zipos_exportcwd)(cwdvar, ZIPOS_CWDVAR_MAX))
+            env2[n++] = cwdvar;
+          env2[n] = 0;
+          envp = env2;
         } else {
-          nnp = 0;
+          env2 = 0;
         }
       }
       rc = sys_execve(prog, argv, envp);
-      if (nnp) {
+      if (env2) {
         int e = errno;
-        munmap(nnp, nnpsize);
+        munmap(env2, env2size);
         errno = e;
       }
     } else {
