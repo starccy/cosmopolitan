@@ -22,11 +22,13 @@
 #include "libc/calls/struct/stat.h"
 #include "libc/cosmo.h"
 #include "libc/dce.h"
+#include "libc/errno.h"
 #include "libc/fmt/conv.h"
 #include "libc/intrin/atomic.h"
 #include "libc/intrin/cmpxchg.h"
 #include "libc/intrin/promises.h"
 #include "libc/intrin/strace.h"
+#include "libc/intrin/weaken.h"
 #include "libc/macros.h"
 #include "libc/mem/alg.h"
 #include "libc/runtime/runtime.h"
@@ -47,8 +49,11 @@ __static_yoink(APE_COM_NAME);
 
 static struct Zipos __zipos;
 static atomic_uint __zipos_once;
+_Atomic(struct Zipos *) __zipos_cur;
+atomic_int __zipos_readers;
 
-static void __zipos_dismiss(uint8_t *map, const uint8_t *cdir, long pg) {
+// returns how many bytes at the front were unmapped
+static size_t __zipos_dismiss(uint8_t *map, const uint8_t *cdir, long pg) {
   uint64_t i, n, c, ef, lf, mo, lo, hi;
 
   // determine the byte range of zip file content (excluding central dir)
@@ -65,8 +70,11 @@ static void __zipos_dismiss(uint8_t *map, const uint8_t *cdir, long pg) {
 
   // unmap the executable portion beneath the local files
   mo = ROUNDDOWN(lo, __gransize);
-  if (mo && !IsWindows())
+  if (mo && !IsWindows()) {
     munmap(map, mo);
+    return mo;
+  }
+  return 0;
 }
 
 static int __zipos_compare_names(const void *a, const void *b, void *c) {
@@ -97,12 +105,37 @@ static void __zipos_generate_index(struct Zipos *zipos) {
           zipos);
 }
 
+// maps the store of the executable open on `fd` and indexes it
+int __zipos_attach(struct Zipos *z, int fd) {
+  int err, msg;
+  struct stat st;
+  uint8_t *map, *cdir;
+  if (!fstat(fd, &st) &&
+      (map = mmap(0, st.st_size, PROT_READ, MAP_SHARED, fd, 0)) != MAP_FAILED) {
+    if ((cdir = GetZipEocd(map, st.st_size, &err))) {
+      long pagesz = __pagesize;
+      z->mapsize = st.st_size;
+      z->mapskip = __zipos_dismiss(map, cdir, pagesz);
+      z->map = map;
+      z->cdir = cdir;
+      z->dev = st.st_ino;
+      z->pagesz = pagesz;
+      __zipos_generate_index(z);
+      msg = kZipOk;
+    } else {
+      munmap(map, st.st_size);
+      msg = !cdir ? err : kZipErrorRaceCondition;
+    }
+  } else {
+    msg = kZipErrorMapFailed;
+  }
+  return msg;
+}
+
 static void __zipos_init(void) {
   char *endptr;
   const char *s;
-  struct stat st;
-  int x, fd, err, msg;
-  uint8_t *map, *cdir;
+  int x, fd, msg;
   const char *progpath;
   if (!(s = getenv("COSMOPOLITAN_DISABLE_ZIPOS"))) {
     // this environment variable may be a filename or file descriptor
@@ -117,25 +150,20 @@ static void __zipos_init(void) {
         if (!progpath)
           progpath = GetProgramExecutableName();
         fd = open(progpath, O_RDONLY);
+        // windows: another process that writes to /zip has the
+        // executable between two renames, see zipos-write.c
+        for (int i = 0; fd == -1 && IsWindows() && errno == ENOENT &&
+                        _weaken(__zipos_wopen) && i < 250;
+             ++i) {
+          usleep(2000);
+          fd = open(progpath, O_RDONLY);
+        }
       }
       if (fd != -1) {
-        if (!fstat(fd, &st) && (map = mmap(0, st.st_size, PROT_READ, MAP_SHARED,
-                                           fd, 0)) != MAP_FAILED) {
-          if ((cdir = GetZipEocd(map, st.st_size, &err))) {
-            long pagesz = __pagesize;
-            __zipos_dismiss(map, cdir, pagesz);
-            __zipos.map = map;
-            __zipos.cdir = cdir;
-            __zipos.dev = st.st_ino;
-            __zipos.pagesz = pagesz;
-            __zipos_generate_index(&__zipos);
-            msg = kZipOk;
-          } else {
-            munmap(map, st.st_size);
-            msg = !cdir ? err : kZipErrorRaceCondition;
-          }
-        } else {
-          msg = kZipErrorMapFailed;
+        if ((msg = __zipos_attach(&__zipos, fd)) == kZipOk) {
+          // the first store is never released
+          atomic_store_explicit(&__zipos.refs, 2, memory_order_relaxed);
+          atomic_store_explicit(&__zipos_cur, &__zipos, memory_order_release);
         }
         close(fd);
       } else {
@@ -157,7 +185,22 @@ static void __zipos_init(void) {
  */
 struct Zipos *__zipos_get(void) {
   cosmo_once(&__zipos_once, __zipos_init);
-  return __zipos.cdir ? &__zipos : 0;
+  return atomic_load_explicit(&__zipos_cur, memory_order_seq_cst);
+}
+
+/**
+ * Returns the store for a lookup that reads its index.
+ *
+ * The store stays mapped until __zipos_leave(), or for as long as a
+ * handle made from it is open.
+ */
+struct Zipos *__zipos_enter(void) {
+  atomic_fetch_add_explicit(&__zipos_readers, 1, memory_order_seq_cst);
+  return __zipos_get();
+}
+
+void __zipos_leave(void) {
+  atomic_fetch_sub_explicit(&__zipos_readers, 1, memory_order_seq_cst);
 }
 
 // whether __zipos_init() is running right now (cosmo_once's CALLING

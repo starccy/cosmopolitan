@@ -1,3 +1,6 @@
+#include "libc/intrin/weaken.h"
+#include "libc/runtime/runtime.h"
+#include "libc/runtime/zipos.internal.h"
 #include "libc/intrin/dll.h"
 #include "libc/intrin/maps.h"
 #include "libc/nt/accounting.h"
@@ -1191,6 +1194,17 @@ long pfs_pid_link(uint32_t pid, const char *name, char *buf, size_t n) {
   }
   if (strcmp(name, "exe"))
     return -1;
+
+  // a program that writes to /zip renames its image out of the way, see
+  // zipos-write.c, and the name it was started by is where it lives
+  if (pid == pfs_self_pid() && _weaken(__zipos_wopen)) {
+    const char *exe = GetProgramExecutableName();
+    size_t len = strlen(exe);
+    if (len && len <= n) {
+      memcpy(buf, exe, len);
+      return len;
+    }
+  }
 
   int64_t h = pfs_open_process(pid);
   if (!h)

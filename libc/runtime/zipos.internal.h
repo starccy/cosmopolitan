@@ -50,12 +50,22 @@ struct Zipos {
   uint64_t dev;
   size_t *index;
   size_t records;
+  size_t mapsize;
+  size_t mapskip;  // bytes at the front of the map that were unmapped
+  _ZIPOS_ATOMIC(size_t) refs;  // open handles, and one while it's current
+  struct Zipos *retired;  // the next store waiting to be released
 };
 
 int __zipos_close(int);
 void __zipos_drop(struct ZiposHandle *);
 struct ZiposHandle *__zipos_keep(struct ZiposHandle *);
-struct Zipos *__zipos_get(void) pureconst;
+struct Zipos *__zipos_get(void);
+struct Zipos *__zipos_enter(void);
+void __zipos_leave(void);
+int __zipos_attach(struct Zipos *, int);
+void __zipos_release(struct Zipos *);
+extern _ZIPOS_ATOMIC(struct Zipos *) __zipos_cur;
+extern _ZIPOS_ATOMIC(int) __zipos_readers;
 bool __zipos_initializing(void);
 size_t __zipos_normpath(char *, const char *, size_t);
 const char *__zipos_remap(const char *, char *, size_t);
@@ -102,6 +112,51 @@ ssize_t __zipos_scan(struct Zipos *, struct ZiposUri *);
 ssize_t __zipos_parseuri(const char *, struct ZiposUri *);
 uint64_t __zipos_inode(struct Zipos *, int64_t, const void *, size_t);
 int __zipos_open(struct ZiposUri *, int);
+int __zipos_open_store(struct ZiposUri *, int);
+enum {
+  kZiposPut = 1,
+  kZiposDel,
+  kZiposMkdir,
+  kZiposRmdir,
+  kZiposMove,
+  kZiposDelTree,    // the name and all below it, whether or not it's there
+  kZiposEnsureDir,  // mkdir that takes a directory that exists
+};
+
+// a change to the store, see zipos-write.c
+struct ZiposEdit {
+  int op;
+  const char *name;
+  size_t len;
+  const char *to;
+  size_t tolen;
+  const uint8_t *data;
+  size_t size;
+  unsigned mode;
+};
+
+int __zipos_commit(const struct ZiposEdit *, size_t, int);
+bool __zipos_exe(char[1024]);
+int __zipos_reload(void);
+int __zipos_opendir(struct ZiposUri *, int);
+int __zipos_merge(void);
+int __zipos_ovl_open(struct ZiposUri *, int);
+int __zipos_ovl_stat(struct ZiposUri *, struct stat *);
+int __zipos_ovl_access(struct ZiposUri *, int);
+int __zipos_ovl_wopen(struct ZiposUri *, int, int);
+int __zipos_ovl_unlink(struct ZiposUri *, bool);
+int __zipos_ovl_mkdir(struct ZiposUri *, unsigned);
+int __zipos_ovl_rename(struct ZiposUri *, struct ZiposUri *);
+int __zipos_ovl_merge(void);
+void *__zipos_ovl_opendir(const char *, size_t);
+bool __zipos_ovl_hidden(const char *, size_t, const char *);
+bool __zipos_ovl_internal(const char *, size_t, const char *);
+int __zipos_wopen(struct ZiposUri *, const char *, int, int);
+int __zipos_wclose(int, int (*)(int));
+int __zipos_wunlink(int, const char *, int);
+int __zipos_wmkdir(int, const char *, unsigned);
+int __zipos_wrename(int, const char *, int, const char *);
+extern _ZIPOS_ATOMIC(int) __zipos_wcount;
 int __zipos_postdup(int, int);
 int __zipos_access(struct ZiposUri *, int);
 int __zipos_stat(struct ZiposUri *, struct stat *);

@@ -68,7 +68,8 @@ int mkdirat(int dirfd, const char *path, unsigned mode) {
     rc = eilseq();
   } else if (_weaken(__zipos_notat) &&
              (rc = __zipos_notat(dirfd, path)) == -1) {
-    rc = erofs();
+    rc = _weaken(__zipos_wmkdir) ? _weaken(__zipos_wmkdir)(dirfd, path, mode)
+                                 : erofs();
   } else if (!IsWindows()) {
     ++__ino_going;
     rc = sys_mkdirat(__dirfd2host(dirfd), path, mode);

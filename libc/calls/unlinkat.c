@@ -89,7 +89,9 @@ int unlinkat(int dirfd, const char *path, int flags) {
     rc = einval();
   } else if (_weaken(__zipos_notat) &&
              (rc = __zipos_notat(dirfd, path)) == -1) {
-    rc = erofs();
+    rc = _weaken(__zipos_wunlink)
+             ? _weaken(__zipos_wunlink)(dirfd, path, flags)
+             : erofs();
   } else if (_weaken(__procfs_stat) && !strncmp(path, "/proc", 5) &&
              (!path[5] || path[5] == '/') &&
              (rc = _weaken(__procfs_stat)(AT_FDCWD, path, &(struct stat){0},

@@ -110,6 +110,10 @@ struct dirstream {
   bool gotzip;
   size_t zipdir, zipchild;
   struct critbit0 merged;
+  // a /zip directory's side of the overlay directory, see zipos-overlay.c
+  DIR *ovl;
+  bool ovldone;
+  struct critbit0 ovlseen;
   bool isproc;
   long index;
   long offset;
@@ -829,6 +833,42 @@ static struct dirent *readdir_dev(DIR *dir) {
   return 0;
 }
 
+// a /zip listing with the overlay directory's entries in front, and
+// without the store's names it replaced or removed
+static struct dirent *readdir_overlay(DIR *dir) {
+  struct dirent *e;
+  if (!dir->ovldone) {
+    if (!dir->ovl)
+      dir->ovl = _weaken(__zipos_ovl_opendir)(dir->zip.prefix.path,
+                                              dir->zip.prefix.len);
+    while (dir->ovl && (e = readdir(dir->ovl))) {
+      if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") ||
+          _weaken(__zipos_ovl_internal)(dir->zip.prefix.path,
+                                        dir->zip.prefix.len, e->d_name))
+        continue;
+      if (critbit0_insert(&dir->ovlseen, e->d_name) == -1)
+        return 0;
+      dir->ent = *e;
+      dir->ent.d_off = dir->index;
+      return &dir->ent;
+    }
+    dir->ovldone = true;
+    if (dir->ovl) {
+      closedir(dir->ovl);
+      dir->ovl = 0;
+    }
+  }
+  while ((e = readdir_zipos(dir))) {
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+      break;
+    if (!critbit0_contains(&dir->ovlseen, e->d_name) &&
+        !_weaken(__zipos_ovl_hidden)(dir->zip.prefix.path, dir->zip.prefix.len,
+                                     e->d_name))
+      break;
+  }
+  return e;
+}
+
 static struct dirent *readdir_impl(DIR *dir) {
   struct dirent *res;
   if (dir->isdev) {
@@ -845,7 +885,8 @@ static struct dirent *readdir_impl(DIR *dir) {
   } else if (dir->isproc) {
     res = readdir_proc(dir);
   } else if (dir->iszip) {
-    res = readdir_zipos(dir);
+    res = _weaken(__zipos_ovl_opendir) ? readdir_overlay(dir)
+                                       : readdir_zipos(dir);
   } else if (IsWindows()) {
     res = readdir_nt(dir);
   } else {
@@ -956,6 +997,9 @@ int closedir(DIR *dir) {
   int rc = 0;
   if (dir) {
     critbit0_clear(&dir->merged);
+    critbit0_clear(&dir->ovlseen);
+    if (dir->ovl)
+      closedir(dir->ovl);
     if (dir->iszip && !dir->isvirtual)
       critbit0_clear(&dir->zip.found);
     if (dir->fd != -1)
@@ -995,6 +1039,11 @@ int dirfd(DIR *dir) {
 
 static void rewinddir_impl(DIR *dir) {
   critbit0_clear(&dir->merged);
+  critbit0_clear(&dir->ovlseen);
+  if (dir->ovl)
+    closedir(dir->ovl);
+  dir->ovl = 0;
+  dir->ovldone = false;
   dir->zipchild = 0;
   dir->mergedone = false;
   dir->failed = false;

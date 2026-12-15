@@ -74,7 +74,9 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd,
   } else if (_weaken(__zipos_notat) &&
              ((rc = __zipos_notat(olddirfd, oldpath)) == -1 ||
               (rc = __zipos_notat(newdirfd, newpath)) == -1)) {
-    rc = erofs();
+    rc = _weaken(__zipos_wrename)
+             ? _weaken(__zipos_wrename)(olddirfd, oldpath, newdirfd, newpath)
+             : erofs();
   } else if (_weaken(__procfs_rename) &&
              (rc = _weaken(__procfs_rename)(olddirfd, oldpath, newdirfd,
                                             newpath)) != -2) {
