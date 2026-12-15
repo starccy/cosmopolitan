@@ -380,6 +380,8 @@ bool __inet_nt(const struct Fd *);
 bool __inet_stream_nt(const struct Fd *);
 bool __inet_dgram_nt(const struct Fd *);
 bool __connect_failed_nt(struct Fd *);
+void __connect_share_nt(struct Fd *);
+bool __winsock_connected_nt(int64_t);
 void __connect_reset_nt(struct Fd *, bool);
 int __winsock_reopen_nt(struct Fd *);
 bool __udp_pending_error_nt(struct Fd *);

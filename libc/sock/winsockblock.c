@@ -116,12 +116,19 @@ winsock_block(int64_t handle, uint32_t flags, bool nonblock,
             // and this receive, whose cancel found nothing to cancel
             CancelIoEx(handle, &overlap);
           } else {
-            struct timespec now = sys_clock_gettime_monotonic_nt();
-            struct timespec remain = timespec_subz(deadline, now);
-            int64_t millis = timespec_tomillis(remain);
-            uint32_t waitms = MIN(millis, 0xffffffffu);
+            // a wait can time out a little before the deadline, which
+            // is measured on a finer clock, so it resumes until then
+            uint32_t wi;
             intptr_t hands[] = {event, sev};
-            uint32_t wi = WSAWaitForMultipleEvents(2, hands, 0, waitms, 0);
+            for (;;) {
+              struct timespec now = sys_clock_gettime_monotonic_nt();
+              struct timespec remain = timespec_subz(deadline, now);
+              int64_t millis = timespec_tomillis(remain);
+              uint32_t waitms = MIN(millis, 0xffffffffu);
+              wi = WSAWaitForMultipleEvents(2, hands, 0, waitms, 0);
+              if (wi != kNtWaitTimeout || !millis)
+                break;
+            }
             if (wi == 1) {  // semaphore was signaled by signal enqueue
               CancelIoEx(handle, &overlap);
               if (_weaken(__sig_get))

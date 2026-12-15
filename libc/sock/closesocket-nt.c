@@ -38,6 +38,7 @@ textwindows int sys_closesocket_nt(struct Fd *f) {
     __peer_unlisten_nt(f);
   if (f->listening && f->family != AF_UNIX)
     __tcp_listening_forget_nt();
+  f->listening = false;
   if (f->family == AF_PACKET && f->pkthandle6)
     __imp_closesocket(f->pkthandle6);
   // another thread's blocked send or receive finishes first on linux,

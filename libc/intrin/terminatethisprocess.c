@@ -154,7 +154,7 @@ textwindows void TerminateThisProcess(uint32_t dwExitCode) {
     }
   }
 
-  // tcp connections are closed rather than reset
+  // tcp and unix stream connections are closed rather than reset
   if (_weaken(__sock_exit_nt))
     _weaken(__sock_exit_nt)();
 

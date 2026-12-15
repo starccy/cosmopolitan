@@ -57,7 +57,8 @@ textwindows void WinSockInit(void) {
 atomic_bool __sock_exiting;
 
 /**
- * Closes the tcp connections of a process on its way out.
+ * Closes the tcp and unix stream connections of a process on its way
+ * out.
  *
  * Windows resets a connection whose last handle goes with a process,
  * where linux closes it: the peer reads what was sent and then the end
@@ -70,8 +71,11 @@ textwindows void __sock_exit_nt(void) {
   atomic_store_explicit(&__sock_exiting, true, memory_order_release);
   for (int fd = 0; fd < fds->n; ++fd) {
     struct Fd *f = fds->p + fd;
-    if (f->kind == kFdSocket && f->type == SOCK_STREAM && !f->listening &&
-        (f->family == AF_INET || f->family == AF_INET6))
+    if (f->kind != kFdSocket || f->listening || f->pty)
+      continue;
+    if (f->family == AF_UNIX ? f->type != SOCK_DGRAM
+                             : f->type == SOCK_STREAM && (f->family == AF_INET ||
+                                                          f->family == AF_INET6))
       __imp_closesocket(f->handle);
   }
 }
