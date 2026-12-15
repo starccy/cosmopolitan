@@ -195,7 +195,14 @@ static int buddy_start(struct PosixThread *pt) {
     return ENOMEM;
   b->tib = pt->tib;
   __hostlibc.pthread_attr_init(attr);
-  __hostlibc.pthread_attr_setstacksize(attr, 65536);
+  size_t stksz = 65536;
+  if (stksz < __hostlibc.stackmin)
+    stksz = __hostlibc.stackmin;
+  if ((rc = __hostlibc.pthread_attr_setstacksize(attr, stksz))) {
+    __hostlibc.pthread_attr_destroy(attr);
+    free(b);
+    return rc;
+  }
   __hostlibc.pthread_attr_setdetachstate(attr, HOST_PTHREAD_CREATE_DETACHED);
   // published before the thread starts, so an owner that exits
   // meanwhile releases it rather than leaving it parked forever
@@ -281,7 +288,20 @@ errno_t __host_clone(int (*func)(void *), char *stk, size_t stksz, void *arg,
   a->ctid = ctid;
   __host_enter();
   __hostlibc.pthread_attr_init(attr);
-  __hostlibc.pthread_attr_setstack(attr, stk, stksz);
+  // the host only uses the top of the stack, for its thread block. a
+  // stack under its minimum is declared as exactly the minimum, ending
+  // at the same address, so the thread still runs on the caller's
+  // memory and glibc has nothing to madvise away below it at exit
+  char *hstk = stk;
+  size_t hstksz = stksz;
+  if (hstksz < __hostlibc.stackmin) {
+    hstk = stk + stksz - __hostlibc.stackmin;
+    hstksz = __hostlibc.stackmin;
+  }
+  if ((rc = __hostlibc.pthread_attr_setstack(attr, hstk, hstksz))) {
+    __hostlibc.pthread_attr_destroy(attr);
+    return rc;
+  }
   __hostlibc.pthread_attr_setdetachstate(attr, HOST_PTHREAD_CREATE_DETACHED);
   rc = __hostlibc.pthread_create(&th, attr, host_thread_main, a);
   __hostlibc.pthread_attr_destroy(attr);

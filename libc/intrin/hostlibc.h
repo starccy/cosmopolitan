@@ -40,6 +40,7 @@ struct HostLibc {
   int (*fflush)(void *);
   int (*setvbuf)(void *, char *, int, size_t);
   void **stdout_;
+  size_t stackmin;  // the host's PTHREAD_STACK_MIN
 };
 
 extern struct HostLibc __hostlibc;

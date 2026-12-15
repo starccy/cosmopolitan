@@ -114,6 +114,7 @@
 #define XNU_RTLD_FIRST    0x100
 
 #define HELPER_ABI 2
+#define HOST_SC_THREAD_STACK_MIN 75  // glibc's number
 
 #include "libc/dlopen/helper/helper.inc"
 
@@ -361,6 +362,10 @@ wontreturn dontinstrument static void foreign_helper(void **p) {
       __hostlibc.setenv = p[21];
       __hostlibc.unsetenv = p[22];
       __hostlibc.pthread_exit = __foreign.dlsym(0, "pthread_exit");
+      long (*host_sysconf)(int) = __foreign.dlsym(0, "sysconf");
+      long stackmin =
+          host_sysconf ? host_sysconf(HOST_SC_THREAD_STACK_MIN) : -1;
+      __hostlibc.stackmin = stackmin > 0 ? stackmin : 0;
       __hostlibc.setlocale = p[23];
       __hostlibc.tzset = p[24];
       __hostlibc.fflush = p[25];
