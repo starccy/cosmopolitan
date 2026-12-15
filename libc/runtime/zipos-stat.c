@@ -18,6 +18,7 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/struct/stat.h"
 #include "libc/intrin/kprintf.h"
+#include "libc/intrin/weaken.h"
 #include "libc/runtime/zipos.internal.h"
 #include "libc/sysv/errfuns.h"
 
@@ -32,13 +33,21 @@ int __zipos_stat(struct ZiposUri *name, struct stat *st) {
   struct Zipos *zipos;
   if (kisdangerous(st))
     return efault();
-  if (!(zipos = __zipos_get()))
+  int rc;
+  if (_weaken(__zipos_ovl_stat) &&
+      (rc = _weaken(__zipos_ovl_stat)(name, st)) != -2)
+    return rc;
+  if (!(zipos = __zipos_enter())) {
+    __zipos_leave();
     return enoexec();
-  if ((cf = __zipos_find(zipos, name)) == -1)
+  }
+  if ((cf = __zipos_find(zipos, name)) == -1 ||
+      __zipos_stat_impl(zipos, cf, st)) {
+    __zipos_leave();
     return -1;
-  if (__zipos_stat_impl(zipos, cf, st))
-    return -1;
+  }
   if (name->isvirtual) st->st_mode = 0040000 | 0555;
   st->st_ino = __zipos_inode(zipos, cf, name->path, name->len);
+  __zipos_leave();
   return 0;
 }

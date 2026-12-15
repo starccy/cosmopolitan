@@ -51,7 +51,11 @@ void __zipos_drop(struct ZiposHandle *h) {
   if (atomic_fetch_sub_explicit(&h->refs, 1, memory_order_release))
     return;
   atomic_thread_fence(memory_order_acquire);
+  struct Zipos *zipos = h->zipos;
   munmap((char *)h, h->mapsize);
+  if (atomic_fetch_sub_explicit(&zipos->refs, 1, memory_order_acq_rel) == 1 &&
+      _weaken(__zipos_release))
+    _weaken(__zipos_release)(zipos);
 }
 
 static struct ZiposHandle *__zipos_alloc(struct Zipos *zipos, size_t size) {
@@ -63,6 +67,7 @@ static struct ZiposHandle *__zipos_alloc(struct Zipos *zipos, size_t size) {
     h->size = size;
     h->zipos = zipos;
     h->mapsize = mapsize;
+    atomic_fetch_add_explicit(&zipos->refs, 1, memory_order_relaxed);
   } else {
     h = 0;
   }
@@ -264,26 +269,68 @@ int __zipos_open(struct ZiposUri *name, int flags) {
       (flags & O_ACCMODE) != O_RDONLY)
     return erofs();
 
+  // a file the overlay directory has in front of the store
+  if (_weaken(__zipos_ovl_open) &&
+      (rc = _weaken(__zipos_ovl_open)(name, flags)) != -2)
+    return rc;
+
+  return __zipos_open_store(name, flags);
+}
+
+/**
+ * Opens a directory of the given name whether or not the store has it.
+ */
+int __zipos_opendir(struct ZiposUri *name, int flags) {
+  int rc;
+  struct Zipos *zipos;
+  if (!(zipos = __zipos_enter())) {
+    __zipos_leave();
+    return enoexec();
+  }
+  BLOCK_SIGNALS;
+  BLOCK_CANCELATION;
+  rc = __zipos_load(zipos, ZIPOS_SYNTHETIC_DIRECTORY, flags, name);
+  ALLOW_CANCELATION;
+  ALLOW_SIGNALS;
+  __zipos_leave();
+  return rc;
+}
+
+/**
+ * Opens a member of the store itself.
+ */
+int __zipos_open_store(struct ZiposUri *name, int flags) {
+  int rc;
+
   // get the zipos global singleton
   struct Zipos *zipos;
-  if (!(zipos = __zipos_get()))
+  if (!(zipos = __zipos_enter())) {
+    __zipos_leave();
     return enoexec();
+  }
 
   // most open() calls are due to languages path searching assets. the
   // majority of these calls will return ENOENT or ENOTDIR. we need to
   // perform two extremely costly sigprocmask() calls below. thanks to
   // zipos being a read-only filesystem, we can avoid it in many cases
   ssize_t cf;
-  if ((cf = __zipos_find(zipos, name)) == -1)
-    return -1;
-  if (flags & O_EXCL)
-    return eexist();
-  if (cf != ZIPOS_SYNTHETIC_DIRECTORY) {
-    int mode = GetZipCfileMode(zipos->map + cf);
-    if ((flags & O_DIRECTORY) && !S_ISDIR(mode))
-      return enotdir();
-    if (!(mode & 0444))
-      return eacces();
+  if ((cf = __zipos_find(zipos, name)) == -1) {
+    rc = -1;
+  } else if (flags & O_EXCL) {
+    rc = eexist();
+  } else if (cf != ZIPOS_SYNTHETIC_DIRECTORY &&
+             (flags & O_DIRECTORY) &&
+             !S_ISDIR(GetZipCfileMode(zipos->map + cf))) {
+    rc = enotdir();
+  } else if (cf != ZIPOS_SYNTHETIC_DIRECTORY &&
+             !(GetZipCfileMode(zipos->map + cf) & 0444)) {
+    rc = eacces();
+  } else {
+    rc = 0;
+  }
+  if (rc) {
+    __zipos_leave();
+    return rc;
   }
 
   // now do the heavy lifting
@@ -292,5 +339,6 @@ int __zipos_open(struct ZiposUri *name, int flags) {
   rc = __zipos_load(zipos, cf, flags, name);
   ALLOW_CANCELATION;
   ALLOW_SIGNALS;
+  __zipos_leave();
   return rc;
 }

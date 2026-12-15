@@ -35,12 +35,18 @@
 int __zipos_access(struct ZiposUri *name, int amode) {
 
   struct Zipos *z;
-  if (!(z = __zipos_get())) {
+  int rc;
+  if (_weaken(__zipos_ovl_access) &&
+      (rc = _weaken(__zipos_ovl_access)(name, amode)) != -2)
+    return rc;
+  if (!(z = __zipos_enter())) {
+    __zipos_leave();
     return enoexec();
   }
 
   ssize_t cf;
   if ((cf = __zipos_find(z, name)) == -1) {
+    __zipos_leave();
     return -1;
   }
 
@@ -50,15 +56,19 @@ int __zipos_access(struct ZiposUri *name, int amode) {
   } else {
     mode = S_IFDIR | 0555;
   }
+  __zipos_leave();
   if (amode == F_OK) {
     return 0;
   }
   if (amode & ~(R_OK | W_OK | X_OK)) {
     return einval();
   }
-  // the zip store is a read-only file system
+  // the zip store is a read-only file system unless writes are linked
   if (amode & W_OK) {
-    return erofs();
+    if (!_weaken(__zipos_wopen))
+      return erofs();
+    if (cf == ZIPOS_SYNTHETIC_DIRECTORY)
+      mode |= 0200;
   }
   if (((amode & X_OK) && !(mode & 0111)) ||
       ((amode & W_OK) && !(mode & 0222)) ||

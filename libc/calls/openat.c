@@ -217,7 +217,13 @@ int openat(int dirfd, const char *path, int flags, ...) {
     rc = -1;
   } else if (zr) {
     if (!__vforked) {
-      rc = _weaken(__zipos_open)(&zipname, flags);
+      if (_weaken(__zipos_wopen) &&
+          ((flags & (O_CREAT | O_TRUNC | O_APPEND)) ||
+           (flags & O_ACCMODE) != O_RDONLY)) {
+        rc = _weaken(__zipos_wopen)(&zipname, path, flags, mode);
+      } else {
+        rc = _weaken(__zipos_open)(&zipname, flags);
+      }
     } else {
       rc = enotsup();
     }
