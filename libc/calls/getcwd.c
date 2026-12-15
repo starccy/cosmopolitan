@@ -155,7 +155,22 @@ int __getcwd(char *buf, size_t size) {
   } else if (_weaken(__zipos_getcwd) &&
              (rc = _weaken(__zipos_getcwd)(buf, size))) {
     // the working directory is inside the zip
-  } else if (IsLinux() || IsNetbsd()) {
+  } else {
+    rc = __getcwd_host(buf, size);
+  }
+  STRACE("getcwd([%#hhs], %'zu) → %d% m", rc != -1 ? buf : "n/a", size, rc);
+  return rc;
+}
+
+/**
+ * Returns the host's working directory, which stays where it was while
+ * chdir() has the program's inside a virtual tree.
+ *
+ * @return bytes copied including nul on success, or -1 w/ errno
+ */
+int __getcwd_host(char *buf, size_t size) {
+  int rc;
+  if (IsLinux() || IsNetbsd()) {
     rc = sys_getcwd(buf, size);
   } else if (IsXnu()) {
     rc = sys_getcwd_xnu(buf, size);
@@ -172,6 +187,5 @@ int __getcwd(char *buf, size_t size) {
   } else {
     rc = sys_getcwd_metal(buf, size);
   }
-  STRACE("getcwd([%#hhs], %'zu) → %d% m", rc != -1 ? buf : "n/a", size, rc);
   return rc;
 }

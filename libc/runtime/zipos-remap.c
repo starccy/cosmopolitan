@@ -12,6 +12,7 @@
 #include "libc/fmt/itoa.h"
 #include "libc/intrin/atomic.h"
 #include "libc/intrin/kprintf.h"
+#include "libc/intrin/weaken.h"
 #include "libc/limits.h"
 #include "libc/mem/alg.h"
 #include "libc/nt/files.h"
@@ -1215,6 +1216,60 @@ int __zipos_chdir(const char **pathp, char *buf, size_t cap) {
   if (SetZipCwd(spelling) == -1)
     return -1;
   return 1;
+}
+
+/**
+ * Writes the variable that takes a virtual working directory to a new
+ * program, "_COSMO_CWD=N:" followed by the host's working directory,
+ * which is N bytes long, and the virtual one.
+ *
+ * @return false when the working directory is the host's
+ */
+bool __zipos_exportcwd(char *buf, size_t cap) {
+  if (!__zipos_incwd)
+    return false;
+  char host[PATH_MAX];
+  if (__getcwd_host(host, sizeof(host)) <= 0)
+    return false;
+  size_t n = strlen(host), v = strlen(g_zipcwd);
+  if (11 + 21 + 1 + n + v + 1 > cap)
+    return false;
+  char *p = stpcpy(buf, "_COSMO_CWD=");
+  p = FormatUint64(p, n);
+  *p++ = ':';
+  memcpy(p, host, n);
+  memcpy(p + n, g_zipcwd, v + 1);
+  return true;
+}
+
+/*
+ * Enters the virtual working directory a parent passed in $_COSMO_CWD.
+ *
+ * The variable only counts while the host's working directory is still
+ * the one it names, so one that came through a program which changed
+ * directory is left alone. A directory this program doesn't have as a
+ * virtual one is left alone too.
+ *
+ */
+__attribute__((__constructor__)) static textstartup void ImportCwd(void) {
+  const char *s = __zipos_cwdvar;
+  size_t n = 0;
+  if (!s || *s < '0' || *s > '9')
+    return;
+  while (*s >= '0' && *s <= '9' && n < PATH_MAX)
+    n = n * 10 + (*s++ - '0');
+  if (*s++ != ':' || strlen(s) <= n || s[n] != '/')
+    return;
+  int e = errno;
+  char host[PATH_MAX];
+  if (__getcwd_host(host, sizeof(host)) > 0 && strlen(host) == n &&
+      !memcmp(host, s, n)) {
+    char buf[ZIPOS_PATH_MAX + 8];
+    const char *path = s + n;
+    if (!__zipos_chdir(&path, buf, sizeof(buf)) && _weaken(__procfs_chdir))
+      _weaken(__procfs_chdir)(s + n);
+  }
+  errno = e;
 }
 
 /**

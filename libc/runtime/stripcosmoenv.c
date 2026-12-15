@@ -2,6 +2,7 @@
 #include "libc/runtime/runtime.h"
 #include "libc/str/str.h"
 #include "libc/intrin/weaken.h"
+#include "libc/runtime/zipos.internal.h"
 #include "libc/calls/internal.h"
 #include "libc/proc/execve.internal.h"
 
@@ -34,6 +35,10 @@ static textstartup void PutExecfn(const char *execfn) {
     }
 }
 
+// the value of $_COSMO_CWD, which __zipos_importcwd() reads once the
+// runtime is up
+const char *__zipos_cwdvar;
+
 __attribute__((__constructor__(20))) textstartup void __strip_cosmo_env(void) {
   if ((IsXnu() || IsLinux()) && environ) {
     // the no_new_privs bit a cosmo parent's execve() passed, see prctl.c
@@ -42,6 +47,11 @@ __attribute__((__constructor__(20))) textstartup void __strip_cosmo_env(void) {
       if (!strncmp(*r, "_NNP=", 5)) {
         if (_weaken(__nnp_inherited))
           *_weaken(__nnp_inherited) = true;
+        continue;
+      }
+      // the virtual working directory a cosmo parent was in
+      if (!strncmp(*r, "_COSMO_CWD=", 11)) {
+        __zipos_cwdvar = *r + 11;
         continue;
       }
       // the parent's execve() path, read by cosmo2.c on xnu
@@ -63,6 +73,8 @@ __attribute__((__constructor__(20))) textstartup void __strip_cosmo_env(void) {
       added = *r + 14;
     if (!strncmp(*r, "__COSMO_NOEQ=", 13))
       noeq = *r + 13;
+    if (!strncmp(*r, "_COSMO_CWD=", 11))
+      __zipos_cwdvar = *r + 11;
   }
   char **r = environ, **w = environ;
   for (; *r; ++r) {

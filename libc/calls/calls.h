@@ -245,6 +245,7 @@ int memfd_create(const char *, unsigned) libcesque;
 char *commandv(const char *, char *, size_t) libcesque __read_only(1) __write_only(2, 3);
 int __clone(void *, void *, size_t, int, void *, void *, void *, void *);
 int __getcwd(char *, size_t) libcesque;
+int __getcwd_host(char *, size_t) libcesque;
 int makedirs(const char *, unsigned) libcesque __read_only(1);
 int pivot_root(const char *, const char *) libcesque __read_only(1) __read_only(2);
 int pledge(const char *, const char *) libcesque __read_only(1) __read_only(2);
