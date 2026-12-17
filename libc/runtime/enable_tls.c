@@ -180,6 +180,9 @@ textstartup void __enable_tls(void) {
   if (I(_tdata_size))
     memcpy(tls, _tdata_start, I(_tdata_size));
 
+  // the word below the tib is where the getters find it, see tlsasm.S
+  ((struct CosmoTib **)tib)[-1] = tib;
+
 #elif defined(__aarch64__)
 
   // .tdata sits past the two dtv words rounded up to the alignment of
@@ -223,7 +226,10 @@ textstartup void __enable_tls(void) {
   // @see musl/src/env/__init_tls.c
   // @see https://chao-tic.github.io/blog/2018/12/25/tls
   dtv[0] = 1;
-  dtv[1] = (uintptr_t)tib;  // the thread register points at dtv, see tlsasm.S
+  dtv[1] = 0;
+  // the thread register points at dtv, and the getters find the tib 16
+  // bytes past it, see tlsasm.S
+  dtv[2] = (uintptr_t)tib;
 
 #else
 #error "unsupported architecture"

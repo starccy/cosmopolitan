@@ -1,5 +1,6 @@
 #include "libc/dce.h"
 #include "libc/macros.h"
+#include "libc/thread/tls.h"
 
 //	fast path of llvm's emulated tls, see libc/mem/emutls.c
 //
@@ -23,7 +24,7 @@ __emutls_get_address:
 	mov	__hostos(%rip),%ecx
 	test	$_HOSTWINDOWS|_HOSTXNU,%ecx
 	jnz	3f
-	mov	%fs:0x38,%rcx		// CosmoTib::tib_self2
+	mov	%fs:TLS_SLOT,%rcx	// the tib, see libc/sysv/tlsasm.S
 1:	test	%rcx,%rcx
 	jz	9f
 	mov	0x1d0(%rcx),%rcx	// CosmoTib::tib_emutls
@@ -56,7 +57,7 @@ __emutls_get_address:
 	ldr	w2,[x2,#:lo12:__hostos]
 	tbnz	w2,#3,3f		// _HOSTXNU
 	mrs	x2,tpidr_el0
-	ldr	x2,[x2,#8]		// the tib, see libc/sysv/tlsasm.S
+	ldr	x2,[x2,#TLS_SLOT]	// the tib, see libc/sysv/tlsasm.S
 1:	cbz	x2,9f
 	ldr	x2,[x2,#0x1d0]		// CosmoTib::tib_emutls
 	cbz	x2,9f

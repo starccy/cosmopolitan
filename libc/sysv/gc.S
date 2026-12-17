@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/macros.h"
+#include "libc/thread/tls.h"
 #include "libc/dce.h"
 
 	nop
@@ -40,7 +41,7 @@ __gc:	beg
 #if SupportsXnu() || SupportsWindows()
 	call	__get_tls_rcx
 #else
-	mov	%fs:0x38,%rcx
+	mov	%fs:TLS_SLOT,%rcx
 #endif
 	mov	0x48(%rcx),%rcx			// tls::garbages
 	decl	(%rcx)				// --g->i

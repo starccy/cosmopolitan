@@ -90,6 +90,9 @@ static char *_mktls_below(char *mem, struct CosmoTib **out_tib,
   if (I(_tbss_size))
     bzero(tls + I(_tbss_offset), I(_tbss_size));
 
+  // the word below the tib is where the getters find it
+  ((struct CosmoTib **)tib)[-1] = tib;
+
   // set up thread information block
   return _mktls_finish(out_tib, mem, tib, old);
 }
@@ -136,8 +139,11 @@ static char *_mktls_above(char *mem, struct CosmoTib **out_tib,
   if (I(_tbss_size))
     bzero(tbss, I(_tbss_size));
 
+  // the thread register points at dtv, and the getters find the tib
+  // 16 bytes past it, see tlsasm.S
   dtv[0] = 1;
-  dtv[1] = (uintptr_t)tib;  // the thread register points at dtv, see tlsasm.S
+  dtv[1] = 0;
+  dtv[2] = (uintptr_t)tib;
 
   return _mktls_finish(out_tib, mem, tib, old);
 }

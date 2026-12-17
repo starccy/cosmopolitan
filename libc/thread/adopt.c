@@ -36,8 +36,8 @@
 
 // A thread cosmo didn't create gets a tib the first time it runs code
 // that needs one. The getters in libc/sysv/tlsasm.S call __tls_adopt()
-// when the thread's tib slot is empty: %fs:0x38 in a host thread block
-// on Linux, our tls slot in the TEB on Windows.
+// when the thread's tib slot is empty: the dlopen helper's thread-local
+// variable on Linux, our tls slot in the TEB on Windows.
 //
 // One mapping holds the PosixThread, the tls image and the tib. Nothing
 // here may touch tls before the slot is written, so the mapping comes
@@ -257,9 +257,10 @@ dontinstrument static struct CosmoTib *adopt_linux(void) {
   tib = adopt_setup(mem, linux_syscall(NR_gettid, 0, 0, 0, 0, 0, 0));
   pt = (struct PosixThread *)mem;
 #ifdef __x86_64__
-  asm volatile("mov\t%0,%%fs:0x38" : /* no outputs */ : "r"(tib) : "memory");
+  asm volatile("mov\t%0,%%fs:-8" : /* no outputs */ : "r"(tib) : "memory");
+  _Static_assert(TLS_SLOT == -8, "the tib slot moved");
 #else
-  ((struct CosmoTib **)__get_tls_raw())[1] = tib;
+  *(struct CosmoTib **)((char *)__get_tls_raw() + TLS_SLOT) = tib;
 #endif
 
   // malloc's small allocations go through rseq on linux whenever the

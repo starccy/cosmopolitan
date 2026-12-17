@@ -49,9 +49,9 @@ aarch64-linux-gnu-gcc $CFLAGS -include "$TMP/pin-aarch64.h" $LDFLAGS \
     -o "$TMP/glibc-aarch64" helper.c start-aarch64.S \
     -l:libdl.so.2 -l:libpthread.so.0
 
-musl-gcc -Os -fPIC -fno-stack-protector -fno-asynchronous-unwind-tables \
-    -pie -Wl,-z,execstack -Wl,--build-id=none -s \
-    -o "$TMP/musl-x86_64" helper.c
+# musl has no macro of its own to test for
+musl-gcc $CFLAGS -DHELPER_MUSL -pie -rdynamic -Wl,-z,execstack \
+    -Wl,--build-id=none -s -o "$TMP/musl-x86_64" helper.c
 
 # the source minus comments and leading whitespace, preprocessor
 # directives included

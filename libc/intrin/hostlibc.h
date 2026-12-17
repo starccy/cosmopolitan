@@ -5,13 +5,17 @@ COSMOPOLITAN_C_START_
 #define HOSTLIBC_NONE  0
 #define HOSTLIBC_GLIBC 1
 #define HOSTLIBC_OTHER 2
+#define HOSTLIBC_MUSL  3
+
+// the helper handed back the whole table below
+#define HOSTLIBC_FULL(k) ((k) == HOSTLIBC_GLIBC || (k) == HOSTLIBC_MUSL)
 
 // host libc functions handed back by the cosmo_dlopen helper on linux
 // and the bsds. everything in here must be called on a thread whose tls
 // register points at a host thread block, see __host_enter()
 struct HostLibc {
   int kind;
-  bool dual;    // host threads carry our tib at tcb+0x38
+  bool dual;    // host threads carry our tib, see libc/sysv/tlsasm.S
   bool loaded;  // cosmo_dlopen() loaded something, on any host
   bool envsync;  // the host environment follows ours, see hostenv.c
   unsigned key;
@@ -56,6 +60,8 @@ void __host_std_opened(int) libcesque;
 void __host_env_pull(void) libcesque;
 void *__host_env_sym(void *) libcesque;
 void __host_setlocale(int, const char *) libcesque;
+struct PosixThread;
+errno_t __host_buddy(struct PosixThread *) libcesque;
 errno_t __host_clone(int (*)(void *), char *, size_t, void *, void *,
                      _Atomic(int) *, _Atomic(int) *) libcesque;
 void __fork_prepare_host(void) libcesque;

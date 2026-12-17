@@ -24,15 +24,16 @@
 
 // Threads that are both a host libc thread and a cosmo thread.
 //
-// Once cosmo_dlopen() has the host glibc up, a thread runs with its tls
-// register pointing at a glibc thread control block, and our tib lives
-// in that block's unused slot at 0x38, which is where the getters in
-// libc/sysv/tlsasm.S look. glibc and cosmo code can then call into each
-// other on that thread freely.
+// Once cosmo_dlopen() has the host glibc or musl up, a thread runs with
+// its tls register pointing at a host thread control block, and our tib lives
+// in the dlopen helper's thread-local variable next to it, which is
+// where the getters in libc/sysv/tlsasm.S look. glibc and cosmo code can
+// then call into each other on that thread freely.
 //
 // - The thread that loaded glibc keeps the block ld.so gave it.
 // - Threads cosmo starts after that are started by glibc's
-//   pthread_create(), on the stack cosmo allocated.
+//   pthread_create(), on the stack cosmo allocated. On a musl host
+//   they're ours and borrow a block like the next kind.
 // - Threads that already existed borrow the block of a host thread that
 //   does nothing but wait until the borrower exits. They switch over the
 //   first time they call into the host, see __host_enter().
@@ -82,9 +83,6 @@ dontinstrument static long host_syscall(long nr, long a, long b, long c,
 #define NR_arch_prctl      158
 #define NR_set_tid_address 218
 
-// our tib pointer lives at %fs:0x38 of a host thread block
-#define SLOT 7
-
 dontinstrument static void *host_tcb(void) {
   void *tcb;
   asm volatile("mov\t%%fs:0,%0" : "=r"(tcb));
@@ -115,10 +113,6 @@ dontinstrument static long host_syscall(long nr, long a, long b, long c,
 #define NR_gettid          178
 #define NR_set_tid_address 96
 
-// our tib pointer lives in the second word of a host thread block,
-// which glibc's aarch64 tcbhead_t leaves unused
-#define SLOT 1
-
 dontinstrument static void *host_tcb(void) {
   return __get_tls_raw();
 }
@@ -129,8 +123,11 @@ dontinstrument static void host_set_tp(void *p) {
 
 #endif
 
-// the thread register of a cosmo thread points at its tib, at the
-// place a host thread block keeps our tib pointer
+// where our tib pointer lives, counted in words from the thread
+// register
+#define SLOT (TLS_SLOT / 8)
+
+// what the thread register of a cosmo thread holds
 dontinstrument static void *cosmo_tp(struct CosmoTib *tib) {
 #ifdef __x86_64__
   return tib;
@@ -252,6 +249,25 @@ dontinstrument void __host_leave(struct PosixThread *pt) {
     host_set_tp(cosmo_tp(pt->tib));
   atomic_store_explicit(&b->state, BUDDY_RELEASED, memory_order_release);
   host_futex_wake(&b->state);
+}
+
+/**
+ * Gives a cosmo thread that is about to be started a host thread block
+ * to borrow.
+ *
+ * This is what pthread_create() does on a musl host. musl has the
+ * kernel release its thread list lock through the word a thread clears
+ * as it exits, which is the word our own join waits on, so a thread
+ * can't be started by musl and joined by us.
+ */
+errno_t __host_buddy(struct PosixThread *pt) {
+  errno_t rc = 0;
+  _pthread_lock();
+  __host_enter();
+  if (!pt->pt_buddy)
+    rc = buddy_start(pt);
+  _pthread_unlock();
+  return rc;
 }
 
 // called on a thread cosmo asked glibc to start
@@ -469,6 +485,10 @@ void __host_enter(void) {
 }
 
 void __host_leave(struct PosixThread *pt) {
+}
+
+errno_t __host_buddy(struct PosixThread *pt) {
+  return ENOSYS;
 }
 
 errno_t __host_clone(int (*func)(void *), char *stk, size_t stksz, void *arg,

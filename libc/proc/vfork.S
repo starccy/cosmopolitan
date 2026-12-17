@@ -75,7 +75,7 @@ vfork:
 	pop	%rbp
 #endif
 	call	__get_tls_r9		// get thread information block
-	mov	0x34(%r9),%r8d		// avoid question of @vforksafe errno
+	mov	0x3c(%r9),%r8d		// avoid question of @vforksafe errno
 	pop	%rsi			// saves return address in a register
 	mov	__NR_vfork(%rip),%eax
 #if SupportsBsd()
@@ -90,7 +90,7 @@ vfork:
 	push	%rsi			// note it happens twice in same page
 	cmp	$-4095,%eax
 	jae	systemfive_errno
-	mov	%r8d,0x34(%r9)		// restore errno
+	mov	%r8d,0x3c(%r9)		// restore errno
 1:	test	%eax,%eax
 	jnz	.Lpar
 .Lchi:	orb	$TIB_FLAG_VFORKED,0x40(%r9)

@@ -1866,6 +1866,17 @@ __bss_end:
 	.section .fstls,"awT",@nobits
 	.align	TLS_ALIGNMENT
 
+//	the last word of the tls block, where a thread keeps its tib
+//	pointer, see libc/sysv/tlsasm.S
+	.section .tslot,"awT",@nobits
+	.balign	8
+	.globl	__tls_slot
+	.hidden	__tls_slot
+	.type	__tls_slot,@object
+__tls_slot:
+	.zero	8
+	.size	__tls_slot,8
+
 	.section .notice,"aR",@progbits
 	.asciz	"\n\n\
 Cosmopolitan\n\

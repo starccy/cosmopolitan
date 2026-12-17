@@ -4,6 +4,14 @@
 
 #define TLS_ALIGNMENT 64
 
+/* where a thread on linux or the bsds keeps its tib pointer, as an */
+/* offset from the thread register. see libc/sysv/tlsasm.S */
+#ifdef __x86_64__
+#define TLS_SLOT -8
+#elif defined(__aarch64__)
+#define TLS_SLOT 16
+#endif
+
 #define TIB_FLAG_VFORKED 1
 #define TIB_FLAG_SPAWNED 2
 #define TIB_FLAG_NORSEQ  4
@@ -34,9 +42,9 @@ struct CosmoTib {
   void *(*tib_malloc)(void);      /* 0x18 */
   _Atomic(int32_t) tib_ptid;      /* 0x20 transitions 0 → tid */
   intptr_t tib_pthread;           /* 0x28 */
-  _Atomic(int32_t) tib_ctid;      /* 0x30 transitions -1 → tid → 0 */
-  int32_t tib_errno;              /* 0x34 */
-  struct CosmoTib *tib_self2;     /* 0x38 host libc's unused tcb slot */
+  struct CosmoTib *tib_self2;     /* 0x30 */
+  _Atomic(int32_t) tib_ctid;      /* 0x38 transitions -1 → tid → 0 */
+  int32_t tib_errno;              /* 0x3c */
   uint64_t tib_flags;             /* 0x40 */
   void *tib_garbages;             /* 0x48 */
   int tib_ftrace;                 /* inherited */

@@ -18,6 +18,7 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/dce.h"
 #include "libc/macros.h"
+#include "libc/thread/tls.h"
 #include "libc/errno.h"
 #include "libc/sysv/consts/sig.h"
 #include "libc/thread/pt.internal.h"
@@ -110,7 +111,7 @@ systemfive_cancellable:			// our pthread_cancel() miracle code
 #if SupportsXnu() || SupportsWindows()
 	call	__get_tls_r10		// CosmoTib::tib_self
 #else
-	mov	%fs:0x38,%r10		// CosmoTib::tib_self2
+	mov	%fs:TLS_SLOT,%r10	// the tib, see tlsasm.S
 #endif
 	mov	0x28(%r10),%r10		// CosmoTib::tib_pthread
 	test	%r10,%r10		// is it a posix thread?
@@ -140,7 +141,7 @@ systemfive_cancellable_end:		// i/o calls park here for long time
 #if SupportsXnu() || SupportsWindows()
 	call	__get_tls_rcx		// CosmoTib::tib_self
 #else
-	mov	%fs:0x38,%rcx		// CosmoTib::tib_self2
+	mov	%fs:TLS_SLOT,%rcx	// the tib, see tlsasm.S
 #endif
 	mov	0x28(%rcx),%rcx		// CosmoTib::tib_pthread
 	test	%rcx,%rcx		// is it a posix thread?
