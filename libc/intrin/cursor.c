@@ -22,6 +22,7 @@
 #include "libc/dce.h"
 #include "libc/intrin/atomic.h"
 #include "libc/intrin/fds.h"
+#include "libc/intrin/maps.h"
 #include "libc/nt/runtime.h"
 #include "libc/runtime/runtime.h"
 #include "libc/sysv/pib.h"
@@ -60,6 +61,13 @@ struct Cursor *__cursor_new(void) {
   if ((c = _mapanon(sizeof(struct Cursor)))) {
     if ((c->shared = _mapshared(sizeof(struct CursorShared)))) {
       c->shared->lock = (pthread_mutex_t)PTHREAD_SHARED_MUTEX_INITIALIZER_NP;
+      if (IsWindows()) {
+        __maps_lock();
+        struct Map *m = __maps_floor((const char *)c->shared);
+        if (m && m->addr == (char *)c->shared)
+          c->shared->shmid = m->shmid;
+        __maps_unlock();
+      }
     } else {
       munmap(c, sizeof(struct Cursor));
       c = 0;

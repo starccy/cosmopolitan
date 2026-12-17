@@ -299,16 +299,17 @@ textwindows static void fr_init(void) {
   g_fr.mutex = CreateMutex(0, false, mname);
   g_fr.sect = CreateFileMapping(-1, 0, kNtPageReadwrite, 0,
                                 sizeof(struct FrReg), name);
-  g_fr.pid = __get_pib()->pid;
+  g_fr.pid = GetCurrentProcessId();
 }
 
 textwindows static struct FrReg *fr_lock(void) {
   cosmo_once(&g_fr.once, fr_init);
   // the handles a fork left behind belong to the parent, so a child
   // opens the registry by name again
-  if (g_fr.pid != __get_pib()->pid) {
+  uint32_t pid = GetCurrentProcessId();
+  if (g_fr.pid != pid) {
     fq_lock(&g_fqp.lock);
-    if (g_fr.pid != __get_pib()->pid)
+    if (g_fr.pid != pid)
       fr_init();
     fq_unlock(&g_fqp.lock);
   }
@@ -345,7 +346,7 @@ textwindows static int fr_enqueue(const struct FqKey *key, uint32_t bitset) {
   if (!(reg = fr_lock()))
     return -1;
   int got = -1;
-  uint32_t pid = __get_pib()->pid;
+  uint32_t pid = GetCurrentProcessId();
   for (int i = 0; i < FR_SLOTS; ++i) {
     struct FrSlot *s = reg->slot + i;
     if (s->state != FQ_FREE && s->pid != pid && !fr_alive(s->pid))
@@ -386,7 +387,7 @@ textwindows static int fr_wake(const struct FqKey *key, int count,
   if (!(reg = fr_lock()))
     return 0;
   int woke = 0;
-  uint32_t pid = __get_pib()->pid;
+  uint32_t pid = GetCurrentProcessId();
   for (int i = 0; i < FR_SLOTS && woke < count; ++i) {
     struct FrSlot *s = reg->slot + i;
     if (s->state != FQ_WAITING || s->pid == pid)

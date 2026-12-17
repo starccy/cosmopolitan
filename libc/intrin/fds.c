@@ -201,6 +201,7 @@ textstartup void __init_fds(void) {
                 map->off = 0;
                 map->prot = PROT_READ | PROT_WRITE;
                 map->flags = MAP_SHARED | MAP_ANONYMOUS;
+                map->shmid = shared->shmid;
                 map->hand = shand;
                 __maps_lock();
                 __maps_insert(map);

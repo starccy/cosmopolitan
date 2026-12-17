@@ -158,9 +158,13 @@ textwindows static struct Map *__maps_split(struct Map *map, char *at) {
   size_t left = at - map->addr;
   right->addr = at;
   right->size = map->size - left;
-  right->off = (map->flags & MAP_ANONYMOUS) ? 0 : map->off + left;
+  right->off = ((map->flags & MAP_ANONYMOUS) &&
+                (map->flags & MAP_TYPE) != MAP_SHARED)
+                   ? 0
+                   : map->off + left;
   right->prot = map->prot;
   right->flags = map->flags;
+  right->shmid = map->shmid;
   right->iscow = map->iscow;
   right->readonlyfile = map->readonlyfile;
   right->hand = MAPS_SUBREGION;
@@ -963,7 +967,8 @@ static int __muntrack(char *addr, size_t size, struct Map **deleted,
       map->addr += left;
       map->size = right;
       MAPS_ASSERT(map->size);
-      if (!(map->flags & MAP_ANONYMOUS))
+      if (!(map->flags & MAP_ANONYMOUS) ||
+          (map->flags & MAP_TYPE) == MAP_SHARED)
         map->off += left;
       __maps.pages -= (left + __pagesize - 1) / __pagesize;
       if (untracked) {
@@ -1006,10 +1011,12 @@ static int __muntrack(char *addr, size_t size, struct Map **deleted,
         leftmap->off = map->off;
         leftmap->prot = map->prot;
         leftmap->flags = map->flags;
+        leftmap->shmid = map->shmid;
         map->addr += left + middle;
         map->size = right;
         MAPS_ASSERT(map->size);
-        if (!(map->flags & MAP_ANONYMOUS))
+        if (!(map->flags & MAP_ANONYMOUS) ||
+            (map->flags & MAP_TYPE) == MAP_SHARED)
           map->off += left + middle;
         tree_insert(&__maps.maps, &leftmap->tree, __maps_compare);
         __maps.pages -= (middle + __pagesize - 1) / __pagesize;
@@ -1538,6 +1545,7 @@ static void *__maps_pickaddr(size_t size, bool query, char *limit) {
 static void *__mmap_impl(char *addr, size_t size, int prot, int flags, int fd,
                          int64_t off) {
   size_t lead = 0;
+  uint64_t fileshmid = 0;
 
   // /dev/zero on windows and xnu maps as anonymous memory, the way
   // linux does it; xnu refuses to map the device itself
@@ -1581,6 +1589,16 @@ static void *__mmap_impl(char *addr, size_t size, int prot, int flags, int fd,
           !GetFileInformationByHandle(fh, &fi) ||
           (fi.dwFileAttributes & kNtFileAttributeDirectory))
         return (void *)enodev();
+      if ((flags & MAP_TYPE) == MAP_SHARED) {
+        uint64_t x = ((fi.nFileIndexHigh + 0ull) << 32 | fi.nFileIndexLow) ^
+                     ((uint64_t)fi.dwVolumeSerialNumber * 0x9e3779b97f4a7c15ull);
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ull;
+        x ^= x >> 27;
+        x *= 0x94d049bb133111ebull;
+        x ^= x >> 31;
+        fileshmid = x | (1ull << 63) | 1;
+      }
       // a view wants an offset on the allocation granularity. a page
       // offset inside the file is mapped from the granule below it and
       // the pages before the offset are punched out, see the end of
@@ -1816,7 +1834,8 @@ static void *__mmap_impl(char *addr, size_t size, int prot, int flags, int fd,
     // a shared mapping is the same memory in whoever inherits it, and
     // this is the name a futex in it goes by across processes
     if ((flags & MAP_TYPE) == MAP_SHARED)
-      map->shmid = __maps_rand() | 1;
+      map->shmid =
+          fileshmid ? fileshmid : ((__maps_rand() & ~(1ull << 63)) | 1);
     map->iscow = (flags & MAP_TYPE) != MAP_SHARED && fd != -1;
     map->readonlyfile = (flags & MAP_TYPE) == MAP_SHARED && fd != -1 &&
                         (__get_pib()->fds.p[fd].flags & O_ACCMODE) == O_RDONLY;

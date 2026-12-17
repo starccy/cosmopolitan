@@ -27,6 +27,7 @@ struct CursorShared {
   // windows: the file was opened by cosmo, so `pointer` is where it
   // stands whatever kind of handle it has, see __nt_syncio()
   char cursorio;
+  uint64_t shmid;
 };
 
 struct Cursor {

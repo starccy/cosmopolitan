@@ -241,13 +241,15 @@ int __mprotect(char *addr, size_t size, int prot) {
           leftmap->prot = prot;
           leftmap->off = map->off;
           leftmap->flags = map->flags;
+          leftmap->shmid = map->shmid;
           leftmap->iscow = map->iscow;
           leftmap->readonlyfile = map->readonlyfile;
           leftmap->hand = map->hand;
           map->addr += left;
           map->size = right;
           map->hand = MAPS_SUBREGION;
-          if (!(map->flags & MAP_ANONYMOUS))
+          if (!(map->flags & MAP_ANONYMOUS) ||
+              (map->flags & MAP_TYPE) == MAP_SHARED)
             map->off += left;
           tree_insert(&__maps.maps, &leftmap->tree, __maps_compare);
           __maps.count += 1;
@@ -271,6 +273,7 @@ int __mprotect(char *addr, size_t size, int prot) {
           leftmap->off = map->off;
           leftmap->prot = map->prot;
           leftmap->flags = map->flags;
+          leftmap->shmid = map->shmid;
           leftmap->iscow = map->iscow;
           leftmap->readonlyfile = map->readonlyfile;
           leftmap->hand = map->hand;
@@ -278,7 +281,8 @@ int __mprotect(char *addr, size_t size, int prot) {
           map->size = right;
           map->prot = prot;
           map->hand = MAPS_SUBREGION;
-          if (!(map->flags & MAP_ANONYMOUS))
+          if (!(map->flags & MAP_ANONYMOUS) ||
+              (map->flags & MAP_TYPE) == MAP_SHARED)
             map->off += left;
           tree_insert(&__maps.maps, &leftmap->tree, __maps_compare);
           __maps.count += 1;
@@ -305,19 +309,25 @@ int __mprotect(char *addr, size_t size, int prot) {
             leftmap->off = map->off;
             leftmap->prot = map->prot;
             leftmap->flags = map->flags;
+            leftmap->shmid = map->shmid;
             leftmap->iscow = map->iscow;
             leftmap->readonlyfile = map->readonlyfile;
             leftmap->hand = map->hand;
             midlmap->addr = map_addr + left;
             midlmap->size = middle;
-            midlmap->off = (map->flags & MAP_ANONYMOUS) ? 0 : map->off + left;
+            midlmap->off = ((map->flags & MAP_ANONYMOUS) &&
+                            (map->flags & MAP_TYPE) != MAP_SHARED)
+                               ? 0
+                               : map->off + left;
             midlmap->prot = prot;
             midlmap->flags = map->flags;
+            midlmap->shmid = map->shmid;
             midlmap->hand = MAPS_SUBREGION;
             map->addr += left + middle;
             map->size = right;
             map->hand = MAPS_SUBREGION;
-            if (!(map->flags & MAP_ANONYMOUS))
+            if (!(map->flags & MAP_ANONYMOUS) ||
+                (map->flags & MAP_TYPE) == MAP_SHARED)
               map->off += left + middle;
             tree_insert(&__maps.maps, &leftmap->tree, __maps_compare);
             tree_insert(&__maps.maps, &midlmap->tree, __maps_compare);
