@@ -181,8 +181,8 @@ __get_tls_x\n:
 1:	add	x\n,x\n,#1024
 	ret
 2:	str	x\t,[sp,#-16]!
-	adrp	x\t,__tls_slot_offset
-	ldr	x\t,[x\t,#:lo12:__tls_slot_offset]
+	adrp	x\t,__tls_index
+	ldr	w\t,[x\t,#:lo12:__tls_index]
 	mrs	x\n,tpidrro_el0
 	and	x\n,x\n,#-8
 	ldr	x\n,[x\n,x\t]
@@ -230,14 +230,6 @@ __get_tls_x\n:
 	define_tls_getter 27 16
 	define_tls_getter 28 16
 	define_tls_getter 29 16
-
-//	tsd slot offset where xnu threads keep their tib, set up by
-//	libc/runtime/set_tls.c
-	.bss
-	.balign	8
-	.globl	__tls_slot_offset
-__tls_slot_offset:
-	.quad	0
 	.previous
 
 //	returns the thread register itself, for the code that sets it up

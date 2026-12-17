@@ -69,7 +69,7 @@ struct CosmoTib {
 } __attribute__((__aligned__(64)));
 
 extern unsigned __tls_index;
-extern unsigned long __tls_slot_offset;
+extern unsigned long __tls_xnu_key;
 
 char *_mktls(struct CosmoTib **) libcesque;
 char *_mktls_at(char *, struct CosmoTib **) libcesque;

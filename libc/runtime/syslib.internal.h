@@ -17,7 +17,7 @@ COSMOPOLITAN_C_START_
 /* if this number increases, then everyone on macos arm will need to
    reinstall ape loader in order to run newer ape binaries so please
    don't do this if it's sufficient to just check __syslib->version. */
-#define SYSLIB_VERSION_MANDATORY 8
+#define SYSLIB_VERSION_MANDATORY 11
 
 typedef uint64_t dispatch_time_t;
 typedef uint64_t dispatch_semaphore_t;
