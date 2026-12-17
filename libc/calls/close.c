@@ -168,18 +168,9 @@ static int close_impl(int fd) {
     case kFdReserved:
       return ebadf();
     case kFdZip:
-      if (!(IsWindows() || IsMetal())) {
-        // as with an eventfd below: the kernel can hand the number to
-        // another thread as soon as it's closed, so the slot goes first
-        struct ZiposHandle *h = (struct ZiposHandle *)(intptr_t)f->handle;
-        __releasefd(fd);
-        rc = sys_close(fd);
-        if (_weaken(__zipos_drop))
-          _weaken(__zipos_drop)(h);
-        return rc;
-      }
+      // releases fd itself, before the kernel can hand out its number
       if (_weaken(__zipos_close))
-        rc = _weaken(__zipos_close)(fd);
+        return _weaken(__zipos_close)(fd);
       break;
     case kFdProc:
       if (_weaken(__procfs_close))

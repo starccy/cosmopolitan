@@ -51,6 +51,7 @@
 -funsafe-loop-optimizations
 -fversion-loops-for-strides
 -fwhole-program
+-fzero-init-padding-bits=unions
 -gdescribe-dies
 -gstabs
 -mcall-ms2sysv-xlogues

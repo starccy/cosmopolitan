@@ -180,7 +180,7 @@ int execve(const char *prog, char *const argv[], char *const envp[]) {
     }
     if (_weaken(__zipos_parseuri) &&
         (_weaken(__zipos_parseuri)(prog, &uri) != -1)) {
-      if (IsTiny() || __vforked) {
+      if (__vforked) {
         rc = enotsup();
       } else {
         rc = _weaken(__zipos_open)(&uri, O_RDONLY | O_CLOEXEC);

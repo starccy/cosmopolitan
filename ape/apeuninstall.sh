@@ -60,7 +60,8 @@ for x in .ape \
          .ape-1.8 \
          .ape-1.9 \
          .ape-1.10 \
-         .ape-1.11; do
+         .ape-1.11 \
+         .ape-1.12; do
   rm -f \
      ~/$x \
      /tmp/$x \

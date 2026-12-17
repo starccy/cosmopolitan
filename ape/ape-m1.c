@@ -1273,7 +1273,7 @@ int main(int argc, char **argv, char **envp) {
     Emit("usage: ape   PROG [ARGV1,ARGV2,...]\n"
          "       ape - PROG [ARGV0,ARGV1,...]\n"
          "         PROG.ape [ARGV1,ARGV2,...]\n"
-         "actually portable executable loader silicon 1.11\n"
+         "actually portable executable loader silicon 1.12\n"
          "copyrighted 2026 justin alexander roberts tunney\n"
          "https://jart.dev/ape.html\n");
     _exit(1);

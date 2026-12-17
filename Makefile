@@ -114,7 +114,7 @@ ZIPOBJ = $(BOOTSTRAP)/zipobj
 ZIPCOPY = $(BOOTSTRAP)/zipcopy
 ELF2PE = $(BOOTSTRAP)/elf2pe
 PECHECK = $(BOOTSTRAP)/pecheck
-FIXUPOBJ = $(BOOTSTRAP)/fixupobj
+FIXUPOBJ = build/bootstrap/fixupobj
 OBJBINCOPY = $(BOOTSTRAP)/objbincopy
 MKDIR = $(BOOTSTRAP)/mkdir.ape -p
 COMPILE = $(BOOTSTRAP)/compile.ape -V9 -M2048m -P8192 $(QUOTA)
@@ -161,7 +161,7 @@ EMULATE = blink
 endif
 endif
 
-TLSCC = $(BOOTSTRAP)/tlscc
+TLSCC = build/bootstrap/tlscc
 AS = $(TOOLCHAIN)as
 CC = $(TLSCC) $(TOOLCHAIN)gcc
 CLANG = $(TLSCC) $(COSMOCC)/libexec/clang --target=$(ARCH)
@@ -269,7 +269,6 @@ include third_party/nsync/mem/BUILD.mk		# │  You can now use stdio
 include libc/proc/BUILD.mk			# │  You can now use threads
 include third_party/libunwind/BUILD.mk		# │  You can now use processes
 include libc/thread/BUILD.mk			# |  You can finally call malloc()
-include libc/dlopen/BUILD.mk			# │
 include third_party/zlib/BUILD.mk		# │
 include third_party/haclstar/BUILD.mk		# │
 include libc/stdio/BUILD.mk			# │

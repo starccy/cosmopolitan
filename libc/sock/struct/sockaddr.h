@@ -25,11 +25,9 @@ struct sockaddr_un {
 };
 
 struct sockaddr_storage {
-  union {
-    uint16_t ss_family;
-    intptr_t __ss_align;
-    char __ss_storage[128];
-  };
+  uint16_t ss_family;
+  char __ss_padding[128 - sizeof(long) - sizeof(uint16_t)];
+  unsigned long __ss_align;
 };
 
 int inet_aton(const char *, struct in_addr *);

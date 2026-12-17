@@ -24,15 +24,32 @@
 #include "libc/fmt/itoa.h"
 #include "libc/intrin/asmflag.h"
 #include "libc/intrin/atomic.h"
-#include "libc/macros.h"
 #include "libc/nt/memory.h"
 #include "libc/nt/thread.h"
+#include "libc/macros.h"
 #include "libc/str/str.h"
 #include "libc/sysv/consts/at.h"
 #include "libc/sysv/consts/o.h"
 #include "libc/sysv/consts/pr.h"
 #include "libc/sysv/errno.h"
 #include "libc/thread/posixthread.internal.h"
+
+textwindows static errno_t pthread_getname_nt(struct PosixThread *pt,
+                                              char *name, size_t size) {
+  char buf[1024];
+  char16_t *name16;
+  int64_t hand =
+      pt == _pthread_self() ? GetCurrentThread() : _pthread_syshand(pt);
+  int32_t hr = GetThreadDescription(hand, &name16);
+  if (hr < 0)
+    return __errno_windows2linux(hr & 0xffff);
+  size_t len = tprecode16to8(buf, sizeof(buf), name16).ax;
+  LocalFree(name16);
+  memcpy(name, buf, MIN(len, size - 1));
+  if (len > size - 1)
+    return ERANGE;
+  return 0;
+}
 
 static errno_t pthread_getname_impl(struct PosixThread *pt, char *name,
                                     size_t size) {
@@ -44,7 +61,9 @@ static errno_t pthread_getname_impl(struct PosixThread *pt, char *name,
   bzero(name, size);
   e = errno;
 
-  if (IsLinux()) {
+  if (IsWindows()) {
+    return pthread_getname_nt(pt, name, size);
+  } else if (IsLinux()) {
     // TASK_COMM_LEN is 16 on Linux so we're just being paranoid.
     char buf[256] = {0};
     if (tid == gettid()) {
@@ -81,31 +100,6 @@ static errno_t pthread_getname_impl(struct PosixThread *pt, char *name,
   } else if (IsXnu()) {
     size_t len = strlen(pt->pt_name);
     memcpy(name, pt->pt_name, MIN(len, size - 1));
-    if (len > size - 1)
-      return ERANGE;
-    return 0;
-  } else if (IsWindows()) {
-    char16_t *name16 = 0;
-    intptr_t hr = (intptr_t)GetThreadDescription(_pthread_syshand(pt),
-                                                 (char16_t *)&name16);
-    char buf[256];
-    if (hr < 0 || !name16 || !name16[0]) {
-      // a thread nobody named carries the program's name, cut the way
-      // linux cuts comm
-      if (hr >= 0 && name16)
-        LocalFree(name16);
-      const char *prog = program_invocation_short_name;
-      size_t n = prog ? strlen(prog) : 0;
-      if (n > 15)
-        n = 15;
-      memcpy(buf, prog, n);
-      buf[n] = 0;
-    } else {
-      tprecode16to8(buf, sizeof(buf), name16);
-      LocalFree(name16);
-    }
-    size_t len = strlen(buf);
-    memcpy(name, buf, MIN(len, size - 1));
     if (len > size - 1)
       return ERANGE;
     return 0;
@@ -157,7 +151,7 @@ static errno_t pthread_getname_impl(struct PosixThread *pt, char *name,
  * @return 0 on success, or errno on error
  * @raise ERANGE if `size` wasn't large enough, in which case your
  *     result will still be returned truncated if possible
- * @raise ENOSYS on MacOS, Windows, and FreeBSD
+ * @raise ENOSYS on MacOS and FreeBSD
  */
 errno_t pthread_getname_np(pthread_t thread, char *name, size_t size) {
   errno_t rc;

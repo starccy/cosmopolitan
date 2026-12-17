@@ -89,7 +89,8 @@ DEFAULT_COPTS ?=							\
 	-fno-gnu-unique							\
 	-fstrict-aliasing						\
 	-fstrict-overflow						\
-	-fno-semantic-interposition
+	-fno-semantic-interposition					\
+	-fzero-init-padding-bits=unions
 
 ifneq ($(TLSCC),)
 ifeq ($(ARCH), x86_64)

@@ -65,10 +65,6 @@ static void check(pthread_mutex_t *mu, int base) {
 }
 
 int main() {
-#ifdef TINY
-  // tiny mode doesn't support PTHREAD_MUTEX_ERRORCHECK
-  return 0;
-#endif
   check(&mu, 10);
 
   // not in static memory, where only the error checking type tracks it

@@ -22,6 +22,7 @@
 #include "libc/dce.h"
 #include "libc/nexgen32e/msr.internal.h"
 #include "libc/nt/thread.h"
+#include "libc/runtime/syslib.internal.h"
 #include "libc/sysv/consts/arch.h"
 #include "libc/intrin/weaken.h"
 #include "libc/runtime/runtime.h"
@@ -32,6 +33,7 @@
 #define AMD64_SET_GSBASE 131
 
 int sys_set_tls(uintptr_t, void *);
+void __tls_write_tpidr(void *);
 
 #ifdef __aarch64__
 
@@ -84,10 +86,11 @@ dontinstrument textstartup void __set_tls(struct CosmoTib *tib) {
     // thread_fast_set_cthread_self has a weird ABI
     sys_set_tls((intptr_t)tib - 0x30, 0);
   } else {
+    // bare metal uses %fs like linux (see libc/sysv/tlsasm.S)
     uint64_t val = (uint64_t)tib;
     asm volatile("wrmsr"
                  : /* no outputs */
-                 : "c"(MSR_IA32_GS_BASE), "a"((uint32_t)val),
+                 : "c"(MSR_IA32_FS_BASE), "a"((uint32_t)val),
                    "d"((uint32_t)(val >> 32)));
   }
 #elif defined(__aarch64__)
