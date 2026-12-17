@@ -175,6 +175,18 @@ _start:
 	bl	main
 	.previous
 
+//	the first word of the tls image, where a thread keeps its tib
+//	pointer, see libc/sysv/tlsasm.S
+	.section .tslot,"awT",%progbits
+	.balign	8
+	.globl	__tls_slot
+	.hidden	__tls_slot
+	.type	__tls_slot,%object
+__tls_slot:
+	.quad	0
+	.size	__tls_slot,8
+	.previous
+
 ////////////////////////////////////////////////////////////////////////////////
 #else
 #error "architecture unsupported"

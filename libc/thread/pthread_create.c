@@ -30,6 +30,7 @@
 #include "libc/fmt/itoa.h"
 #include "libc/intrin/bsr.h"
 #include "libc/intrin/describeflags.h"
+#include "libc/intrin/hostlibc.h"
 #include "libc/intrin/dll.h"
 #include "libc/intrin/kprintf.h"
 #include "libc/intrin/stack.h"
@@ -342,14 +343,25 @@ static errno_t pthread_create_impl(pthread_t *thread,
   if (__isthreaded < 2)
     __isthreaded = 2;
 
+  // on a musl host the thread is cloned by us as usual, and borrows a
+  // host thread block that has to be there before it first runs
+  if (IsLinux() && __hostlibc.dual && __hostlibc.kind == HOSTLIBC_MUSL &&
+      _weaken(__host_buddy))
+    err = _weaken(__host_buddy)(pt);
+  else
+    err = 0;
+
   // launch PosixThread(pt) in new thread
-  if ((err = __clone(
+  if (err ||
+      (err = __clone(
            PosixThread, pt->pt_attr.__stackaddr, pt->pt_attr.__stacksize,
            CLONE_VM | CLONE_THREAD | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
                CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID |
                CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID,
            pt, &pt->tib->tib_ptid, __adj_tls(pt->tib), &pt->tib->tib_ctid))) {
     *thread = 0;  // posix doesn't require we do this
+    if (pt->pt_buddy && _weaken(__host_leave))
+      _weaken(__host_leave)(pt);
     _pthread_lock();
     dll_remove(&_pthread_list, &pt->list);
     atomic_fetch_sub_explicit(&_pthread_count, 1, memory_order_relaxed);

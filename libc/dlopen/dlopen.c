@@ -160,9 +160,16 @@ int __host_sigaction();
 const char *__host_pathmap(const char *, char *, size_t);
 bool __host_pathmap_remaps(void);
 
+// how far from the thread register the helper's thread-local variable
+// is, by its own account
+static long foreign_slot;
+
 // the GLIBC_TUNABLES value this process started with, if any
 static const char *foreign_tunables;
 static bool foreign_had_tunables;
+
+// why foreign_setup() failed, when there's more to say
+static const char *foreign_why;
 
 long __sysv2nt14();
 extern char __sysv2nt_end[];
@@ -343,7 +350,7 @@ wontreturn dontinstrument static void foreign_helper(void **p) {
     __foreign.dlclose = p[3];
     __foreign.dlerror = p[4];
     __hostlibc.kind = (uintptr_t)p[5];
-    if (__hostlibc.kind == HOSTLIBC_GLIBC) {
+    if (HOSTLIBC_FULL(__hostlibc.kind)) {
       __hostlibc.pthread_create = p[6];
       __hostlibc.pthread_attr_init = p[7];
       __hostlibc.pthread_attr_setstack = p[8];
@@ -372,6 +379,9 @@ wontreturn dontinstrument static void foreign_helper(void **p) {
       __hostlibc.setvbuf = p[26];
       __hostlibc.stdout_ = p[27];
       __foreign.hooks = p[28];
+      foreign_slot = (long)p[29];
+    } else {
+      foreign_slot = (long)p[6];
     }
   }
   _longjmp(__foreign.jb, 1);
@@ -956,7 +966,7 @@ static int foreign_prebuilt(const char **out_name) {
 // block from now on, see libc/thread/hostthread.c
 static bool foreign_dual(struct CosmoTib *cosmo_tib) {
 #if defined(__x86_64__) || defined(__aarch64__)
-  if (!IsLinux() || __hostlibc.kind != HOSTLIBC_GLIBC || !__foreign.hooks)
+  if (!IsLinux() || !HOSTLIBC_FULL(__hostlibc.kind) || !__foreign.hooks)
     return false;
   __foreign.hooks->malloc = malloc;
   __foreign.hooks->free = free;
@@ -986,16 +996,13 @@ static bool foreign_dual(struct CosmoTib *cosmo_tib) {
 #endif
 }
 
-// the environment the host libc starts with. glibc's stack cache would
-// hand out thread blocks that still hold a dead thread's tib, see the
-// helper's pthread_create(), and glibc's rseq registration would leave
-// none for our malloc on the threads it creates
+// the environment the host libc starts with. glibc's rseq registration
+// would leave none for our malloc on the threads it creates
 static char **foreign_environ(void) {
   int n;
   char **env;
   const char *old = 0;
-  static const char kNoCache[] =
-      "glibc.pthread.stack_cache_size=0:glibc.pthread.rseq=0";
+  static const char kNoRseq[] = "glibc.pthread.rseq=0";
   for (n = 0; environ[n]; ++n)
     if (!strncmp(environ[n], "GLIBC_TUNABLES=", 15))
       old = environ[n] + 15;
@@ -1005,7 +1012,7 @@ static char **foreign_environ(void) {
     return environ;
   for (n = 0; environ[n]; ++n)
     env[n] = environ[n];
-  char *tun = malloc(15 + (old ? strlen(old) + 1 : 0) + sizeof(kNoCache));
+  char *tun = malloc(15 + (old ? strlen(old) + 1 : 0) + sizeof(kNoRseq));
   if (!tun)
     return environ;
   stpcpy(tun, "GLIBC_TUNABLES=");
@@ -1013,7 +1020,7 @@ static char **foreign_environ(void) {
     strcat(tun, old);
     strcat(tun, ":");
   }
-  strcat(tun, kNoCache);
+  strcat(tun, kNoRseq);
   for (n = 0; env[n]; ++n)
     if (!strncmp(env[n], "GLIBC_TUNABLES=", 15))
       break;
@@ -1050,14 +1057,19 @@ static bool foreign_setup(void) {
   tcb = __get_tls_raw();
 #endif
   __foreign.tib = tcb;
-  if (__hostlibc.kind == HOSTLIBC_GLIBC && IsLinux()) {
+  if (HOSTLIBC_FULL(__hostlibc.kind) && IsLinux() &&
+      foreign_slot != TLS_SLOT) {
+    // the getters would read some other word of the host's thread block
+    __set_tls(cosmo_tib);
+    close(fd);
+    foreign_why = "the dlopen helper's thread-local variable isn't where "
+                  "cosmo reads it";
+    return false;
+  }
+  if (HOSTLIBC_FULL(__hostlibc.kind) && IsLinux()) {
     // make our tls work right away, foreign_dual() finishes the job. it
     // goes where the tls getters look, see libc/sysv/tlsasm.S
-#ifdef __x86_64__
-    ((struct CosmoTib **)tcb)[7] = cosmo_tib;
-#else
-    ((struct CosmoTib **)tcb)[1] = cosmo_tib;
-#endif
+    *(struct CosmoTib **)((char *)tcb + TLS_SLOT) = cosmo_tib;
     __hostlibc.tcb = tcb;
   } else {
     __set_tls(cosmo_tib);
@@ -1099,7 +1111,8 @@ static bool foreign_init(void) {
   bool res;
   cosmo_once(&__foreign.once, foreign_once);
   if (!(res = __foreign.is_supported))
-    dlerror_set("dlopen() isn't supported on this platform");
+    dlerror_set(foreign_why ? foreign_why
+                            : "dlopen() isn't supported on this platform");
   return res;
 }
 

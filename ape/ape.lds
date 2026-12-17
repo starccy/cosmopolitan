@@ -373,7 +373,10 @@ SECTIONS {
     *(SORT_BY_ALIGNMENT(.tbss.*))
     KEEP(*(.fstls))
     /* the linker puts %fs at the end rounded up to the segment's */
-    /* alignment, and the runtime puts it at _tls_size past the start */
+    /* alignment, and the runtime puts it at _tls_size past the start. */
+    /* the word right below it is .tslot */
+    . = ALIGN(. + 8, MAX(TLS_ALIGNMENT, MAX(ALIGNOF(.tdata), ALIGNOF(.tbss)))) - 8;
+    KEEP(*(.tslot))
     . = ALIGN(MAX(TLS_ALIGNMENT, MAX(ALIGNOF(.tdata), ALIGNOF(.tbss))));
     /* the %fs register is based on this location */
     _tbss_end = .;
@@ -798,6 +801,9 @@ ASSERT(IS2POW(ape_stack_memsz),
 
 ASSERT(ape_stack_vaddr % ape_stack_memsz == 0,
        "ape_stack_vaddr must have ape_stack_memsz alignment; try using STATIC_STACK_ADDR(0x700000040000 & -ape_stack_memsz);");
+
+ASSERT(DEFINED(__tls_slot) && _tbss_end - _tbss_start >= 8,
+       "the tls block has no word for the tib pointer");
 
 /* .tdata starts on a page, so that's as far as the tls block can be aligned */
 ASSERT(_tls_align <= CONSTANT(COMMONPAGESIZE),

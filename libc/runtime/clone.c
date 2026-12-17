@@ -623,7 +623,8 @@ errno_t __clone(void *func, void *stk, size_t stksz, int flags, void *arg,
     __isthreaded = 1;
 
   if (IsLinux()) {
-    if (__hostlibc.dual && _weaken(__host_clone)) {
+    if (__hostlibc.dual && __hostlibc.kind != HOSTLIBC_MUSL &&
+        _weaken(__host_clone)) {
       err = _weaken(__host_clone)(func, stk, stksz, arg, tls, ptid, ctid);
     } else {
       err = CloneLinux(func, stk, stksz, flags, arg, tls, ptid, ctid);

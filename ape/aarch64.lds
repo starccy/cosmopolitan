@@ -157,6 +157,10 @@ SECTIONS {
   .tdata : {
     _tdata_start = .;
     __tdata_start = .;
+    /* a thread keeps its tib pointer 16 bytes past the thread register, */
+    /* see libc/sysv/tlsasm.S. that's this word, or padding before it when */
+    /* the image is aligned to more than 16 */
+    KEEP(*(.tslot))
     *(.tdata .tdata.* .gnu.linkonce.td.*)
     _tdata_end = .;
   }
@@ -315,3 +319,6 @@ _tls_content = (_tdata_end - _tdata_start) + (_tbss_end - _tbss_start);
 _tdata_align = ALIGNOF(.tdata);
 _tbss_align = ALIGNOF(.tbss);
 _tls_align = MAX(TLS_ALIGNMENT, MAX(ALIGNOF(.tdata), ALIGNOF(.tbss)));
+
+ASSERT(DEFINED(__tls_slot) && _tdata_end - _tdata_start >= 8,
+       "the tls image has no word for the tib pointer");

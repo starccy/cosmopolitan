@@ -131,9 +131,15 @@ int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...) {
     }
   } else {
     // the child keeps the caller's thread block unless told otherwise;
-    // the aarch64 stub installs whatever it's handed
+    // the aarch64 stub installs whatever it's handed, and there the
+    // thread register isn't our tib
+#ifdef __aarch64__
+    if (!(flags & CLONE_SETTLS))
+      tls = __get_tls_raw();
+#else
     if (!(flags & CLONE_SETTLS))
       tls = __get_tls();
+#endif
     long sp = ((intptr_t)stack) & -16;
     rc = sys_clone_linux(flags, sp, ptid, ctid, tls, (void *)fn, arg);
     if (rc < 0) {

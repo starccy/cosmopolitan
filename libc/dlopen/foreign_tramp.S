@@ -18,6 +18,7 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/dce.h"
 #include "libc/macros.h"
+#include "libc/thread/tls.h"
 
 #define SIZE 0x0200
 #define SKEW 0x10
@@ -30,12 +31,12 @@ foreign_tramp:
 
 //	once the host glibc is loaded every thread can run with the host's
 //	thread block, see libc/thread/hostthread.c. a cosmo tib has itself
-//	at 0x00 and 0x38, a host thread block has itself at 0x00 and our
-//	tib at 0x38
+//	at 0x00 and in the word before it, a host thread block has itself
+//	at 0x00 and our tib in the word before it
 	cmpb	$0,__hostlibc+4(%rip)	// HostLibc::dual
 	je	.Lswitch
 	mov	%fs:0,%r10
-	cmp	%fs:0x38,%r10
+	cmp	%fs:TLS_SLOT,%r10
 	je	.Lenter
 	jmp	*%r11
 .Lenter:
@@ -123,7 +124,7 @@ foreign_tramp:
 #if SupportsXnu() || SupportsWindows()
 	call	__get_tls_rax
 #else
-	mov	%fs:0x38,%rax
+	mov	%fs:TLS_SLOT,%rax
 #endif
 	mov	%rax,-0xc8(%rbp)
 	mov	__foreign+8(%rip),%rdi
@@ -213,8 +214,8 @@ foreign_tramp:
 #elif defined(__aarch64__)
 
 //	the thread register is the host's on xnu. on linux, once the host
-//	glibc is loaded, a thread runs with a host thread block whose second
-//	word is our tib; a cosmo thread's register points just past its tib
+//	glibc is loaded, a thread runs with a host thread block that has our
+//	tib 16 bytes in; a cosmo thread's register points just past its tib
 	adrp	x9,__hostos
 	ldr	w9,[x9,#:lo12:__hostos]
 	tbnz	w9,#3,.Ldirect			// _HOSTXNU
@@ -223,7 +224,7 @@ foreign_tramp:
 	ldrb	w9,[x9,#4]			// HostLibc::dual
 	cbz	w9,.Lswitch
 	mrs	x9,tpidr_el0
-	ldr	x10,[x9,#8]
+	ldr	x10,[x9,#TLS_SLOT]
 	add	x10,x10,#1024
 	cmp	x9,x10
 	b.eq	.Lenter

@@ -91,8 +91,9 @@ dontinstrument textstartup void __set_tls(struct CosmoTib *tib) {
                    "d"((uint32_t)(val >> 32)));
   }
 #elif defined(__aarch64__)
-  // the word after the tib holds its address, see libc/sysv/tlsasm.S
-  ((struct CosmoTib **)tib)[1] = tib - 1;
+  // the tib's address goes where the getters look for it, see
+  // libc/sysv/tlsasm.S
+  *(struct CosmoTib **)((char *)tib + TLS_SLOT) = tib - 1;
   if (IsXnu()) {
     __tls_set_xnu(tib - 1);
   } else {

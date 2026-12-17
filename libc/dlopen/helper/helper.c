@@ -14,7 +14,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#ifdef __GLIBC__
+#if defined(__GLIBC__) || defined(HELPER_MUSL)
+#define HELPER_FULL
+#endif
+#ifdef HELPER_FULL
 #include <dirent.h>
 #include <ftw.h>
 #include <glob.h>
@@ -32,7 +35,34 @@
 
 #define EXPORT __attribute__((__visibility__("default")))
 
-#ifdef __GLIBC__
+#ifdef __linux__
+
+// The word where the APE keeps its per-thread state on every thread
+// this libc knows about. It has to stay the helper's only thread-local
+// variable: being the main program's, it then sits at a fixed distance
+// from the thread register, where the APE reads it without asking, see
+// libc/sysv/tlsasm.S. main() reports the distance so the APE can check.
+static __thread void *cosmo_tib;
+
+static long cosmo_tib_offset(void) {
+  char *tp;
+#ifdef __x86_64__
+  __asm__("mov\t%%fs:0,%0" : "=r"(tp));
+#elif defined(__aarch64__)
+  __asm__("mrs\t%0,tpidr_el0" : "=r"(tp));
+#else
+  return 0;
+#endif
+  return (char *)&cosmo_tib - tp;
+}
+
+#else
+static long cosmo_tib_offset(void) {
+  return 0;
+}
+#endif
+
+#ifdef HELPER_FULL
 
 // The helper is the main program as far as ld.so can tell, so the
 // allocator defined here replaces glibc's for every library the APE
@@ -131,9 +161,11 @@ EXPORT void *memalign(size_t align, size_t n) {
   return p;
 }
 
+#ifdef __GLIBC__
 EXPORT void *__libc_memalign(size_t align, size_t n) {
   return memalign(align, n);
 }
+#endif
 
 EXPORT void *aligned_alloc(size_t align, size_t n) {
   return memalign(align, n);
@@ -178,11 +210,9 @@ EXPORT void exit(int rc) {
   __builtin_unreachable();
 }
 
-// glibc hands a new thread the thread block of a dead one out of its
-// stack cache, with the word where the APE keeps its per-thread state
-// (see libc/sysv/tlsasm.S) still set. So threads started through here begin by
-// clearing it. The APE turns the stack cache off for the threads glibc
-// starts internally.
+#ifdef __GLIBC__
+// Threads started through here begin with the word where the APE keeps
+// its per-thread state cleared.
 
 struct Start {
   void *(*func)(void *);
@@ -197,13 +227,7 @@ void __libc_free(void *);
 static void *start(void *p) {
   struct Start s = *(struct Start *)p;
   __libc_free(p);
-#ifdef __x86_64__
-  __asm__ volatile("movq\t$0,%%fs:0x38" : : : "memory");
-#elif defined(__aarch64__)
-  void **tp;
-  __asm__ volatile("mrs\t%0, tpidr_el0" : "=r"(tp));
-  tp[1] = 0;
-#endif
+  cosmo_tib = 0;
   return s.func(s.arg);
 }
 
@@ -219,6 +243,7 @@ EXPORT int pthread_create(pthread_t *th, const pthread_attr_t *attr,
     __libc_free(s);
   return rc;
 }
+#endif
 
 // there's one environment and one signal table, the APE's, which copies
 // changes back into glibc's environ for the libraries to read
@@ -343,22 +368,28 @@ static int (*real_scandir)(const char *, struct dirent ***,
                            int (*)(const struct dirent *),
                            int (*)(const struct dirent **,
                                    const struct dirent **));
+#ifdef __GLIBC__
 static int (*real_scandir64)(const char *, struct dirent64 ***,
                              int (*)(const struct dirent64 *),
                              int (*)(const struct dirent64 **,
                                      const struct dirent64 **));
+#endif
 static int (*real_nftw)(const char *,
                         int (*)(const char *, const struct stat *, int,
                                 struct FTW *),
                         int, int);
+#ifdef __GLIBC__
 static int (*real_nftw64)(const char *,
                           int (*)(const char *, const struct stat64 *, int,
                                   struct FTW *),
                           int, int);
+#endif
 static int (*real_glob)(const char *, int, int (*)(const char *, int),
                         glob_t *);
+#ifdef __GLIBC__
 static int (*real_glob64)(const char *, int, int (*)(const char *, int),
                           glob64_t *);
+#endif
 static int (*real_fstatat)(int, const char *, struct stat *, int);
 static int (*real_fxstatat)(int, int, const char *, struct stat *, int);
 #ifdef STATX_TYPE
@@ -384,6 +415,7 @@ EXPORT int open(const char *path, int flags, ...) {
   return real_open(path, flags, mode);
 }
 
+#ifdef __GLIBC__
 EXPORT int open64(const char *path, int flags, ...) {
   va_list va;
   va_start(va, flags);
@@ -402,6 +434,7 @@ EXPORT int __open64_2(const char *path, int flags) {
   MAP_FOR_OPEN(path, flags);
   return real_open(path, flags);
 }
+#endif
 
 EXPORT int openat(int dirfd, const char *path, int flags, ...) {
   va_list va;
@@ -412,6 +445,7 @@ EXPORT int openat(int dirfd, const char *path, int flags, ...) {
   return real_openat(dirfd, path, flags, mode);
 }
 
+#ifdef __GLIBC__
 EXPORT int openat64(int dirfd, const char *path, int flags, ...) {
   va_list va;
   va_start(va, flags);
@@ -430,6 +464,7 @@ EXPORT int __openat64_2(int dirfd, const char *path, int flags) {
   MAP_FOR_OPEN(path, flags);
   return real_openat(dirfd, path, flags);
 }
+#endif
 
 static FILE *map_fopen(const char *path, const char *mode) {
   const char *orig = path;
@@ -445,9 +480,11 @@ EXPORT FILE *fopen(const char *path, const char *mode) {
   return map_fopen(path, mode);
 }
 
+#ifdef __GLIBC__
 EXPORT FILE *fopen64(const char *path, const char *mode) {
   return map_fopen(path, mode);
 }
+#endif
 
 // a path the zip store serves resolves to itself, since the file the
 // host sees behind it is a copy with a /proc path
@@ -503,6 +540,7 @@ EXPORT int scandir(const char *path, struct dirent ***list,
   return real_scandir(path, list, sel, cmp);
 }
 
+#ifdef __GLIBC__
 EXPORT int scandir64(const char *path, struct dirent64 ***list,
                      int (*sel)(const struct dirent64 *),
                      int (*cmp)(const struct dirent64 **,
@@ -510,6 +548,7 @@ EXPORT int scandir64(const char *path, struct dirent64 ***list,
   MAP(path);
   return real_scandir64(path, list, sel, cmp);
 }
+#endif
 
 EXPORT int nftw(const char *path,
                 int (*fn)(const char *, const struct stat *, int,
@@ -519,6 +558,7 @@ EXPORT int nftw(const char *path,
   return real_nftw(path, fn, fds, flags);
 }
 
+#ifdef __GLIBC__
 EXPORT int nftw64(const char *path,
                   int (*fn)(const char *, const struct stat64 *, int,
                             struct FTW *),
@@ -526,6 +566,7 @@ EXPORT int nftw64(const char *path,
   MAP(path);
   return real_nftw64(path, fn, fds, flags);
 }
+#endif
 
 // a pattern is mapped by the directory before its first wildcard
 static const char *map_pattern(const char *pat, char *buf, size_t size) {
@@ -554,11 +595,13 @@ EXPORT int glob(const char *pat, int flags, int (*err)(const char *, int),
   return real_glob(map_pattern(pat, buf, sizeof(buf)), flags, err, g);
 }
 
+#ifdef __GLIBC__
 EXPORT int glob64(const char *pat, int flags, int (*err)(const char *, int),
                   glob64_t *g) {
   char buf[4096];
   return real_glob64(map_pattern(pat, buf, sizeof(buf)), flags, err, g);
 }
+#endif
 
 EXPORT int fstatat(int dirfd, const char *path, struct stat *st, int flags) {
   MAP(path);
@@ -567,6 +610,7 @@ EXPORT int fstatat(int dirfd, const char *path, struct stat *st, int flags) {
   return real_fxstatat(1, dirfd, path, st, flags);
 }
 
+#ifdef __GLIBC__
 EXPORT int fstatat64(int dirfd, const char *path, struct stat64 *st,
                      int flags) {
   return fstatat(dirfd, path, (struct stat *)st, flags);
@@ -582,6 +626,7 @@ EXPORT int __fxstatat64(int ver, int dirfd, const char *path,
                         struct stat64 *st, int flags) {
   return __fxstatat(ver, dirfd, path, (struct stat *)st, flags);
 }
+#endif
 
 #ifdef STATX_TYPE
 EXPORT int statx(int dirfd, const char *path, int flags, unsigned mask,
@@ -598,9 +643,11 @@ EXPORT int stat(const char *path, struct stat *st) {
   return real_xstat(1, path, st);
 }
 
+#ifdef __GLIBC__
 EXPORT int stat64(const char *path, struct stat64 *st) {
   return stat(path, (struct stat *)st);
 }
+#endif
 
 EXPORT int lstat(const char *path, struct stat *st) {
   MAP(path);
@@ -609,6 +656,7 @@ EXPORT int lstat(const char *path, struct stat *st) {
   return real_lxstat(1, path, st);
 }
 
+#ifdef __GLIBC__
 EXPORT int lstat64(const char *path, struct stat64 *st) {
   return lstat(path, (struct stat *)st);
 }
@@ -630,6 +678,7 @@ EXPORT int __lxstat(int ver, const char *path, struct stat *st) {
 EXPORT int __lxstat64(int ver, const char *path, struct stat *st) {
   return __lxstat(ver, path, st);
 }
+#endif
 
 // a library that dlopen()s a path the zip store serves gets the copy
 // the APE made of it. any other path goes to glibc's dlopen() by a tail
@@ -662,6 +711,7 @@ EXPORT void *dlopen(const char *path, int mode) {
   MUSTTAIL return real_dlopen(path, mode);
 }
 
+#ifdef __GLIBC__
 extern void *__dso_handle;
 int __register_atfork(void (*)(void), void (*)(void), void (*)(void), void *);
 
@@ -669,8 +719,11 @@ static int atfork(void (*prepare)(void), void (*parent)(void),
                   void (*child)(void)) {
   return __register_atfork(prepare, parent, child, __dso_handle);
 }
+#else
+#define atfork pthread_atfork
+#endif
 
-#endif /* __GLIBC__ */
+#endif /* HELPER_FULL */
 
 static void say(const char *s) {
   (void)!write(2, s, strlen(s));
@@ -692,10 +745,9 @@ int main(int argc, char **argv) {
     }
     addr = addr * 10 + (*p - '0');
   }
-#ifdef __GLIBC__
+#ifdef HELPER_FULL
   real_dlopen = dlsym(RTLD_NEXT, "dlopen");
   real_exit = (void (*)(int))dlsym(RTLD_NEXT, "exit");
-  real_pthread_create = dlsym(RTLD_NEXT, "pthread_create");
   real_setenv = dlsym(RTLD_NEXT, "setenv");
   real_unsetenv = dlsym(RTLD_NEXT, "unsetenv");
   real_putenv = dlsym(RTLD_NEXT, "putenv");
@@ -708,24 +760,27 @@ int main(int argc, char **argv) {
   real_faccessat = dlsym(RTLD_NEXT, "faccessat");
   real_opendir = dlsym(RTLD_NEXT, "opendir");
   real_scandir = dlsym(RTLD_NEXT, "scandir");
-  real_scandir64 = dlsym(RTLD_NEXT, "scandir64");
   real_nftw = dlsym(RTLD_NEXT, "nftw");
-  real_nftw64 = dlsym(RTLD_NEXT, "nftw64");
   real_glob = dlsym(RTLD_NEXT, "glob");
-  real_glob64 = dlsym(RTLD_NEXT, "glob64");
   real_fstatat = dlsym(RTLD_NEXT, "fstatat");  // glibc 2.33+
+#ifdef __GLIBC__
+  real_pthread_create = dlsym(RTLD_NEXT, "pthread_create");
+  real_scandir64 = dlsym(RTLD_NEXT, "scandir64");
+  real_nftw64 = dlsym(RTLD_NEXT, "nftw64");
+  real_glob64 = dlsym(RTLD_NEXT, "glob64");
   real_fxstatat = dlsym(RTLD_NEXT, "__fxstatat");
+  real_xstat = dlsym(RTLD_NEXT, "__xstat");  // before that
+  real_lxstat = dlsym(RTLD_NEXT, "__lxstat");
+#endif
 #ifdef STATX_TYPE
   real_statx = dlsym(RTLD_NEXT, "statx");
 #endif
   real_stat = dlsym(RTLD_NEXT, "stat");      // glibc 2.33+
   real_lstat = dlsym(RTLD_NEXT, "lstat");
-  real_xstat = dlsym(RTLD_NEXT, "__xstat");  // before that
-  real_lxstat = dlsym(RTLD_NEXT, "__lxstat");
 #endif
   void *handoff[] = {
       (void *)HELPER_ABI,
-#ifdef __GLIBC__
+#ifdef HELPER_FULL
       real_dlopen,
 #else
       dlopen,
@@ -733,9 +788,14 @@ int main(int argc, char **argv) {
       dlsym,
       dlclose,
       dlerror,
+#ifdef HELPER_FULL
 #ifdef __GLIBC__
       (void *)1,
       real_pthread_create,
+#else
+      (void *)3,
+      pthread_create,
+#endif
       pthread_attr_init,
       pthread_attr_setstack,
       pthread_attr_setstacksize,
@@ -756,11 +816,12 @@ int main(int argc, char **argv) {
       tzset,
       fflush,
       setvbuf,
-      &stdout,
+      (void *)&stdout,
       &heap,
 #else
       (void *)2,
 #endif
+      (void *)cosmo_tib_offset(),
   };
   return ((int (*)(void **))addr)(handoff);
 }

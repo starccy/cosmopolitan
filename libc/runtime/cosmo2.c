@@ -146,12 +146,15 @@ wontreturn textstartup void cosmo(long *sp, struct Syslib *m1, char *exename,
   // its used by --strace and also kprintf() %T
   kStartTsc = rdtsc();
 
-  // enough tls to survive until it can be allocated properly. the two
-  // words after the tib are what the thread register points at
+  // enough tls to survive until it can be allocated properly. the
+  // getters find the tib through the word before it on x86 and through
+  // the third word after it on arm, see libc/sysv/tlsasm.S
   struct {
+    struct CosmoTib *before[8];
     struct CosmoTib tib;
-    uintptr_t tp[2];
+    uintptr_t tp[3];
   } boot = {
+      .before = {[7] = &boot.tib},
       .tib =
           {
               .tib_self = &boot.tib,
