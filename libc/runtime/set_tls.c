@@ -20,13 +20,12 @@
 #include "libc/calls/calls.h"
 #include "libc/calls/syscall-sysv.internal.h"
 #include "libc/dce.h"
+#include "libc/intrin/weaken.h"
 #include "libc/nexgen32e/msr.internal.h"
 #include "libc/nt/thread.h"
-#include "libc/runtime/syslib.internal.h"
-#include "libc/sysv/consts/arch.h"
-#include "libc/intrin/weaken.h"
 #include "libc/runtime/runtime.h"
 #include "libc/runtime/syslib.internal.h"
+#include "libc/sysv/consts/arch.h"
 #include "libc/thread/tls.h"
 
 #define AMD64_SET_FSBASE 129
@@ -37,28 +36,42 @@ void __tls_write_tpidr(void *);
 
 #ifdef __aarch64__
 
-static int (*__tls_setspecific)(unsigned long, const void *);
-
-// our tib's tsd slot is a libSystem pthread key, whose destructor is
-// how threads the host created get cleaned up after, see adopt.c
-dontinstrument static void __tls_init_xnu(void) {
+// our tib's tsd slot is a libSystem pthread key from syslib 11, whose
+// destructor is how threads the host created get cleaned up after, see
+// adopt.c
+dontinstrument static void __tls_init_xnu(struct CosmoTib *tib) {
+  if (__syslib->__version < 11 || !__syslib->__pthread_key_create ||
+      !__syslib->__pthread_setspecific || !__syslib->__pthread_getspecific) {
+    sys_write(2, "need ape loader with syslib 11\n", 31);
+    _Exit(127);
+  }
   unsigned long key;
-  int (*key_create)(unsigned long *, void (*)(void *)) =
-      __syslib->__dlsym((void *)-2, "pthread_key_create");
-  __tls_setspecific = __syslib->__dlsym((void *)-2, "pthread_setspecific");
   void (*dtor)(void *) = _weaken(__tls_adopt_xnu_exit);
-  if (!key_create || !__tls_setspecific || key_create(&key, dtor))
-    notpossible;
-  __tls_slot_offset = key * sizeof(void *);
+  if (__syslib->__pthread_key_create(&key, dtor)) {
+    sys_write(2, "pthread_key_create failed\n", 26);
+    _Exit(127);
+  }
+  __tls_xnu_key = key + 1;
+  __tls_index = key * sizeof(void *);
+  __syslib->__pthread_setspecific(key, tib);
+  uintptr_t tsd;
+  asm volatile("mrs\t%0,tpidrro_el0" : "=r"(tsd));
+  tsd &= -8;
+  if (!tsd || *(struct CosmoTib **)(tsd + __tls_index) != tib) {
+    sys_write(2, "unexpected macOS TSD layout\n", 28);
+    _Exit(127);
+  }
 }
 
 // writes the calling thread's tib to its tsd slot. this goes through
 // libSystem rather than tpidrro_el0, since libSystem only runs the key
 // destructors up to the highest key a thread has set that way
 dontinstrument void __tls_set_xnu(struct CosmoTib *tib) {
-  if (!__tls_slot_offset)
-    __tls_init_xnu();
-  __tls_setspecific(__tls_slot_offset / sizeof(void *), tib);
+  if (!__tls_xnu_key) {
+    __tls_init_xnu(tib);
+  } else {
+    __syslib->__pthread_setspecific(__tls_xnu_key - 1, tib);
+  }
 }
 
 #endif /* __aarch64__ */

@@ -68,8 +68,8 @@ __emutls_get_address:
 	cbz	x2,9f
 	mov	x0,x2
 	ret
-3:	adrp	x3,__tls_slot_offset
-	ldr	x3,[x3,#:lo12:__tls_slot_offset]
+3:	adrp	x3,__tls_index
+	ldr	w3,[x3,#:lo12:__tls_index]
 	mrs	x2,tpidrro_el0
 	and	x2,x2,#-8
 	ldr	x2,[x2,x3]
