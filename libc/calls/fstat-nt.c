@@ -39,6 +39,7 @@
 #include "libc/nt/enum/fsinformationclass.h"
 #include "libc/nt/ntdll.h"
 #include "libc/nt/struct/byhandlefileinformation.h"
+#include "libc/nt/struct/filebasicinfo.h"
 #include "libc/str/str.h"
 #include "libc/sysv/consts/s.h"
 #include "libc/sysv/errfuns.h"

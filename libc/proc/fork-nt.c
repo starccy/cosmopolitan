@@ -418,7 +418,7 @@ textwindows static int sys_fork_nt_parent(int *child_pid_out,
   char16_t *cwd = sys_fork_nt_malloc(PATH_MAX * sizeof(char16_t));
   GetCurrentDirectory(PATH_MAX, cwd);
   if (!CreateProcess(prog, 0, 0, 0, true,
-                     __get_creation_flags_nt() | kNtCreateSuspended |
+                     __get_pib()->dwCreationFlags | kNtCreateSuspended |
                          kNtInheritParentAffinity |
                          kNtCreateUnicodeEnvironment |
                          GetPriorityClass(GetCurrentProcess()),
