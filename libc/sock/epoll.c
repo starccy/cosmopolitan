@@ -1369,6 +1369,21 @@ textwindows static void EpollSubmit(struct EpollEntry *e) {
     if (want && (e->events & (EPOLLIN | EPOLLRDNORM)) &&
         (EpollDirs(e) & EPOLL_ARM_HUP))
       want |= kNtAfdPollDisconnect;
+    if (want && (m & EPOLLERR) && e->fd < __get_pib()->fds.n) {
+      struct Fd *f = __get_pib()->fds.p + e->fd;
+      if (f->kind == kFdSocket && f->type == SOCK_DGRAM) {
+        if (!e->pending && _weaken(__udp_pending_error_nt) &&
+            _weaken(__udp_pending_error_nt)(f)) {
+          EpollGot(e->set, e, EPOLLERR);
+          return;
+        }
+        if (!(want & kNtAfdPollReceive) &&
+            (f->connecting == kSockConnected ||
+             (_weaken(__udp_recverr_nt) && _weaken(__udp_recverr_nt)(f))) &&
+            EpollAvail(e) == 0)
+          want |= kNtAfdPollReceive;
+      }
+    }
     if (e->pending) {
       if (want & ~e->polled)
         EpollCancel(e);
@@ -1441,6 +1456,15 @@ textwindows static void EpollComplete(struct EpollSet *s,
     if (ev)
       ev |= EpollShut(e->fd);
     uint32_t afd = e->info.NumberOfHandles ? e->info.Handles[0].Events : 0;
+    // winsock reports queued ICMP errors on a UDP socket as readable
+    if ((afd & kNtAfdPollReceive) && e->fd < __get_pib()->fds.n) {
+      struct Fd *f = __get_pib()->fds.p + e->fd;
+      if (f->kind == kFdSocket && f->type == SOCK_DGRAM &&
+          _weaken(__udp_pending_error_nt) &&
+          _weaken(__udp_pending_error_nt)(f)) {
+        ev = (ev & ~EPOLL_IN_BITS) | EPOLLERR;
+      }
+    }
     // the peer closed: input once more, and no second time
     if (ev && (afd & kNtAfdPollDisconnect) &&
         (e->events & (EPOLLET | EPOLLONESHOT)) && !(e->events & EPOLLRDHUP) &&

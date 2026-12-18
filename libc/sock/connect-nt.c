@@ -126,7 +126,7 @@ textwindows static int sys_connect_nt_impl(struct Fd *f, const void *addr,
     }
     if (WSAConnect(f->handle, addr, addrsize, 0, 0, 0, 0))
       return __winsockerr();
-    __winsock_udp_connreset(f->handle, !unspec);
+    __winsock_udp_connreset(f->handle, !unspec || __udp_recverr_nt(f));
     f->connecting = unspec ? UNCONNECTED : CONNECTED;
     f->soerror = 0;
     // linux unbinds a disconnected socket whose port was its own choice

@@ -33,6 +33,7 @@
 #include "libc/sysv/consts/ipv6.h"
 #include "libc/sysv/consts/msg.h"
 #include "libc/sysv/consts/so.h"
+#include "libc/sysv/consts/sol.h"
 #include "libc/sysv/consts/sock.h"
 #include "libc/sysv/consts/sol.h"
 #include "libc/sysv/consts/tcp.h"
@@ -324,12 +325,24 @@ textwindows static void udp_error_eat(struct Fd *f) {
   errno = e;
 }
 
+textwindows bool __udp_recverr_nt(const struct Fd *f) {
+  int on = 0;
+  if (!__inet_dgram_nt(f))
+    return false;
+  return (__sockopt_lookup(f->handle, SOL_IP, IP_RECVERR, &on) && on) ||
+         (__sockopt_lookup(f->handle, SOL_IPV6, IPV6_RECVERR, &on) && on);
+}
+
+textwindows static bool udp_wants_errors(const struct Fd *f) {
+  return f->connecting == kSockConnected || __udp_recverr_nt(f);
+}
+
 /**
  * Throws away the ICMP errors winsock has queued for a connected
  * datagram socket, one per message, where linux has a single error.
  */
 textwindows void __udp_drain_errors_nt(struct Fd *f) {
-  if (!__inet_dgram_nt(f) || f->connecting != kSockConnected)
+  if (!__inet_dgram_nt(f) || !udp_wants_errors(f))
     return;
   for (int i = 0; i < 1000 && udp_error_next(f); ++i)
     udp_error_eat(f);
@@ -343,7 +356,7 @@ textwindows void __udp_drain_errors_nt(struct Fd *f) {
 textwindows bool __udp_pending_error_nt(struct Fd *f) {
   if (f->soerror)
     return true;
-  if (!__inet_dgram_nt(f) || f->connecting != kSockConnected)
+  if (!__inet_dgram_nt(f) || !udp_wants_errors(f))
     return false;
   if (!udp_error_next(f))
     return false;
@@ -558,7 +571,7 @@ textwindows short __inet_poll_nt(struct Fd *f, short events, short *extra) {
       return POLLHUP_ | (events & POLLWRNORM_);
     return 0;
   }
-  if (f->type == SOCK_DGRAM && f->connecting == kSockConnected) {
+  if (f->type == SOCK_DGRAM && udp_wants_errors(f)) {
     if (__udp_pending_error_nt(f))
       return POLLERR_;
     *extra = POLLRDNORM_;
