@@ -384,6 +384,7 @@ void __connect_share_nt(struct Fd *);
 bool __winsock_connected_nt(int64_t);
 void __connect_reset_nt(struct Fd *, bool);
 int __winsock_reopen_nt(struct Fd *);
+bool __udp_recverr_nt(const struct Fd *);
 bool __udp_pending_error_nt(struct Fd *);
 void __udp_drain_errors_nt(struct Fd *);
 int __sock_take_error_nt(struct Fd *);

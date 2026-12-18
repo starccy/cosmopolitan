@@ -270,8 +270,9 @@ table:
   }
 
   // options winsock has nothing for, kept for getsockopt(): the
-  // original destination comes with no message here, and the error
-  // queue is always empty
+  // original destination comes with no message here; for IP_RECVERR /
+  // IPV6_RECVERR on UDP, keep ICMP errors enabled so poll/epoll can
+  // report POLLERR/EPOLLERR (the error queue itself stays empty)
   if ((level == SOL_IP &&
        (optname == IP_RECVORIGDSTADDR || optname == IP_RECVERR)) ||
       (level == SOL_IPV6 &&
@@ -281,7 +282,13 @@ table:
       return enoprotoopt();
     if (!optval || optlen < sizeof(int))
       return einval();
-    __sockopt_park(fd->handle, level, optname, !!*(const int *)optval);
+    int on = !!*(const int *)optval;
+    __sockopt_park(fd->handle, level, optname, on);
+    if ((optname == IP_RECVERR || optname == IPV6_RECVERR) &&
+        fd->type == SOCK_DGRAM) {
+      bool want = fd->connecting == kSockConnected || __udp_recverr_nt(fd);
+      __winsock_udp_connreset(fd->handle, want);
+    }
     return 0;
   }
 

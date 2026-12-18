@@ -84,8 +84,11 @@ textwindows void __sockopt_replay(struct Fd *f) {
     if (p->handle != f->handle)
       continue;
     int hopt = __sockopt2host(p->level, p->optname);
-    if (!hopt ||
-        __imp_setsockopt(f->handle, __sol2host(p->level), hopt, &p->optval,
+    // options winsock has no equivalent for (e.g. IP_RECVERR) stay
+    // parked for getsockopt() and UDP error polling until close
+    if (hopt <= 0)
+      continue;
+    if (__imp_setsockopt(f->handle, __sol2host(p->level), hopt, &p->optval,
                          sizeof(p->optval)) != -1 ||
         WSAGetLastError() != WSAEINVAL) {
       p->handle = -1;
