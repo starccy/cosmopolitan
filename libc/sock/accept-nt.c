@@ -123,6 +123,7 @@ textwindows static int64_t AcceptNow(struct Fd *f,
                         kNtWsaFlagOverlapped);
   if (h == -1) {
     *err = WSAGetLastError();
+    CloseEventTls(event);
     return -1;
   }
   cosmo_once(&g_acceptex.once, acceptex_init);
@@ -135,9 +136,11 @@ textwindows static int64_t AcceptNow(struct Fd *f,
     CancelIoEx(f->handle, &ov);
     ok = GetOverlappedResult(f->handle, &ov, &got, true);
   }
+  uint32_t io_err = ok ? 0 : GetLastError();
+  CloseEventTls(event);
   *reset = false;
   if (!ok) {
-    *err = GetLastError();
+    *err = io_err;
     if (*err == kNtErrorNetnameDeleted) {
       // the peer reset the connection while it queued. linux hands
       // such a connection out and so does this, as a socket that
