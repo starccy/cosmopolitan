@@ -52,6 +52,13 @@ _Microarchitecture("avx") static void *memset_avx(char *p, char c, size_t n) {
     *(xmm_t *)p = v;
   } else {
     if (n < kHalfCache3 || !kHalfCache3) {
+      if (n >= 1024 && X86_HAVE(ERMS)) {
+        char *t;
+        asm("rep stosb"
+            : "=D"(t), "+c"(n), "=m"(*(char(*)[n])p)
+            : "0"(p), "a"(c));
+        return p;
+      }
       do {
         n -= 32;
         *(xmm_t *)(p + n) = v;
