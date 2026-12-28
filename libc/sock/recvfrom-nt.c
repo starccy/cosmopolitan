@@ -128,13 +128,6 @@ textwindows ssize_t __winsock_recvfrom_nt(int fd, const struct iovec *iov,
   ssize_t rc;
   struct Fd *f = __get_pib()->fds.p + fd;
 
-  if (f->type == SOCK_STREAM) {
-    while (iovlen && !iov[0].iov_len)
-      iov++, iovlen--;
-    if (!iovlen)
-      return 0;
-  }
-
   // MSG_TRUNC on a datagram socket answers with the datagram's length
   // rather than what fit. winsock cuts a datagram to the buffers and
   // doesn't say how long it was, so it's taken whole and cut here

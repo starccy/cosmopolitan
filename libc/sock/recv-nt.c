@@ -140,15 +140,6 @@ textwindows static ssize_t sys_recv_nt_impl(int fd, const struct iovec *iov,
     return rc;
   }
 
-  if (f->type == SOCK_STREAM) {
-    while (iovlen && !iov[0].iov_len)
-      iov++, iovlen--;
-    if (!iovlen) {
-      __sig_unblock(waitmask);
-      return 0;
-    }
-  }
-
   // MSG_TRUNC on a tcp socket takes the bytes without copying them,
   // which winsock doesn't do; they're taken into a buffer of ours
   struct iovec scratch;
