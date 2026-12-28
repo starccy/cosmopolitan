@@ -68,6 +68,7 @@ textwindows int sys_socket_nt(int family, int type, int protocol) {
     truetype = SOCK_DGRAM;
     type = (type & (SOCK_CLOEXEC | SOCK_NONBLOCK)) | SOCK_DGRAM;
   }
+  __winsock_warmup_nt();
   if (family == AF_UNIX && truetype == SOCK_DGRAM) {
     if (__udg_socket_nt(fd, type, protocol) == -1) {
       __releasefd(fd);

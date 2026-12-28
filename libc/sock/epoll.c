@@ -1477,9 +1477,22 @@ textwindows static void EpollComplete(struct EpollSet *s,
     // connections, which the count can't see
     if ((ev & EPOLLIN) && !(ev & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) &&
         (afd & kNtAfdPollReceive) && !(afd & kNtAfdPollAccept) &&
-        EpollCounted(e) && EpollAvail(e) <= e->level) {
-      ev &= ~EPOLL_IN_BITS;
-      EpollWatch(s, e, true);
+        EpollCounted(e)) {
+      uint32_t avail = EpollAvail(e);
+      if (e->level) {
+        if (avail <= e->level) {
+          ev &= ~EPOLL_IN_BITS;
+          EpollWatch(s, e, true);
+        }
+      } else if (!avail) {
+        // winsock FIONREAD can return 0 even while data is readable;
+        // verify with WSAPoll before dropping the edge so we never
+        // livelock against EpollWatch() when e->level is 0
+        struct sys_pollfd_nt p = {e->handle, POLLRDNORM_ | POLLRDBAND_, 0};
+        if (WSAPoll(&p, 1, 0) <= 0 ||
+            !(p.revents & (POLLRDNORM_ | POLLRDBAND_ | POLLHUP_ | POLLERR_)))
+          ev &= ~EPOLL_IN_BITS;
+      }
     }
   } else {
     NtStatus st = e->ov.Internal;
@@ -2238,7 +2251,8 @@ textwindows static int EpollScanReady(struct EpollSet *s,
         e->level = avail == -1u ? 0 : avail;
         // what arrives on top of this is the next edge, which only a
         // look at the count can see once the request is disarmed
-        if (!(ev & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) && avail != -1u)
+        if (!(ev & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) && avail &&
+            avail != -1u)
           EpollWatch(s, e, true);
       }
       EpollDisarm(e, ev);

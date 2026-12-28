@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/calls/calls.h"
+#include "libc/cosmo.h"
 #include "libc/dce.h"
 #include "libc/intrin/strace.h"
 #include "libc/mem/mem.h"
@@ -55,6 +56,20 @@ textwindows void WinSockInit(void) {
 }
 
 atomic_bool __sock_exiting;
+static atomic_uint g_winsock_warm;
+
+textwindows static void WinSockWarmupImpl(void) {
+  int64_t h = WSASocket(AF_INET, SOCK_STREAM, 0, 0, 0, kNtWsaFlagOverlapped);
+  if (h != -1)
+    __imp_closesocket(h);
+}
+
+// serialize the first WSASocket() so mswsock finishes initializing
+// before worker threads call AcceptEx(); concurrent cold startup can
+// leave ioctlsocket(FIONREAD) stuck returning 0 on accepted sockets
+textwindows void __winsock_warmup_nt(void) {
+  cosmo_once(&g_winsock_warm, WinSockWarmupImpl);
+}
 
 /**
  * Closes the tcp and unix stream connections of a process on its way
@@ -98,4 +113,5 @@ textwindows void __sock_letgo_nt(void) {
 
 textwindows dontinstrument void WinSockFork(void) {
   WSAStartup(VERSION, &kNtWsaData);
+  atomic_store_explicit(&g_winsock_warm, 0, memory_order_relaxed);
 }

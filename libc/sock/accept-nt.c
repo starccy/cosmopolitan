@@ -119,6 +119,7 @@ textwindows static int64_t AcceptNow(struct Fd *f,
     return -1;
   }
   int hosttype = f->type == SOCK_SEQPACKET ? SOCK_STREAM : f->type;
+  __winsock_warmup_nt();
   int64_t h = WSASocket(__af2host(f->family), hosttype, f->protocol, NULL, 0,
                         kNtWsaFlagOverlapped);
   if (h == -1) {

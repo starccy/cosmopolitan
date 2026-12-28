@@ -431,6 +431,7 @@ size_t __inet_pktinfo6_nt(struct Fd *, void *, size_t, size_t);
 short __inet_poll_nt(struct Fd *, short, short *);
 
 void WinSockInit(void);
+void __winsock_warmup_nt(void);
 int64_t __winsockerr(void);
 int __fixupnewsockfd(int, int);
 int64_t GetNtBaseSocket(int64_t);
