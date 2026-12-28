@@ -338,17 +338,13 @@ textwindows static ssize_t sys_send_nt_impl(int fd, const struct iovec *iov,
   if (flags & ~(MSG_DONTWAIT | MSG_OOB | MSG_DONTROUTE | MSG_NOSIGNAL))
     return einval();
 
-  if (!iovlen)
-    return 0;
-  if (kisdangerous(iov))
-    return efault();
-  while (iovlen && !iov[0].iov_len)
-    iov++, iovlen--;
-  if (!iovlen)
-    return 0;
-  for (int i = 0; i < iovlen; ++i)
-    if (iov[i].iov_len && kisdangerous(iov[i].iov_base))
+  if (iovlen) {
+    if (kisdangerous(iov))
       return efault();
+    for (size_t i = 0; i < iovlen; ++i)
+      if (iov[i].iov_len && kisdangerous(iov[i].iov_base))
+        return efault();
+  }
 
   ssize_t rc;
   struct iovec clamped[16];
@@ -366,6 +362,12 @@ textwindows static ssize_t sys_send_nt_impl(int fd, const struct iovec *iov,
   }
   if ((rc = __inet_send_check_nt(f, flags)) != 1)
     return rc;
+  if (f->type == SOCK_STREAM) {
+    while (iovlen && !iov[0].iov_len)
+      iov++, iovlen--;
+    if (!iovlen)
+      return 0;
+  }
   uint32_t hostflags = __msg2host(flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL));
   __sockopt_replay(f);
   // SO_SNDBUF bounds what the peer may have unread on linux, which is
