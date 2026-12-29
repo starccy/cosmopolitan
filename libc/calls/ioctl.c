@@ -806,16 +806,17 @@ static int ioctl_siocgifconf_sysv(int fd, struct ifconf *ifc) {
         req->ifr_addr.sa_family = AF_INET;
         ((struct sockaddr_in *)&req->ifr_addr)->sin_addr.s_addr = htonl(ip);
         ++req;
-      } else if (IsBsd() && fam == __af2host(AF_INET6) && p + 40 <= e) {
-        // Only BSD systems returns AF_INET6 addresses with SIOCGIFCONF
-        // BSD don't return flags or prefix length, need to get them later
+      } else if (IsBsd() && !IsXnu() && p + 40 <= e) {
+        __HOSTCONST(int, AF_INET6);
+        if (fam != __host_AF_INET6)
+          continue;
+        // Non-XNU BSD returns AF_INET6 via SIOCGIFCONF; XNU uses
+        // getifaddrs_xnu_ip6() via sysctl(NET_RT_IFLIST) instead
         ++want;
         if (!ifc->ifc_buf || want > room)
           continue;
         bzero(req, sizeof(*req));
         memcpy(req->ifr_name, p, 16);
-        if (IsXnu() && !strcmp(req->ifr_name, "lo0"))
-          strcpy(req->ifr_name, "lo");
         void *addr6 = p + 24;
         if (IN6_IS_ADDR_LINKLOCAL(addr6)) {
           // link-local bsd special https://stackoverflow.com/q/5888359/2838914
