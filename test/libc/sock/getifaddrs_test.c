@@ -43,6 +43,8 @@ TEST(getifaddrs, test) {
   ASSERT_EQ(0, getifaddrs(&ifas));
   for (ifa = ifas; ifa; ifa = ifa->ifa_next) {
     EXPECT_GE(ifa->ifa_name[0] & 255, ' ');
+    if (!ifa->ifa_addr)
+      continue;
     if (ifa->ifa_addr->sa_family == AF_INET) {
       struct sockaddr_in *addr = (struct sockaddr_in *)ifa->ifa_addr;
       struct sockaddr_in *mask = (struct sockaddr_in *)ifa->ifa_netmask;
